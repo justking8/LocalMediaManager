@@ -3,7 +3,8 @@ import { isWebClient } from '@/services/clientPlatform'
 import { launchWebDesktopPlayer, loadWebDesktopPlayerConfig } from '@/services/externalPlayerLinks'
 import { isFnosMobileApp, tryOpenInFnosNativePlayer } from '@/services/fnosHostPlayback'
 import type { AdvancedSearchFilters, PlaybackSource } from '@/types/media'
-import { resolvePlaybackSource, type PlaybackMode } from '@/services/playbackSource'
+import { extractPlaybackStreamTicket, resolvePlaybackSource, type PlaybackMode } from '@/services/playbackSource'
+export { extractPlaybackStreamTicket }
 import { pathBaseName } from '@/utils/format'
 import { isNetworkFailure } from '@/utils/bridgeErrorTranslator'
 
@@ -139,11 +140,12 @@ export interface WebPlaybackLaunchDetail {
   fnosHostPath?: string
   localFilePath?: string
   extension?: string
-  playbackMode?: 'direct' | 'hls-mp4-ctts' | 'hls-remux' | 'hls-transcode'
+  playbackMode?: 'direct' | 'direct-stream' | 'hls-mp4-ctts' | 'hls-remux' | 'hls-transcode'
   hlsUrl?: string
   transcodeHlsUrl?: string
   durationSeconds?: number
   repairReason?: string
+  videoHeight?: number
   queue?: WebPlaybackQueueItem[]
   queueIndex?: number
   filters?: AdvancedSearchFilters
@@ -160,11 +162,12 @@ async function dispatchBuiltInPlayback(
     fnosHostPath?: string
     localFilePath?: string
     extension?: string
-    playbackMode?: 'direct' | 'hls-mp4-ctts' | 'hls-remux' | 'hls-transcode'
+    playbackMode?: 'direct' | 'direct-stream' | 'hls-mp4-ctts' | 'hls-remux' | 'hls-transcode'
     hlsUrl?: string
     transcodeHlsUrl?: string
     durationSeconds?: number
     repairReason?: string
+    videoHeight?: number
   },
 ) {
   let displayName = movieMeta?.code?.trim() || movieMeta?.title?.trim() || ''
@@ -200,6 +203,7 @@ async function dispatchBuiltInPlayback(
       transcodeHlsUrl: extras?.transcodeHlsUrl,
       durationSeconds: extras?.durationSeconds,
       repairReason: extras?.repairReason,
+      videoHeight: extras?.videoHeight,
       queue: movieMeta?.queue,
       queueIndex: movieMeta?.queueIndex,
       filters,
@@ -216,11 +220,12 @@ export async function resolveWebPlaybackStream(movieId: number, mediaFileId?: nu
   url: string
   mediaFileId: number
   fnosHostPath?: string
-  playbackMode?: 'direct' | 'hls-mp4-ctts' | 'hls-remux' | 'hls-transcode'
+  playbackMode?: 'direct' | 'direct-stream' | 'hls-mp4-ctts' | 'hls-remux' | 'hls-transcode'
   hlsUrl?: string
   transcodeHlsUrl?: string
   durationSeconds?: number
   repairReason?: string
+  videoHeight?: number
 }> {
   let source: PlaybackSource
   try { source = mediaFileId ? await bridge.playSourceFile(movieId, mediaFileId) : await bridge.playSource(movieId) } catch (error) {
@@ -252,6 +257,7 @@ export async function resolveWebPlaybackStream(movieId: number, mediaFileId?: nu
     transcodeHlsUrl: ticket?.transcodeHlsUrl ? resolvePlaybackUrl(ticket.transcodeHlsUrl) || undefined : undefined,
     durationSeconds: ticket?.durationSeconds,
     repairReason: ticket?.repairReason,
+    videoHeight: ticket?.videoHeight ?? undefined,
   }
 }
 
@@ -321,6 +327,7 @@ export async function playMovie(movieId: number, _filters: AdvancedSearchFilters
       transcodeHlsUrl: ticket?.transcodeHlsUrl ? resolvePlaybackUrl(ticket.transcodeHlsUrl) || undefined : undefined,
       durationSeconds: ticket?.durationSeconds,
       repairReason: ticket?.repairReason,
+      videoHeight: ticket?.videoHeight ?? undefined,
     })
     return
   }
@@ -354,6 +361,7 @@ export async function playMovie(movieId: number, _filters: AdvancedSearchFilters
       transcodeHlsUrl: ticket?.transcodeHlsUrl ? resolvePlaybackUrl(ticket.transcodeHlsUrl) || undefined : undefined,
       durationSeconds: ticket?.durationSeconds,
       repairReason: ticket?.repairReason,
+      videoHeight: ticket?.videoHeight ?? undefined,
     })
     return
   }

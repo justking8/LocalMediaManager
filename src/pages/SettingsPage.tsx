@@ -10,6 +10,7 @@ import ExtensionRoundedIcon from '@mui/icons-material/ExtensionRounded'
 import FactCheckRoundedIcon from '@mui/icons-material/FactCheckRounded'
 import FeedbackOutlinedIcon from '@mui/icons-material/FeedbackOutlined'
 import MenuBookRoundedIcon from '@mui/icons-material/MenuBookRounded'
+import FolderOpenRoundedIcon from '@mui/icons-material/FolderOpenRounded'
 import FolderRoundedIcon from '@mui/icons-material/FolderRounded'
 import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined'
 import KeyboardRoundedIcon from '@mui/icons-material/KeyboardRounded'
@@ -21,6 +22,7 @@ import PublishedWithChangesRoundedIcon from '@mui/icons-material/PublishedWithCh
 import RefreshRoundedIcon from '@mui/icons-material/RefreshRounded'
 import RestoreRoundedIcon from '@mui/icons-material/RestoreRounded'
 import ScheduleRoundedIcon from '@mui/icons-material/ScheduleRounded'
+import TaskAltRoundedIcon from '@mui/icons-material/TaskAltRounded'
 import TuneRoundedIcon from '@mui/icons-material/TuneRounded'
 import VisibilityOffRoundedIcon from '@mui/icons-material/VisibilityOffRounded'
 import VisibilityRoundedIcon from '@mui/icons-material/VisibilityRounded'
@@ -70,7 +72,7 @@ function SettingSwitch(props: SwitchProps) {
 }
 import { buildInfo } from '@/buildInfo'
 import { normalizeMovieWallDisplay, readCachedMovieWallDisplay, withLatestMovieWallDisplay, writeCachedMovieWallDisplay } from '@/components/workspace/movieWallDisplay'
-import { bridge, currentClientRuntime, type ClientRuntimeSettings } from '@/services/bridge'
+import { bridge, currentClientRuntime, invalidateBridgeCache, LMM_BACKUP_DIR_MIGRATION_EVENT, LMM_MEDIA_ROOT_MIGRATION_EVENT, type ClientRuntimeSettings } from '@/services/bridge'
 import { desktopPlatform } from '@/services/desktopPlatform'
 import { buildCustomPlayerHref, loadWebDesktopPlayerConfig, saveWebDesktopPlayerConfig, type WebDesktopPlayerKind } from '@/services/externalPlayerLinks'
 import { clientCapabilities, SERVER_MEDIA_STORAGE_ROOT } from '@/services/clientPlatform'
@@ -103,7 +105,7 @@ import { buildScraperComposeYaml } from '@/utils/scraperComposeTemplate'
 import type { BridgeHealth } from '@/types/media'
 import { type AmaneCookieTestStatus, type AmaneRemoteCookieStatus, type AmaneSettings, type AmaneSiteCookies, type AmaneSiteCookieTestItem, type AmaneToolStatus, type AutomationPlanRun, type AutoProxyStatus, type BackupValidation, type DataBackupSettings, type DataSafetyOverview, type DiagnosticCheck, type FfmpegPluginSettings, type FfmpegToolStatus, type FnosScraperDeployAction, type FnosScraperDeployStatus, type JavBusMirrorBatchTestResult, type JavBusSettings, type LocalDockerScraperLogs, type LocalDockerScrapersStatus, type ScraperPortCheckResult, type MediaStorageSettings, type MetaTubeSettings, type PersonDetectionStatus, type PlaybackSettings, type ProviderDiagnosticResult, type ProviderNetworkSettings, type RenameSettings, type RuntimeLogStatus, type RuntimeStorageInfo, type ScanSettings, type ScraperServiceVersion, type ScraperVersionsOverview, type SystemDiagnostic, type SystemSettings, type UnifiedSettings, type UpdateCheckResult } from '@/types/settings'
 import type { ImageCachePreview } from '@/types/media'
-import type { MediaDirectoryListing } from '@/types/settings'
+import type { BackupDirectoryMigrationStatus, BackupDirectoryMigrationSummary, MediaDirectoryListing, MediaStorageRootMigrationStatus } from '@/types/settings'
 
 const categories = [
   ['general', '常规与外观'], ['dataServer', '数据服务器'], ['playback', '播放器'],
@@ -589,6 +591,7 @@ export default function SettingsPage() {
   const [saveState, setSaveState] = useState<SaveState>('idle')
   const [confirm, setConfirm] = useState<'backup' | 'cache' | 'restore' | 'thumbs'>()
   const [createMediaRootOpen, setCreateMediaRootOpen] = useState(false)
+  const [backupMigrationDone, setBackupMigrationDone] = useState<BackupDirectoryMigrationSummary | null>(null)
   const [restoreDefaultsOpen, setRestoreDefaultsOpen] = useState(false)
   const [leavePromptOpen, setLeavePromptOpen] = useState(false)
   const allowWindowCloseRef = useRef(false)
@@ -669,7 +672,10 @@ export default function SettingsPage() {
         coldRetryCountRef.current = 0
         let synced: UnifiedSettings = {
           ...all,
-          metadataHealth: { enabledFields: normalizeMetadataHealthFields(all.metadataHealth?.enabledFields) },
+          metadataHealth: {
+            enabledFields: normalizeMetadataHealthFields(all.metadataHealth?.enabledFields),
+            hideRepeatedNoResult: Boolean(all.metadataHealth?.hideRepeatedNoResult),
+          },
         }
         if (clientPlayback) {
           const trimmedPlayer = clientPlayback.playerPath.trim()
@@ -695,7 +701,10 @@ export default function SettingsPage() {
         const normalizedDefaults: UnifiedSettings = capabilities.isWeb
           ? {
               ...defaultValues,
-              metadataHealth: { enabledFields: normalizeMetadataHealthFields(defaultValues.metadataHealth?.enabledFields) },
+              metadataHealth: {
+                enabledFields: normalizeMetadataHealthFields(defaultValues.metadataHealth?.enabledFields),
+                hideRepeatedNoResult: Boolean(defaultValues.metadataHealth?.hideRepeatedNoResult),
+              },
               playback: {
                 ...defaultValues.playback,
                 webPlayerKind: 'default' as const,
@@ -704,7 +713,10 @@ export default function SettingsPage() {
             }
           : {
               ...defaultValues,
-              metadataHealth: { enabledFields: normalizeMetadataHealthFields(defaultValues.metadataHealth?.enabledFields) },
+              metadataHealth: {
+                enabledFields: normalizeMetadataHealthFields(defaultValues.metadataHealth?.enabledFields),
+                hideRepeatedNoResult: Boolean(defaultValues.metadataHealth?.hideRepeatedNoResult),
+              },
             }
         setOriginal(clone(synced)); setDraft(clone(synced)); setDefaults(normalizedDefaults); autoSaveReadyRef.current = true; setSaveState('idle')
         setMode(synced.appearance.themeMode)
@@ -817,6 +829,13 @@ export default function SettingsPage() {
     if (key === 'appearance') setMode((value as UnifiedSettings['appearance']).themeMode)
   }
 
+  const handleMediaRootMigrationFinished = useCallback(() => {
+    invalidateBridgeCache('/api/settings/all')
+    invalidateBridgeCache('/api/settings/data-safety/overview')
+    void load()
+    void bridge.dataSafetyOverview().then(setOverview).catch(() => undefined)
+  }, [load])
+
   useEffect(() => {
     const onDisplayUpdated = (event: Event) => {
       const detail = (event as CustomEvent<UnifiedSettings['movieWallDisplay']>).detail
@@ -889,6 +908,22 @@ export default function SettingsPage() {
         setMode(nextSettings.appearance.themeMode)
       }
       setCreateMediaRootOpen(false)
+      if (result.changedFields.includes('dataBackup')) {
+        void bridge.dataSafetyOverview().then(setOverview).catch(() => undefined)
+      }
+      if (result.backupDirectoryMigration && result.backupDirectoryMigration.oldBackupBytes > 0) {
+        setBackupMigrationDone(result.backupDirectoryMigration)
+      }
+      if (result.rootMigrationTaskId) {
+        window.dispatchEvent(new CustomEvent(LMM_MEDIA_ROOT_MIGRATION_EVENT, {
+          detail: { active: true, taskId: result.rootMigrationTaskId },
+        }))
+      }
+      if (result.backupMigrationTaskId) {
+        window.dispatchEvent(new CustomEvent(LMM_BACKUP_DIR_MIGRATION_EVENT, {
+          detail: { active: true, taskId: result.backupMigrationTaskId },
+        }))
+      }
       setNotice(result.message || '设置已保存')
       setSaveState('saved')
       return true
@@ -898,6 +933,8 @@ export default function SettingsPage() {
       setSaveState('error')
       if (message.includes('媒体存储根目录不存在')) {
         setCreateMediaRootOpen(true)
+      } else {
+        setNotice(message, 'error')
       }
       return false
     } finally {
@@ -932,12 +969,18 @@ export default function SettingsPage() {
     const next = clone(defaults)
     if (draft?.mediaStorage?.rootPath) next.mediaStorage.rootPath = draft.mediaStorage.rootPath
     if (draft?.dataBackup?.backupDirectory) next.dataBackup.backupDirectory = draft.dataBackup.backupDirectory
+    if (draft?.metadataHealth?.hideRepeatedNoResult !== undefined) {
+      next.metadataHealth = {
+        ...(next.metadataHealth ?? { enabledFields: [] }),
+        hideRepeatedNoResult: draft.metadataHealth.hideRepeatedNoResult,
+      }
+    }
     setError('')
     setSaveState('idle')
     setDraft(next)
     setMode(next.appearance.themeMode)
     setRestoreDefaultsOpen(false)
-    setNotice('已恢复全部默认设置（保留媒体存储与备份目录），正在自动保存')
+    setNotice('已恢复全部默认设置（保留媒体存储、备份目录与无结果隐藏开关），正在自动保存')
   }
 
   const closeLeavePrompt = () => {
@@ -1030,12 +1073,12 @@ export default function SettingsPage() {
     }} javBus={draft.javBus} setJavBus={(value) => updateDraft('javBus', value)} setNotice={setNotice} onSave={() => saveAll()} onReloadSettings={load} onSaveAmane={(nextAmane) => saveAll(false, { amane: nextAmane })} onApplyScraperPreset={(nextAmane, nextMetaTube) => saveAll(false, { amane: nextAmane, metaTube: nextMetaTube })} initialConfigureKey={initialConfigureKey} onInitialConfigureHandled={clearInitialPluginParam}/>}
     {category === 'rename' && <Box data-guide-target="settings-rename"><RenameSettingsSection value={draft.rename} setValue={(value) => updateDraft('rename', value)}/></Box>}
     {category === 'mediaStorage' && <Stack spacing={2}>
-      <Box data-guide-target="settings-media-storage"><MediaStorageSection metaTube={draft.metaTube} setMetaTube={(value) => updateDraft('metaTube', value)} scan={draft.scan} setScan={(value) => updateDraft('scan', value)} mediaStorage={draft.mediaStorage} defaults={defaults.mediaStorage} runtimeStorage={runtimeStorage} setMediaStorage={(value) => updateDraft('mediaStorage', value)} setNotice={setNotice}/></Box>
+      <Box data-guide-target="settings-media-storage"><MediaStorageSection metaTube={draft.metaTube} setMetaTube={(value) => updateDraft('metaTube', value)} scan={draft.scan} setScan={(value) => updateDraft('scan', value)} mediaStorage={draft.mediaStorage} defaults={defaults.mediaStorage} runtimeStorage={runtimeStorage} setMediaStorage={(value) => updateDraft('mediaStorage', value)} setNotice={setNotice} onMigrationFinished={handleMediaRootMigrationFinished}/></Box>
       <Box data-guide-target="settings-media-cache"><ImagesSection cachePreview={cachePreview} setCachePreview={setCachePreview} onClean={() => setConfirm('cache')} onThumbs={() => setConfirm('thumbs')}/></Box>
     </Stack>}
     {category === 'shortcuts' && <Box data-guide-target="settings-shortcuts"><ShortcutSection system={draft.system} setSystem={(value) => updateDraft('system', value)}/></Box>}
     {category === 'playback' && <Box data-guide-target="settings-playback-general"><PlaybackSection playback={draft.playback} setPlayback={(value) => updateDraft('playback', value)} isMobile={isMobile}/></Box>}
-    {category === 'data' && <DataSection overview={overview ?? emptyDataSafetyOverview} dataBackup={draft.dataBackup} setDataBackup={(value) => updateDraft('dataBackup', value)} system={draft.system} setSystem={(value) => updateDraft('system', value)} backupPath={backupPath} setBackupPath={setBackupPath} validation={backupValidation} setValidation={setBackupValidation} setNotice={setNotice} onBackup={() => setConfirm('backup')} onRestore={() => setConfirm('restore')}/>}
+    {category === 'data' && <DataSection overview={overview ?? emptyDataSafetyOverview} dataBackup={draft.dataBackup} setDataBackup={(value) => updateDraft('dataBackup', value)} system={draft.system} setSystem={(value) => updateDraft('system', value)} backupPath={backupPath} setBackupPath={setBackupPath} validation={backupValidation} setValidation={setBackupValidation} setNotice={setNotice} onBackup={() => setConfirm('backup')} onRestore={() => setConfirm('restore')} onBackupMigrationFinished={handleMediaRootMigrationFinished}/>}
     {category === 'automation' && <Box data-guide-target="settings-automation"><AutomationSection/></Box>}
     {category === 'diagnostics' && <Stack spacing={2}>
       <Box data-guide-target="settings-diagnostics"><LogsSection diagnostics={diagnostics} runDiagnostics={() => { void bridge.settingsDiagnostics().then(setDiagnostics).catch((reason: Error) => setError(reason.message)) }}/></Box>
@@ -1055,11 +1098,86 @@ export default function SettingsPage() {
       </DialogContent>
       <DialogActions>
         <Button onClick={() => setConfirm(undefined)} disabled={busy}>取消</Button>
-        <Button variant="contained" disabled={busy} onClick={() => void run(() => bridge.createBackup({ includeConfig: true, includeGeneratedCache: false }), '备份已创建')}>
+        <Button variant="contained" disabled={busy} onClick={() => void run(async () => {
+          await bridge.createBackup({ includeConfig: true, includeGeneratedCache: false })
+          void bridge.dataSafetyOverview().then(setOverview).catch(() => undefined)
+        }, '备份已创建')}>
           {busy ? '正在备份…' : '开始备份'}
         </Button>
       </DialogActions>
     </Dialog>
+    {backupMigrationDone && (() => {
+      const capabilities = clientCapabilities()
+      const remoteMode = capabilities.isWeb || capabilities.isRemoteServer
+      const rawOldPath = backupMigrationDone.sourceDirectory
+      const rawNewPath = backupMigrationDone.targetDirectory
+      const displayOldPath = remoteMode ? (formatVisiblePath(rawOldPath) || rawOldPath) : rawOldPath
+      const displayNewPath = remoteMode ? (formatVisiblePath(rawNewPath) || rawNewPath) : rawNewPath
+      return (
+        <Dialog open onClose={() => setBackupMigrationDone(null)} fullWidth maxWidth="sm">
+          <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+            <TaskAltRoundedIcon color="success" />
+            <span>备份目录迁移已完成</span>
+          </DialogTitle>
+          <DialogContent dividers>
+            <Stack spacing={1.5}>
+              <Alert severity="success">
+                {backupMigrationDone.copiedFiles > 0 ? (
+                  <>
+                    已完成已有备份的流式 SHA-256 校验复制并切换备份目录：共校验复制 <strong>{backupMigrationDone.copiedFiles}</strong> 个备份文件
+                    （{formatBytes(backupMigrationDone.copiedBytes, { empty: '0 B', decimals: 1 })}）
+                    {backupMigrationDone.skippedExistingFiles > 0 ? `，另有 ${backupMigrationDone.skippedExistingFiles} 个相同备份已存在` : ''}。
+                  </>
+                ) : (
+                  <>
+                    新备份目录已包含全部 <strong>{backupMigrationDone.skippedExistingFiles}</strong> 个校验一致的备份文件，后续备份将直接写入新目录。
+                  </>
+                )}
+              </Alert>
+              <Box sx={{ p: 1.5, borderRadius: 2, border: 1, borderColor: 'divider', bgcolor: 'action.hover' }}>
+                <Stack spacing={0.75}>
+                  <Typography variant="body2">
+                    <strong>新备份目录：</strong>{displayNewPath}
+                  </Typography>
+                  <Typography variant="body2">
+                    <strong>旧备份目录：</strong>{displayOldPath}
+                  </Typography>
+                  {backupMigrationDone.oldBackupBytes > 0 && (
+                    <Typography variant="body2" color="warning.main" sx={{ fontWeight: 600 }}>
+                      旧目录备份文件当前仍占用磁盘空间：{formatBytes(backupMigrationDone.oldBackupBytes, { decimals: 1 })}
+                    </Typography>
+                  )}
+                </Stack>
+              </Box>
+              <Alert severity="info">
+                为防止误删，系统<strong>未自动删除</strong>旧目录中的原 `.zip` 备份。确认新目录备份正常后，可手动删除旧目录中的旧备份释放空间。
+              </Alert>
+            </Stack>
+          </DialogContent>
+          <DialogActions sx={{ px: 2.5, py: 1.5, flexWrap: 'wrap', gap: 1 }}>
+            {capabilities.canOpenLocalFolder && rawOldPath && (
+              <Button
+                variant="outlined"
+                startIcon={<FolderOpenRoundedIcon fontSize="small" />}
+                onClick={() => void desktopPlatform.openDirectory(rawOldPath).catch(reason => setNotice(reason instanceof Error ? reason.message : '无法打开旧目录，请手动前往查看。', 'error'))}
+              >
+                打开旧目录
+              </Button>
+            )}
+            <Button
+              variant="outlined"
+              startIcon={<ContentCopyRoundedIcon fontSize="small" />}
+              onClick={() => void copyTextToClipboard(displayOldPath).then(ok => setNotice(ok ? '已复制旧目录路径到剪贴板' : '复制失败，请手动选中上方路径复制', ok ? 'success' : 'warning'))}
+            >
+              复制旧目录路径
+            </Button>
+            <Button variant="contained" onClick={() => setBackupMigrationDone(null)}>
+              知道了
+            </Button>
+          </DialogActions>
+        </Dialog>
+      )
+    })()}
     <DangerConfirmDialog open={Boolean(confirm && confirm !== 'backup')} title="确认危险操作" description={confirmDescription(confirm)} warnings={confirmWarnings(confirm)} confirmText={confirm === 'restore' ? 'CONFIRM' : undefined} busy={busy} onClose={() => setConfirm(undefined)} onConfirm={() => {
       if (confirm === 'cache' && cachePreview) void run(() => bridge.cleanupImageCache(cachePreview.confirmationToken), '缓存已清理')
       if (confirm === 'thumbs') void run(() => bridge.rebuildImageCache(), '缩略图重建任务已创建')
@@ -2396,8 +2514,9 @@ function PluginsSection({ amane, setAmane, metaTube, setMetaTube, providerNetwor
             {dockerStatus?.dockerComposeAvailable && <Chip size="small" variant="outlined" label={`Compose ${dockerStatus.dockerComposeVersion || 'v2'}`}/>}
             {scraperUpdateSummary && <Chip size="small" color="warning" label={`有新版可更新：${scraperUpdateSummary}`}/>}
           </Stack>
-          {(dockerStatus?.environmentReason || dockerStatus?.environmentHint) && (
-            <Alert severity={dockerStatus?.environmentState === 'ready' ? 'success' : dockerStatus?.environmentState === 'permission_or_wsl_error' ? 'error' : 'info'}>
+          {(dockerStatus?.environmentReason || dockerStatus?.environmentHint)
+            && !['not_installed', 'daemon_stopped', 'permission_or_wsl_error', 'compose_missing'].includes(dockerStatus?.environmentState ?? '') && (
+            <Alert severity={dockerStatus?.environmentState === 'ready' ? 'success' : 'info'}>
               {dockerStatus?.environmentReason && <Typography variant="body2">{dockerStatus.environmentReason}</Typography>}
               {dockerStatus?.environmentHint && <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.35 }}>{dockerStatus.environmentHint}</Typography>}
             </Alert>
@@ -2431,12 +2550,17 @@ function PluginsSection({ amane, setAmane, metaTube, setMetaTube, providerNetwor
               severity="warning"
               action={<Button size="small" color="inherit" variant="outlined" disabled={dockerBusy} onClick={() => void launchDesktopDocker()}>一键启动 Docker Desktop</Button>}
             >
-              Docker CLI 已安装，但后台服务尚未启动。可点击右侧「一键启动 Docker Desktop」。
+              <Typography variant="body2">Docker Desktop 已安装但当前未启动。点击右侧「一键启动 Docker Desktop」后即可一键部署；如仅用内置 JavBus 刮削则无需启动 Docker。</Typography>
             </Alert>
           )}
           {dockerStatus?.environmentState === 'permission_or_wsl_error' && (
             <Alert severity="error">
-              无法访问 Docker 后台：请确认当前 Windows 用户有 Docker Desktop 权限，并检查 WSL 2 是否正常运行（若在线安装 WSL 2 缓慢，可用微软官方 `wsl.x64.msi` 离线安装，无需安装 Ubuntu）。修复后点击「重新检测」。
+              <Typography variant="body2">无法访问 Docker 后台：请确认当前 Windows 用户有 Docker Desktop 权限，并检查 WSL 2 是否正常运行（若在线安装 WSL 2 缓慢，可用微软官方 `wsl.x64.msi` 离线安装，无需安装 Ubuntu）。修复后点击「重新检测」。</Typography>
+              {dockerStatus.environmentReason && (
+                <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.35, wordBreak: 'break-word' }}>
+                  {dockerStatus.environmentReason}
+                </Typography>
+              )}
             </Alert>
           )}
           {dockerStatus?.environmentState === 'compose_missing' && (
@@ -2473,7 +2597,11 @@ function PluginsSection({ amane, setAmane, metaTube, setMetaTube, providerNetwor
             </Alert>
           )}
           {dockerError && <Alert severity="error">{dockerError}</Alert>}
-          {dockerStatus?.message && !dockerError && dockerStatus.dockerInstalled && (
+          {dockerStatus?.message
+            && !dockerError
+            && dockerStatus.dockerInstalled
+            && dockerStatus.environmentState === 'ready'
+            && dockerStatus.message !== dockerStatus.environmentReason && (
             <Typography variant="body2" color="text.secondary">{dockerStatus.message}</Typography>
           )}
           <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, minmax(0, 1fr))' }, gap: 1 }}>
@@ -3451,15 +3579,80 @@ function ImagesSection({ cachePreview, setCachePreview, onClean, onThumbs }: { c
     </Stack>
   </SurfaceSection>
 }
-function MediaStorageSection({ metaTube, setMetaTube, scan, setScan, mediaStorage, defaults, runtimeStorage, setMediaStorage, setNotice }: { metaTube: MetaTubeSettings; setMetaTube: (value: MetaTubeSettings) => void; scan: ScanSettings; setScan: (value: ScanSettings) => void; mediaStorage: MediaStorageSettings; defaults: MediaStorageSettings; runtimeStorage?: RuntimeStorageInfo; setMediaStorage: (v: MediaStorageSettings) => void; setNotice: (v: string, severity?: NoticeSeverity) => void }) {
+function MediaStorageSection({ metaTube, setMetaTube, scan, setScan, mediaStorage, defaults, runtimeStorage, setMediaStorage, setNotice, onMigrationFinished }: { metaTube: MetaTubeSettings; setMetaTube: (value: MetaTubeSettings) => void; scan: ScanSettings; setScan: (value: ScanSettings) => void; mediaStorage: MediaStorageSettings; defaults: MediaStorageSettings; runtimeStorage?: RuntimeStorageInfo; setMediaStorage: (v: MediaStorageSettings) => void; setNotice: (v: string, severity?: NoticeSeverity) => void; onMigrationFinished?: () => void }) {
+  const navigate = useNavigate()
   const [visibleRootPath, setVisibleRootPath] = useState('')
   const [authorizedRoots, setAuthorizedRoots] = useState<MediaDirectoryListing>()
   const [authorizedRootsLoading, setAuthorizedRootsLoading] = useState(false)
   const [authorizedRootsError, setAuthorizedRootsError] = useState('')
   const [layoutDialogOpen, setLayoutDialogOpen] = useState(false)
+  const [rootMigration, setRootMigration] = useState<MediaStorageRootMigrationStatus>()
+  const prevRootMigActiveRef = useRef(false)
   const mappingsVersion = useVisiblePathMappings()
   const capabilities = clientCapabilities()
   const remoteServerMode = capabilities.isWeb || capabilities.isRemoteServer
+
+  useEffect(() => {
+    let disposed = false
+    let timer: number | undefined
+    const poll = async () => {
+      try {
+        const next = await bridge.mediaStorageMigrationStatus()
+        if (disposed) return
+        const wasActive = prevRootMigActiveRef.current
+        prevRootMigActiveRef.current = next.active
+        setRootMigration(next)
+        if (wasActive && !next.active) {
+          onMigrationFinished?.()
+        }
+        if (next.active) {
+          timer = window.setTimeout(() => { void poll() }, 1500)
+        }
+      } catch {
+        // Ignore transient status failures
+      }
+    }
+    const onMigrationEvent = (event: Event) => {
+      const detail = (event as CustomEvent<Partial<MediaStorageRootMigrationStatus> | undefined>).detail
+      if (detail?.active) {
+        prevRootMigActiveRef.current = true
+        setRootMigration(current => ({
+          active: true,
+          taskId: detail.taskId ?? current?.taskId ?? null,
+          state: detail.state ?? 'queued',
+          sourceRootPath: detail.sourceRootPath ?? current?.sourceRootPath ?? null,
+          targetRootPath: detail.targetRootPath ?? current?.targetRootPath ?? null,
+          totalFiles: detail.totalFiles ?? current?.totalFiles ?? 0,
+          copiedFiles: detail.copiedFiles ?? current?.copiedFiles ?? 0,
+          skippedMissingFiles: detail.skippedMissingFiles ?? current?.skippedMissingFiles ?? 0,
+          totalBytes: detail.totalBytes ?? current?.totalBytes ?? 0,
+          copiedBytes: detail.copiedBytes ?? current?.copiedBytes ?? 0,
+          progress: detail.progress ?? current?.progress ?? 0,
+          stageMessage: detail.stageMessage ?? current?.stageMessage ?? '已加入后台队列，准备迁移…',
+          oldDirectoryBytes: detail.oldDirectoryBytes ?? current?.oldDirectoryBytes ?? null,
+          completedAt: detail.completedAt ?? null,
+          error: null,
+          completionAcknowledged: false,
+        }))
+        if (timer !== undefined) window.clearTimeout(timer)
+        timer = window.setTimeout(() => { void poll() }, 600)
+      } else if (detail && detail.active === false) {
+        const wasActive = prevRootMigActiveRef.current
+        prevRootMigActiveRef.current = false
+        setRootMigration(current => current ? { ...current, ...detail, active: false } : undefined)
+        if (wasActive) onMigrationFinished?.()
+      }
+    }
+    window.addEventListener(LMM_MEDIA_ROOT_MIGRATION_EVENT, onMigrationEvent)
+    void poll()
+    return () => {
+      disposed = true
+      window.removeEventListener(LMM_MEDIA_ROOT_MIGRATION_EVENT, onMigrationEvent)
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [onMigrationFinished])
+
+  const rootMigrationActive = Boolean(rootMigration?.active)
   const reloadAuthorizedRoots = useCallback(async (signal?: AbortSignal) => {
     if (!remoteServerMode) return
     setAuthorizedRootsLoading(true)
@@ -3691,13 +3884,13 @@ function MediaStorageSection({ metaTube, setMetaTube, scan, setScan, mediaStorag
           label="扫描后自动补全字幕"
           description="默认关闭；开启后扫描完自动为标准库无字幕有番号影片联网检索外挂字幕"
           helpHeading="字幕优先级与防重叠规则"
-          helpTip={'• 本地外挂字幕永远优先：每次扫描都会先原地识别媒体库中的 .srt/.ass/.ssa/.vtt 字幕（如需移入软件目录可在标准影片库编辑中开启）。\n• 仅对仍无字幕、且未带硬字幕（-C / _C / 中字 / 已有「字幕」标签）的标准库有番号影片联网检索所选语言字幕。\n• 绝不覆盖已有本地字幕；全程单并发慢速随机间隔，遇限流自动退避并保留断点续跑。'}
+          helpTip={'• 本地外挂字幕永远优先：每次扫描都会先原地识别媒体库中的 .srt/.ass/.ssa/.vtt 字幕（如需移入软件目录可在标准影片库编辑中开启）。\n• 仅对仍无字幕、且未自带字幕（-C / _C / 中字 / 已有「字幕」标签）的标准库有番号影片联网检索所选语言字幕。\n• 绝不覆盖已有本地字幕；全程单并发慢速随机间隔，遇限流自动退避并保留断点续跑。'}
           control={<SettingSwitch checked={Boolean(scan.autoDownloadSubtitlesAfterScan)} onChange={event => setScan({ ...scan, autoDownloadSubtitlesAfterScan: event.target.checked })}/>}/>
         <SettingRow
           label="字幕下载语言"
           description="详情页搜索、批量补全、扫描后补全与定时字幕同步统一使用此语言"
           helpHeading="字幕下载优先级说明"
-          helpTip={'本地外挂字幕永远优先于在线下载：扫描先归位媒体库本地字幕，仅对仍无字幕且非 -C / 中字硬字幕的标准番号影片按此处所选语言联网补全，绝不覆盖已有字幕。'}
+          helpTip={'本地外挂字幕永远优先于在线下载：扫描先归位媒体库本地字幕，仅对仍无字幕且非 -C / 中字自带字幕的标准番号影片按此处所选语言联网补全，绝不覆盖已有字幕。'}
           control={
             <TextField
               select
@@ -3732,11 +3925,12 @@ function MediaStorageSection({ metaTube, setMetaTube, scan, setScan, mediaStorag
           <SettingRow
             label="当前位置"
             helpHeading="目录迁移说明"
-            helpTip="可点击「更换文件夹」选择，也可直接输入或粘贴本机目录路径；更换目录保存时会自动将旧目录中已登记的图片与 NFO 复制迁移到新位置。"
+            helpTip="可点击「更换文件夹」选择，也可直接输入或粘贴本机目录路径；更换目录保存时会在后台低扰动流式校验复制已有图片、NFO 与托管字幕，完成后自动切换并提示旧目录占用空间。"
             control={<TextField
               size="small"
               fullWidth
               label="当前位置"
+              disabled={rootMigrationActive}
               value={mediaStorage.rootPath}
               placeholder={defaults.rootPath || '默认位置'}
               onChange={(event) => setMediaStorage({ ...mediaStorage, rootPath: event.target.value })}
@@ -3744,10 +3938,62 @@ function MediaStorageSection({ metaTube, setMetaTube, scan, setScan, mediaStorag
           />
         )}
         <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-          <Button variant="outlined" onClick={chooseRoot}>{remoteServerMode ? '选择 NAS 目录' : '更换文件夹'}</Button>
+          <Button
+            variant="outlined"
+            disabled={rootMigrationActive}
+            startIcon={rootMigrationActive ? <CircularProgress size={14} color="inherit" /> : undefined}
+            onClick={chooseRoot}
+            sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+          >
+            {rootMigrationActive
+              ? (rootMigration && rootMigration.progress > 0 ? `正在迁移中 ${Math.round(rootMigration.progress)}%` : '正在迁移中…')
+              : (remoteServerMode ? '选择 NAS 目录' : '更换文件夹')}
+          </Button>
           {capabilities.canOpenLocalFolder && <Button variant="outlined" onClick={openRoot}>打开文件夹</Button>}
-          <Button variant="text" onClick={() => setMediaStorage({ ...mediaStorage, rootPath: remoteServerMode ? SERVER_MEDIA_STORAGE_ROOT : defaults.rootPath })}>使用默认路径</Button>
+          <Button
+            variant="text"
+            disabled={rootMigrationActive}
+            onClick={() => setMediaStorage({ ...mediaStorage, rootPath: remoteServerMode ? SERVER_MEDIA_STORAGE_ROOT : defaults.rootPath })}
+          >
+            使用默认路径
+          </Button>
         </Stack>
+        {rootMigrationActive && rootMigration && (
+          <Alert
+            severity="info"
+            action={
+              <Button size="small" color="inherit" onClick={() => navigate('/tasks')}>
+                前往任务中心
+              </Button>
+            }
+          >
+            <Stack spacing={0.75}>
+              <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                {rootMigration.stageMessage || '媒体资源根目录正在后台低扰动迁移中…'}
+              </Typography>
+              <LinearProgress
+                variant={rootMigration.progress > 0 ? 'determinate' : 'indeterminate'}
+                value={rootMigration.progress}
+                sx={{ borderRadius: 99, height: 6 }}
+              />
+              <Typography variant="caption" color="text.secondary">
+                迁移期间暂不可连续更换目录；如需改选其他目录，请先前往「任务中心」取消当前迁移任务后再重新选择。
+              </Typography>
+            </Stack>
+          </Alert>
+        )}
+        {!rootMigrationActive && rootMigration?.state === 'failed' && (
+          <Alert
+            severity="error"
+            action={
+              <Button size="small" color="inherit" onClick={() => navigate('/tasks')}>
+                查看任务日志
+              </Button>
+            }
+          >
+            {rootMigration.stageMessage || rootMigration.error || '媒体资源根目录迁移失败，原目录与设置未改动。'}
+          </Alert>
+        )}
         {capabilities.canOpenLocalFolder && mediaStorage.rootPath && <Box component="details"><Typography component="summary" variant="caption" color="text.secondary" sx={{ cursor: 'pointer' }}>高级信息</Typography><Typography variant="caption" color="text.secondary">本机路径：{mediaStorage.rootPath}</Typography></Box>}
       </Stack>
     </SurfaceSection>
@@ -3813,6 +4059,12 @@ function MediaStorageSection({ metaTube, setMetaTube, scan, setScan, mediaStorag
 function PlaybackSection({ playback, setPlayback, isMobile }: { playback: PlaybackSettings; setPlayback: (v: PlaybackSettings) => void; isMobile: boolean }) {
   const capabilities = clientCapabilities()
   const [pickerError, setPickerError] = useState('')
+  const [hwStatus, setHwStatus] = useState<{ available: boolean; backend: string; summary: string }>()
+  useEffect(() => {
+    let active = true
+    void bridge.hardwareAccelStatus().then(res => { if (active) setHwStatus(res) }).catch(() => undefined)
+    return () => { active = false }
+  }, [playback.hardwareTranscodeMode])
   const choosePlayer = async () => {
     try {
       setPickerError('')
@@ -3965,8 +4217,8 @@ function PlaybackSection({ playback, setPlayback, isMobile }: { playback: Playba
     </Box>
     <Box data-guide-target="settings-playback-transcode">
     <SettingRow
-      label="硬件加速转码（VAAPI）"
-      description="自动探测核显（/dev/dri）硬编转码；无核显或异常自动回退 CPU。"
+      label="硬件加速转码"
+      description="自动探测显卡/核显硬编（Linux VAAPI / Windows NVENC·QSV·AMF）；无硬编或异常自动回退低扰动 CPU 软解。"
       control={
         <Box sx={{ width: { xs: 'auto', sm: 220 }, minWidth: { xs: 156, sm: 220 } }}>
           <SegmentedControl
@@ -3978,6 +4230,11 @@ function PlaybackSection({ playback, setPlayback, isMobile }: { playback: Playba
         </Box>
       }
     />
+    {hwStatus?.summary && (
+      <Typography variant="caption" color={hwStatus.available ? 'success.main' : 'text.secondary'} sx={{ display: 'block', mt: -0.75 }}>
+        当前检测：{hwStatus.summary}
+      </Typography>
+    )}
     <SettingRow
       label="软解转码清晰度"
       description="仅 CPU 软解时生效；选「720p 流畅」可降卡顿，直放与核显始终原画。"
@@ -4035,7 +4292,7 @@ function ShortcutSection({ system, setSystem }: { system: SystemSettings; setSys
     </Stack>
   </SurfaceSection>
 }
-function DataSection({ overview, dataBackup, setDataBackup, system, setSystem, backupPath, setBackupPath, validation, setValidation, setNotice, onBackup, onRestore }: {
+function DataSection({ overview, dataBackup, setDataBackup, system, setSystem, backupPath, setBackupPath, validation, setValidation, setNotice, onBackup, onRestore, onBackupMigrationFinished }: {
   overview: DataSafetyOverview
   dataBackup: DataBackupSettings
   setDataBackup: (v: DataBackupSettings) => void
@@ -4048,10 +4305,85 @@ function DataSection({ overview, dataBackup, setDataBackup, system, setSystem, b
   setNotice: (v: string, severity?: NoticeSeverity) => void
   onBackup: () => void
   onRestore: () => void
+  onBackupMigrationFinished?: () => void
 }) {
+  const navigate = useNavigate()
   const [pickerOpen, setPickerOpen] = useState(false)
   const [deletedHistoryOpen, setDeletedHistoryOpen] = useState(false)
   const [deletedHistoryCount, setDeletedHistoryCount] = useState<number | null>(null)
+  const [backupMigration, setBackupMigration] = useState<BackupDirectoryMigrationStatus>()
+  const prevBackupMigActiveRef = useRef(false)
+  const lastRefreshedTaskIdRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    let disposed = false
+    let timer: number | undefined
+    const triggerFinishedRefresh = (taskId?: number | null) => {
+      if (taskId && lastRefreshedTaskIdRef.current === taskId) return
+      if (taskId) lastRefreshedTaskIdRef.current = taskId
+      onBackupMigrationFinished?.()
+    }
+    const poll = async () => {
+      try {
+        const next = await bridge.backupDirectoryMigrationStatus()
+        if (disposed) return
+        const wasActive = prevBackupMigActiveRef.current
+        prevBackupMigActiveRef.current = next.active
+        setBackupMigration(next)
+        if ((wasActive && !next.active) || (!next.active && next.state === 'completed' && next.taskId && lastRefreshedTaskIdRef.current !== next.taskId)) {
+          triggerFinishedRefresh(next.taskId)
+        }
+        if (next.active) {
+          timer = window.setTimeout(() => { void poll() }, 1200)
+        }
+      } catch {
+        // Ignore transient status errors
+      }
+    }
+    const onMigrationEvent = (event: Event) => {
+      const detail = (event as CustomEvent<Partial<BackupDirectoryMigrationStatus> | undefined>).detail
+      if (detail?.active) {
+        prevBackupMigActiveRef.current = true
+        setBackupMigration(current => ({
+          active: true,
+          taskId: detail.taskId ?? current?.taskId ?? null,
+          state: detail.state ?? 'queued',
+          sourceDirectory: detail.sourceDirectory ?? current?.sourceDirectory ?? null,
+          sourceDirectories: detail.sourceDirectories ?? current?.sourceDirectories ?? [],
+          targetDirectory: detail.targetDirectory ?? current?.targetDirectory ?? null,
+          totalFiles: detail.totalFiles ?? current?.totalFiles ?? 0,
+          copiedFiles: detail.copiedFiles ?? current?.copiedFiles ?? 0,
+          skippedExistingFiles: detail.skippedExistingFiles ?? current?.skippedExistingFiles ?? 0,
+          totalBytes: detail.totalBytes ?? current?.totalBytes ?? 0,
+          copiedBytes: detail.copiedBytes ?? current?.copiedBytes ?? 0,
+          oldBackupBytes: detail.oldBackupBytes ?? current?.oldBackupBytes ?? 0,
+          progress: detail.progress ?? current?.progress ?? 0,
+          stageMessage: detail.stageMessage ?? current?.stageMessage ?? '已加入后台队列，准备迁移备份目录…',
+          completedAt: detail.completedAt ?? null,
+          error: null,
+          completionAcknowledged: false,
+        }))
+        if (timer !== undefined) window.clearTimeout(timer)
+        timer = window.setTimeout(() => { void poll() }, 500)
+      } else if (detail && detail.active === false) {
+        const wasActive = prevBackupMigActiveRef.current
+        prevBackupMigActiveRef.current = false
+        setBackupMigration(current => current ? { ...current, ...detail, active: false } : undefined)
+        if (wasActive || detail.state === 'completed') {
+          triggerFinishedRefresh(detail.taskId)
+        }
+      }
+    }
+    window.addEventListener(LMM_BACKUP_DIR_MIGRATION_EVENT, onMigrationEvent)
+    void poll()
+    return () => {
+      disposed = true
+      window.removeEventListener(LMM_BACKUP_DIR_MIGRATION_EVENT, onMigrationEvent)
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [onBackupMigrationFinished])
+
+  const backupMigrationActive = Boolean(backupMigration?.active)
   const [visibleBackupDirectory, setVisibleBackupDirectory] = useState('')
   const [backupSchedule, setBackupSchedule] = useState<Awaited<ReturnType<typeof bridge.automationPlans>>[number]['schedules'][number]>()
   const [backupPlanEnabled, setBackupPlanEnabled] = useState(false)
@@ -4145,9 +4477,38 @@ function DataSection({ overview, dataBackup, setDataBackup, system, setSystem, b
         <SettingRow
           label="备份目录"
           helpHeading="备份目录说明"
-          helpTip={remoteServerMode ? '选择后保存，fnOS 会由应用中心更新 /backup-storage 挂载；已有历史备份不会自动搬迁。' : '新创建的备份保存到此目录；已有历史备份保持原位置不移动。'}
-          control={<Stack direction="row" spacing={1} sx={{ width: { xs: '100%', sm: 420 } }}><TextField size="small" fullWidth label="备份目录" value={visibleBackupDirectory || (backupDirectory ? '正在读取目录名称…' : '未返回')} slotProps={{ input: { readOnly: true } }}/><Button variant="outlined" onClick={chooseBackupDirectory}>选择</Button><Button variant="text" onClick={() => setDataBackup({ ...dataBackup, backupDirectory: '' })}>默认</Button></Stack>}
+          helpTip={remoteServerMode ? '选择后保存会启动后台迁移任务，流式 SHA-256 校验复制旧目录中已有的 .zip 备份（不删旧文件），完成后自动切换目录并弹窗提示，同时通知 fnOS 挂载 /backup-storage。' : '选择后保存会启动后台迁移任务，流式 SHA-256 校验复制旧目录中已有的 .zip 备份（不删旧文件），完成后自动切换目录并弹窗提示。'}
+          control={<Stack direction="row" spacing={1} sx={{ width: { xs: '100%', sm: 500 }, alignItems: 'center' }}><TextField size="small" fullWidth label="备份目录" disabled={backupMigrationActive} value={visibleBackupDirectory || (backupDirectory ? '正在读取目录名称…' : '未返回')} slotProps={{ input: { readOnly: true } }}/><Button variant="outlined" disabled={backupMigrationActive} startIcon={backupMigrationActive ? <CircularProgress size={14} color="inherit" /> : undefined} onClick={chooseBackupDirectory} sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}>{backupMigrationActive ? (backupMigration && backupMigration.progress > 0 ? `正在迁移中 ${Math.round(backupMigration.progress)}%` : '正在迁移中…') : '选择'}</Button><Button variant="text" disabled={backupMigrationActive} onClick={() => setDataBackup({ ...dataBackup, backupDirectory: '' })} sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}>默认</Button></Stack>}
         />
+        {backupMigrationActive && backupMigration && (
+          <Alert
+            severity="info"
+            action={
+              <Button size="small" color="inherit" onClick={() => navigate('/tasks')}>
+                前往任务中心
+              </Button>
+            }
+          >
+            <Stack spacing={0.75}>
+              <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                {backupMigration.stageMessage || '备份目录正在后台校验迁移中…'}
+              </Typography>
+              <LinearProgress
+                variant={backupMigration.progress > 0 ? 'determinate' : 'indeterminate'}
+                value={backupMigration.progress}
+                sx={{ borderRadius: 99, height: 6 }}
+              />
+              <Typography variant="caption" color="text.secondary">
+                迁移期间暂不可连续更换备份目录；如需改选其他目录，请先前往「任务中心」取消当前迁移任务后再重新选择。
+              </Typography>
+            </Stack>
+          </Alert>
+        )}
+        {!backupMigrationActive && backupMigration?.state === 'failed' && backupMigration.error && (
+          <Alert severity="error">
+            备份目录迁移失败（已安全回滚，原备份目录未改动）：{backupMigration.error}
+          </Alert>
+        )}
         <Typography variant="body2" color="text.secondary">已有备份文件：{overview.backupCount ?? 0} 个 · 最近备份：{overview.lastBackupAt ? new Date(overview.lastBackupAt).toLocaleString() : '暂无'}</Typography>
       </Stack>
     </SurfaceSection>
@@ -4347,7 +4708,8 @@ function AboutSection({ overview, health, system, setSystem, updateResult, check
   fnosManaged?: boolean
 }) {
   const navigate = useNavigate()
-  const showGatewayStatus = !clientCapabilities().canConfigureRuntime
+  const caps = clientCapabilities()
+  const showGatewayStatus = !caps.canConfigureRuntime
   const desktopUpdate = useDesktopOneClickUpdate(updateResult)
   return <Stack spacing={2}>
     <SurfaceSection
@@ -4379,6 +4741,9 @@ function AboutSection({ overview, health, system, setSystem, updateResult, check
         <BrandMark/>
         <Typography>软件版本：{buildInfo.version}</Typography>
         <Typography>构建时间：{buildInfo.buildTime}</Typography>
+        {caps.isPortableDesktop && (
+          <Typography>运行模式：Windows 绿色免安装便携版（所有数据与缓存保存于程序目录 portable-data 内）</Typography>
+        )}
         {showGatewayStatus && (
           <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
             <Typography>服务器连接：通过 NAS 网页网关自动连接</Typography>
@@ -4390,8 +4755,8 @@ function AboutSection({ overview, health, system, setSystem, updateResult, check
     </SurfaceSection>
     <SurfaceSection
       title="检查更新"
-      titleExtra={<HelpTip heading="更新机制说明" title={desktopUpdate.supported ? 'Windows 桌面端支持在核对官方 SHA-256 后自动拉起安装程序并退出覆盖升级；NAS / Docker 环境请手动更新镜像或安装包。网络不可达时不会影响应用启动。' : '当前仅检查 GitHub Release 并打开官方下载页面，不执行后台静默下载或强制安装；网络不可达时不会影响应用启动。'} />}
-      description={desktopUpdate.supported ? '检查 GitHub Release 新版本，支持桌面端校验后一键更新或打开官方发布页。' : '检查 GitHub Release 新版本并跳转官方下载页。'}
+      titleExtra={<HelpTip heading="更新机制说明" title={desktopUpdate.supported ? 'Windows 桌面端支持在核对官方 SHA-256 后自动拉起安装程序并退出覆盖升级；NAS / Docker 环境请手动更新镜像或安装包。网络不可达时不会影响应用启动。' : caps.isPortableDesktop ? '绿色便携版不拉起安装程序，避免向开始菜单与注册表留痕；请前往发布页下载新版便携版 .zip，解压覆盖程序文件并保留 portable-data 文件夹即可。' : '当前仅检查 GitHub Release 并打开官方下载页面，不执行后台静默下载或强制安装；网络不可达时不会影响应用启动。'} />}
+      description={desktopUpdate.supported ? '检查 GitHub Release 新版本，支持桌面端校验后一键更新或打开官方发布页。' : caps.isPortableDesktop ? '检查 GitHub Release 新版本，并跳转官方发布页下载新版绿色便携版 .zip 覆盖升级。' : '检查 GitHub Release 新版本并跳转官方下载页。'}
       action={
         <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
           <Button size="small" variant="outlined" disabled={desktopUpdate.busy} onClick={checkUpdates}>检查更新</Button>

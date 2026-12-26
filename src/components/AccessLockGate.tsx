@@ -1,9 +1,22 @@
 import LockRoundedIcon from '@mui/icons-material/LockRounded'
 import { Alert, Box, Button, Checkbox, CircularProgress, FormControlLabel, Paper, Stack, TextField, Typography } from '@mui/material'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { BrandMark } from '@/components/BrandMark'
 import { accessLock, type AccessLockStatus } from '@/services/accessLock'
 import { clientCapabilities } from '@/services/clientPlatform'
 import { isNetworkFailure, translateBridgeError } from '@/utils/bridgeErrorTranslator'
+
+const IDLE_LOCK_TIMEOUT_MS = 30 * 60 * 1000
+const IDLE_CHECK_INTERVAL_MS = 15_000
+
+function isAnyVideoActivelyPlaying(): boolean {
+  if (typeof document === 'undefined') return false
+  const videos = document.querySelectorAll('video')
+  for (const video of videos) {
+    if (!video.paused && !video.ended && video.readyState >= 2) return true
+  }
+  return false
+}
 
 function formatStartupConnectionError(rawMessage: string, isRemoteDesktop: boolean, isDesktop: boolean): string {
   if (!isNetworkFailure(rawMessage)) return translateBridgeError(rawMessage) || '无法读取访问密码锁状态。'
@@ -20,29 +33,46 @@ function formatStartupConnectionError(rawMessage: string, isRemoteDesktop: boole
 export function AccessLockGate({ children }: { children: React.ReactNode }) {
   const [status, setStatus] = useState<AccessLockStatus>()
   const [error, setError] = useState('')
+  const [lockNotice, setLockNotice] = useState('')
   const [waitingHint, setWaitingHint] = useState('')
   const [switchingLocal, setSwitchingLocal] = useState(false)
   const [reloadKey, setReloadKey] = useState(0)
+  const lastActivityRef = useRef(Date.now())
   const canConfigureRuntime = clientCapabilities().canConfigureRuntime
   const isRemoteDesktop = canConfigureRuntime && accessLock.currentRuntime()?.serverMode === 'Remote'
   useEffect(() => {
     let active = true
     let retryTimer: number | undefined
-    const delays = [600, 1000, 1200, 1500, 1800, 2000, 2200, 2500, 2500, 2500]
+    // Fast initial probes catch Bridge readiness immediately after process start,
+    // while keeping ~22 s total budget for first-run fresh DB initialization.
+    const delays = [180, 220, 260, 320, 400, 500, 700, 900, 1100, 1400, 1700, 2000, 2200, 2500, 2500, 2500, 2500]
     const refresh = (attempt = 0) => {
       setError('')
-      accessLock.status().then(value => {
+      accessLock.status(0).then(value => {
         if (!active) return
         setWaitingHint('')
+        // Non-remembered session must re-lock when reopened in a new tab / after closing the tab.
+        if (value.enabled && !value.locked && !value.remembered && !accessLock.hasTabUnlockedMarker()) {
+          void accessLock.lock().catch(() => { /* best effort clear server session */ })
+          setStatus({ ...value, locked: true })
+          return
+        }
+        lastActivityRef.current = Date.now()
         setStatus(value)
       })
         .catch(reason => {
           if (!active) return
           if (attempt < delays.length) {
-            if (attempt >= 2) {
-              setWaitingHint(isRemoteDesktop
+            if (isRemoteDesktop) {
+              setWaitingHint(attempt >= 5
                 ? `正在连接远程服务器（第 ${attempt + 1}/${delays.length + 1} 次尝试）…`
-                : `正在等待后台服务启动（第 ${attempt + 1}/${delays.length + 1} 次尝试）…`)
+                : '正在连接远程服务器…')
+            } else if (attempt >= 8) {
+              setWaitingHint(`正在等待本地后台服务就绪（第 ${attempt + 1}/${delays.length + 1} 次尝试）…`)
+            } else if (attempt >= 3) {
+              setWaitingHint('正在初始化本地数据库与服务，请稍候…')
+            } else {
+              setWaitingHint('正在启动本地媒体服务…')
             }
             retryTimer = window.setTimeout(() => refresh(attempt + 1), delays[attempt])
           } else {
@@ -57,6 +87,59 @@ export function AccessLockGate({ children }: { children: React.ReactNode }) {
     window.addEventListener('lmm:access-lock-changed', onChanged)
     return () => { active = false; if (retryTimer !== undefined) window.clearTimeout(retryTimer); window.removeEventListener('lmm:access-lock-changed', onChanged) }
   }, [reloadKey, isRemoteDesktop, canConfigureRuntime])
+
+  // Universal 30-minute idle auto-lock (applies whether "remember 30 days" is checked or not,
+  // controlled by the setting toggle, paused while an in-app video is actively playing).
+  const idleAutoLockActive = Boolean(status?.enabled && !status.locked && status.idleAutoLockEnabled !== false)
+  useEffect(() => {
+    if (!idleAutoLockActive) return
+    lastActivityRef.current = Date.now()
+    let lockedTriggered = false
+
+    const triggerIdleLock = () => {
+      if (lockedTriggered) return
+      lockedTriggered = true
+      setLockNotice('超过 30 分钟无操作，已自动锁定。')
+      void accessLock.lock().catch(() => { /* best effort clear server session */ })
+      setStatus(prev => (prev ? { ...prev, locked: true, remembered: false } : prev))
+    }
+
+    const touchActivity = () => {
+      const now = Date.now()
+      if (now - lastActivityRef.current > 1000) {
+        lastActivityRef.current = now
+      }
+    }
+
+    const checkIdle = () => {
+      if (isAnyVideoActivelyPlaying()) {
+        lastActivityRef.current = Date.now()
+        return
+      }
+      if (Date.now() - lastActivityRef.current >= IDLE_LOCK_TIMEOUT_MS) {
+        triggerIdleLock()
+      }
+    }
+
+    const onVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        checkIdle()
+      }
+    }
+
+    const events: Array<keyof WindowEventMap> = ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart']
+    events.forEach(name => window.addEventListener(name, touchActivity, { passive: true }))
+    window.addEventListener('focus', onVisibilityOrFocus)
+    document.addEventListener('visibilitychange', onVisibilityOrFocus)
+    const timer = window.setInterval(checkIdle, IDLE_CHECK_INTERVAL_MS)
+
+    return () => {
+      events.forEach(name => window.removeEventListener(name, touchActivity))
+      window.removeEventListener('focus', onVisibilityOrFocus)
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus)
+      window.clearInterval(timer)
+    }
+  }, [idleAutoLockActive])
 
   const switchToLocalMode = async () => {
     setSwitchingLocal(true)
@@ -88,18 +171,32 @@ export function AccessLockGate({ children }: { children: React.ReactNode }) {
     </Box>
   )
   if (!status) return (
-    <Box sx={{ minHeight: '100vh', display: 'grid', placeItems: 'center', p: 3 }}>
-      <Stack spacing={1.5} sx={{ alignItems: 'center' }}>
-        <CircularProgress size={28}/>
-        {waitingHint && <Typography variant="body2" color="text.secondary">{waitingHint}</Typography>}
+    <Box sx={{ minHeight: '100vh', display: 'grid', placeItems: 'center', bgcolor: 'background.default', p: 3 }}>
+      <Stack spacing={2} sx={{ alignItems: 'center' }}>
+        <BrandMark/>
+        <Stack direction="row" spacing={1.25} sx={{ alignItems: 'center' }}>
+          <CircularProgress size={18}/>
+          <Typography variant="body2" color="text.secondary">
+            {waitingHint || (isRemoteDesktop ? '正在连接远程服务器…' : '正在启动本地媒体服务…')}
+          </Typography>
+        </Stack>
       </Stack>
     </Box>
   )
   if (!status.enabled || !status.locked) return <>{children}</>
-  return <AccessLockScreen status={status} onUnlocked={() => { setStatus({ ...status, locked: false }); window.dispatchEvent(new Event('lmm:access-lock-changed')) }}/>
+  return <AccessLockScreen
+    status={status}
+    lockNotice={lockNotice}
+    onUnlocked={(remembered) => {
+      setLockNotice('')
+      lastActivityRef.current = Date.now()
+      setStatus({ ...status, locked: false, remembered })
+      window.dispatchEvent(new Event('lmm:access-lock-changed'))
+    }}
+  />
 }
 
-function AccessLockScreen({ status, onUnlocked }: { status: AccessLockStatus; onUnlocked: () => void }) {
+function AccessLockScreen({ status, lockNotice, onUnlocked }: { status: AccessLockStatus; lockNotice?: string; onUnlocked: (remembered: boolean) => void }) {
   const [password, setPassword] = useState('')
   const [remember, setRemember] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -112,13 +209,13 @@ function AccessLockScreen({ status, onUnlocked }: { status: AccessLockStatus; on
   const unlock = async () => {
     if (!password) { setError('请输入访问密码。'); return }
     setBusy(true); setError('')
-    try { await accessLock.unlock(password, remember); onUnlocked() }
+    try { await accessLock.unlock(password, remember); onUnlocked(remember) }
     catch (reason) { setError(reason instanceof Error ? reason.message : '解锁失败。') }
     finally { setBusy(false) }
   }
   const reset = async () => {
     setBusy(true); setError('')
-    try { await accessLock.reset(answer, newPassword, confirmPassword); onUnlocked() }
+    try { await accessLock.reset(answer, newPassword, confirmPassword); onUnlocked(false) }
     catch (reason) { setError(reason instanceof Error ? reason.message : '重置失败。') }
     finally { setBusy(false) }
   }
@@ -130,9 +227,17 @@ function AccessLockScreen({ status, onUnlocked }: { status: AccessLockStatus; on
           <LockRoundedIcon color="primary"/>
           <Box><Typography variant="h6" sx={{ fontWeight: 800 }}>本地媒体管理器</Typography><Typography variant="caption" color="text.secondary">访问已锁定</Typography></Box>
         </Box>
+        {lockNotice && <Alert severity="info">{lockNotice}</Alert>}
         {!forgot ? <>
           <TextField autoFocus fullWidth type="password" label="访问密码" value={password} onChange={event => setPassword(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') void unlock() }} disabled={busy}/>
-          <FormControlLabel control={<Checkbox checked={remember} onChange={event => setRemember(event.target.checked)}/>} label="在此设备记住 30 天"/>
+          <Box>
+            <FormControlLabel control={<Checkbox checked={remember} onChange={event => setRemember(event.target.checked)}/>} label="在此设备记住 30 天"/>
+            <Typography variant="caption" color="text.secondary" sx={{ display: 'block', pl: 3.75, mt: -0.5 }}>
+              {remember
+                ? '关闭标签页重开无需重输；若开启「无操作自动锁定」，闲置 30 分钟仍会自动锁定。'
+                : '未勾选时，关闭标签页后重新打开需重新输入密码。'}
+            </Typography>
+          </Box>
           {error && <Alert severity="error">{error}</Alert>}
           {status.retryAfterSeconds ? <Typography variant="caption" color="error.main">请等待 {status.retryAfterSeconds} 秒后重试。</Typography> : null}
           <Button variant="contained" size="large" onClick={() => void unlock()} disabled={busy}>{busy ? '解锁中…' : '解锁'}</Button>

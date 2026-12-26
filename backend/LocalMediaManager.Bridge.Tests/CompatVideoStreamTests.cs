@@ -186,4 +186,47 @@ public sealed class CompatVideoStreamTests
             try { System.IO.Directory.Delete(tempDir, true); } catch { }
         }
     }
+
+    [Fact]
+    public void DirectStreamAndWindowsGpuEncoders_BuildExpectedFfmpegArguments()
+    {
+        string[] dsAac = CompatVideoStreamService.BuildDirectStreamFfmpegArguments("/media/movie.mkv", startSeconds: 125.4, copyAudio: false);
+        Assert.Contains("-c:v", dsAac);
+        Assert.Equal("copy", dsAac[Array.IndexOf(dsAac, "-c:v") + 1]);
+        Assert.Contains("-c:a", dsAac);
+        Assert.Equal("aac", dsAac[Array.IndexOf(dsAac, "-c:a") + 1]);
+        Assert.Contains("-ss", dsAac);
+        Assert.Contains("frag_keyframe+empty_moov+default_base_moof", dsAac);
+
+        string[] dsCopyTs = CompatVideoStreamService.BuildDirectStreamFfmpegArguments("/media/clip.ts", startSeconds: 0, copyAudio: true);
+        Assert.Equal("copy", dsCopyTs[Array.IndexOf(dsCopyTs, "-c:v") + 1]);
+        Assert.Equal("copy", dsCopyTs[Array.IndexOf(dsCopyTs, "-c:a") + 1]);
+        Assert.Contains("aac_adtstoasc", dsCopyTs);
+
+        string[] nvProbe = HardwareTranscodeService.BuildWindowsProbeArguments("h264_nvenc");
+        Assert.Contains("h264_nvenc", nvProbe);
+        Assert.Contains("format=nv12", nvProbe);
+
+        var nvenc = new HardwareEncoderSelection("nvenc", "h264_nvenc", null, "NVENC");
+        string[] nvArgs = AdaptivePlaybackHlsService.BuildHlsFfmpegArguments(
+            "/media/hevc10.mkv", startSegment: 0, isRemux: false, deinterlace: false,
+            copyAudio: false, useMp4ToAnnexB: false, threadCount: 4, hardwareEncoder: nvenc);
+        Assert.Contains("h264_nvenc", nvArgs);
+        Assert.Contains("-cq", nvArgs);
+        Assert.DoesNotContain("libx264", nvArgs);
+
+        var qsv = new HardwareEncoderSelection("qsv", "h264_qsv", null, "QSV");
+        string[] qsvArgs = AdaptivePlaybackHlsService.BuildHlsFfmpegArguments(
+            "/media/hevc10.mkv", startSegment: 0, isRemux: false, deinterlace: false,
+            copyAudio: false, useMp4ToAnnexB: false, threadCount: 4, hardwareEncoder: qsv);
+        Assert.Contains("h264_qsv", qsvArgs);
+        Assert.Contains("-global_quality", qsvArgs);
+
+        var amf = new HardwareEncoderSelection("amf", "h264_amf", null, "AMF");
+        string[] amfArgs = AdaptivePlaybackHlsService.BuildHlsFfmpegArguments(
+            "/media/hevc10.mkv", startSegment: 0, isRemux: false, deinterlace: false,
+            copyAudio: false, useMp4ToAnnexB: false, threadCount: 4, hardwareEncoder: amf);
+        Assert.Contains("h264_amf", amfArgs);
+        Assert.Contains("-quality", amfArgs);
+    }
 }

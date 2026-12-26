@@ -1,4 +1,4 @@
-import { detectCookieSiteFromUrl, extractHostname, isJavBusDomain } from '../shared/siteConfig'
+import { detectCookieSiteFromUrl, extractHostname, isJavBusDomain, isLtxDomain } from '../shared/siteConfig'
 import { decodePairCode, isApiOnlyServerUrl } from '../shared/storage'
 import type {
   ExtensionConfig,
@@ -33,6 +33,7 @@ function setFeedback(el: HTMLElement, text: string, ok: boolean) {
 }
 
 function renderVisualControls(cfg: ExtensionConfig) {
+  $<HTMLInputElement>('toggleShowEditions').checked = cfg.showEditionBadges
   $<HTMLInputElement>('toggleHideOwned').checked = cfg.hideOwned
   $<HTMLInputElement>('toggleHideDeleted').checked = cfg.hideDeleted
 }
@@ -61,6 +62,7 @@ function renderCurrentSite(cfg: ExtensionConfig) {
   const host = extractHostname(activeTabUrl)
   const detected = detectCookieSiteFromUrl(activeTabUrl, cfg.javbusDomains)
   const isJavBus = isJavBusDomain(host, cfg.javbusDomains)
+  const isLtx = isLtxDomain(host)
 
   if (detected) {
     detectedCookieSiteKey = detected.siteKey
@@ -68,6 +70,10 @@ function renderCurrentSite(cfg: ExtensionConfig) {
     syncBtn.textContent = `一键同步 ${detected.label} Cookie 到 LMM`
     syncBtn.hidden = false
     syncBtn.disabled = !cfg.serverUrl || !cfg.token
+  } else if (isLtx) {
+    detectedCookieSiteKey = null
+    hostText.textContent = `${host}（已自动启用 LTX 站点打标）`
+    syncBtn.hidden = true
   } else {
     detectedCookieSiteKey = null
     hostText.textContent = host || activeTabUrl
@@ -76,7 +82,7 @@ function renderCurrentSite(cfg: ExtensionConfig) {
 
   // Allow 1-click adding any non-LMM http/https domain as a custom JavBus mirror
   const lmmHost = extractHostname(cfg.serverUrl)
-  const showAddMirror = Boolean(host) && !isJavBus && host !== lmmHost && !detected
+  const showAddMirror = Boolean(host) && !isJavBus && !isLtx && host !== lmmHost && !detected
   addMirrorBtn.hidden = !showAddMirror
   if (showAddMirror) {
     addMirrorBtn.textContent = `将 ${host} 添加为 JavBus 镜像`
@@ -142,6 +148,9 @@ async function bootstrap() {
   }
   await refreshPing()
 
+  $<HTMLInputElement>('toggleShowEditions').addEventListener('change', (e) => {
+    void saveVisualPatch({ showEditionBadges: (e.target as HTMLInputElement).checked })
+  })
   $<HTMLInputElement>('toggleHideOwned').addEventListener('change', (e) => {
     void saveVisualPatch({ hideOwned: (e.target as HTMLInputElement).checked })
   })

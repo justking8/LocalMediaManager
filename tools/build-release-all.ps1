@@ -297,6 +297,24 @@ try {
       productVersion = $verInfo.ProductVersion
       desktopPath = $null
     }
+
+    $portableScript = Join-Path $repoRoot 'tools\build-portable-zip.ps1'
+    if (Test-Path -LiteralPath $portableScript -PathType Leaf) {
+      Invoke-LoggedStep -Name "Windows Portable Zip Build ($Version)" -Command {
+        & $portableScript -Version $Version
+      }
+      $portableZipPath = Join-Path $outputRoot ("Local Media Manager_{0}_x64-portable.zip" -f $Version)
+      if (-not (Test-Path -LiteralPath $portableZipPath -PathType Leaf)) {
+        throw "Missing Windows portable zip: $portableZipPath"
+      }
+      $portableItem = Get-Item -LiteralPath $portableZipPath
+      $artifactsSummary['WindowsPortable'] = [ordered]@{
+        repoPath = $portableItem.FullName
+        bytes = $portableItem.Length
+        sha256 = (Get-FileHash -LiteralPath $portableItem.FullName -Algorithm SHA256).Hash
+        desktopPath = $null
+      }
+    }
   }
 
   # 4b. Browser Companion Extension Build (Chrome / Edge MV3 .zip)

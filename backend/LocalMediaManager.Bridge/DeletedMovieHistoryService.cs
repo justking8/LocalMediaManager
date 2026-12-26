@@ -44,7 +44,9 @@ public sealed record CodeCheckItemDto(
     string? LibraryName = null,
     bool HasSubtitle = false,
     bool IsUncensored = false,
-    bool Is4k = false);
+    bool Is4k = false,
+    string? MosaicEdition = null,
+    string? ResolutionLabel = null);
 
 public sealed record CodeCheckResponseDto(
     IReadOnlyList<CodeCheckItemDto> Items,
@@ -530,16 +532,72 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
             }
         }
 
-        // 1b. Batch load feature badges (subtitle / uncensored / 4K) for matched owned movies
+        // 1b. Batch load feature badges (subtitle / mosaic edition / real resolution) for matched owned movies
         var ownedMovieIds = ownedByNorm.Values.Select(v => v.Id)
             .Concat(ownedByCompact.Values.Select(v => v.Id))
             .Distinct()
             .ToArray();
         var subMovies = new HashSet<long>();
         var uncensoredMovies = new HashSet<long>();
+        var crackedMovies = new HashSet<long>();
+        var censoredMovies = new HashSet<long>();
         var fourKMovies = new HashSet<long>();
+        var resolutionRankByMovie = new Dictionary<long, (int Rank, string Label)>();
+        var movieCodesById = new Dictionary<long, string>();
+        var movieGenresById = new Dictionary<long, string[]>();
+        foreach (KeyValuePair<string, (long Id, double? Rating, string Title)> kv in ownedByNorm)
+            movieCodesById.TryAdd(kv.Value.Id, kv.Key);
+        foreach (KeyValuePair<string, (long Id, double? Rating, string Title, string Norm)> kv in ownedByCompact)
+            movieCodesById.TryAdd(kv.Value.Id, kv.Value.Norm);
+
+        static void RecordResolution(Dictionary<long, (int Rank, string Label)> map, long movieId, int rank, string label)
+        {
+            if (rank <= 0 || string.IsNullOrEmpty(label)) return;
+            if (!map.TryGetValue(movieId, out var existing) || rank > existing.Rank)
+                map[movieId] = (rank, label);
+        }
+
+        static (int Rank, string Label) ClassifyResolution(int width, int height, string fileName)
+        {
+            if (height >= 2000 || width >= 3600) return (5, "4K");
+            if (height >= 1400 || width >= 2500) return (4, "2K");
+            if (height >= 1000 || width >= 1800) return (3, "1080P");
+            if (height >= 680 || width >= 1200) return (2, "720P");
+            if (height > 0 || width > 0) return (1, "标清");
+            if (!string.IsNullOrWhiteSpace(fileName)) {
+                if (Regex.IsMatch(fileName, @"(?<![A-Z0-9])(?:4K|2160P|UHD)(?![A-Z0-9])", RegexOptions.IgnoreCase))
+                    return (5, "4K");
+                if (Regex.IsMatch(fileName, @"(?<![A-Z0-9])(?:2K|1440P)(?![A-Z0-9])", RegexOptions.IgnoreCase))
+                    return (4, "2K");
+                if (Regex.IsMatch(fileName, @"(?<![A-Z0-9])(?:1080P|FHD)(?![A-Z0-9])", RegexOptions.IgnoreCase))
+                    return (3, "1080P");
+                if (Regex.IsMatch(fileName, @"(?<![A-Z0-9])720P(?![A-Z0-9])", RegexOptions.IgnoreCase))
+                    return (2, "720P");
+            }
+            return (0, "");
+        }
+
         if (ownedMovieIds.Length > 0) {
             string idsJson = JsonSerializer.Serialize(ownedMovieIds);
+            bool hasHardcodedCol = await SqlitePriority.ColumnExistsAsync(conn, "Movies", "HasHardcodedSubtitle", token);
+            bool hasGenresCol = await SqlitePriority.ColumnExistsAsync(conn, "Movies", "Genres", token);
+            if (hasHardcodedCol || hasGenresCol) {
+                string hardExpr = hasHardcodedCol ? "COALESCE(HasHardcodedSubtitle, 0)" : "0";
+                string genreExpr = hasGenresCol ? "COALESCE(Genres, '')" : "''";
+                await using SqliteCommand mqMeta = conn.CreateCommand();
+                mqMeta.CommandText = $"SELECT Id, {hardExpr}, {genreExpr} FROM Movies WHERE Id IN (SELECT value FROM json_each($ids))";
+                mqMeta.Parameters.AddWithValueSafe("$ids", idsJson);
+                await using SqliteDataReader mr = await mqMeta.ExecuteReaderAsync(token);
+                while (await mr.ReadAsync(token)) {
+                    long mid = mr.GetInt64(0);
+                    if (mr.GetInt64(1) == 1) subMovies.Add(mid);
+                    string rawGenres = mr.IsDBNull(2) ? "" : mr.GetString(2);
+                    if (!string.IsNullOrWhiteSpace(rawGenres)) {
+                        string[] parsed = rawGenres.Split([',', '，', '/', '、', ';', '|'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                        if (parsed.Length > 0) movieGenresById[mid] = parsed;
+                    }
+                }
+            }
             if (await SqlitePriority.TableExistsAsync(conn, "MovieTags", token)
                 && await SqlitePriority.TableExistsAsync(conn, "Tags", token)) {
                 await using SqliteCommand tq = conn.CreateCommand();
@@ -555,14 +613,23 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
                     long mid = tr.GetInt64(0);
                     string tag = tr.IsDBNull(1) ? "" : tr.GetString(1);
                     if (tag is "字幕" or "中字" or "中文字幕" or "subtitle" or "sub") subMovies.Add(mid);
-                    if (tag is "无码" or "无码破解" or "ai-破解" or "破解" or "uncensored") uncensoredMovies.Add(mid);
-                    if (tag is "4k" or "uhd" or "2160p") fourKMovies.Add(mid);
+                    if (tag is "无码" or "無碼" or "无码流出" or "無碼流出" or "uncensored") uncensoredMovies.Add(mid);
+                    if (tag is "ai-破解" or "ai破解" or "破解" or "无码破解" or "無碼破解" or "去码" or "去碼" or "cracked") crackedMovies.Add(mid);
+                    if (tag is "有码" or "有碼" or "censored") censoredMovies.Add(mid);
+                    if (tag is "4k" or "uhd" or "2160p") {
+                        fourKMovies.Add(mid);
+                        RecordResolution(resolutionRankByMovie, mid, 5, "4K");
+                    }
                 }
             }
             if (await SqlitePriority.TableExistsAsync(conn, "MediaFiles", token)) {
+                bool hasWidthCol = await SqlitePriority.ColumnExistsAsync(conn, "MediaFiles", "ResolutionWidth", token);
+                bool hasFilePathCol = await SqlitePriority.ColumnExistsAsync(conn, "MediaFiles", "FilePath", token);
+                string widthExpr = hasWidthCol ? "COALESCE(ResolutionWidth, 0)" : "0";
+                string pathExpr = hasFilePathCol ? "COALESCE(FilePath, '')" : "''";
                 await using SqliteCommand fq = conn.CreateCommand();
-                fq.CommandText = """
-                    SELECT MovieId, MediaType, COALESCE(FileName,''), COALESCE(ResolutionHeight, 0)
+                fq.CommandText = $"""
+                    SELECT MovieId, MediaType, COALESCE(FileName,''), {pathExpr}, {widthExpr}, COALESCE(ResolutionHeight, 0)
                       FROM MediaFiles
                      WHERE MovieId IN (SELECT value FROM json_each($ids))
                        AND COALESCE(ExistsState,'') <> 'Missing'
@@ -573,13 +640,52 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
                     long mid = fr.GetInt64(0);
                     string mediaType = fr.IsDBNull(1) ? "" : fr.GetString(1);
                     string fileName = fr.IsDBNull(2) ? "" : fr.GetString(2);
-                    int height = fr.IsDBNull(3) ? 0 : fr.GetInt32(3);
-                    if (mediaType.Equals("Subtitle", StringComparison.OrdinalIgnoreCase)) subMovies.Add(mid);
-                    if (height >= 2000 || fileName.Contains("4K", StringComparison.OrdinalIgnoreCase) || fileName.Contains("2160p", StringComparison.OrdinalIgnoreCase))
-                        fourKMovies.Add(mid);
+                    string filePath = fr.IsDBNull(3) ? "" : fr.GetString(3);
+                    int width = fr.IsDBNull(4) ? 0 : fr.GetInt32(4);
+                    int height = fr.IsDBNull(5) ? 0 : fr.GetInt32(5);
+                    if (mediaType.Equals("Subtitle", StringComparison.OrdinalIgnoreCase)) {
+                        subMovies.Add(mid);
+                        continue;
+                    }
+                    if (!mediaType.Equals("Video", StringComparison.OrdinalIgnoreCase)) continue;
+
+                    string? parentDir = null;
+                    if (!string.IsNullOrWhiteSpace(filePath)) {
+                        try { parentDir = Path.GetFileName(Path.GetDirectoryName(filePath)); } catch { }
+                    }
+                    movieCodesById.TryGetValue(mid, out string? codeForMovie);
+                    movieGenresById.TryGetValue(mid, out string[]? genresForMovie);
+                    FileEditionInfo edition = FilenameSuffixTagService.DetectFileEdition(
+                        string.IsNullOrWhiteSpace(filePath) ? fileName : filePath,
+                        parentDir,
+                        isStandardScraped: true,
+                        movieCode: codeForMovie,
+                        genres: genresForMovie,
+                        checkSidecarSubtitles: false);
+                    if (edition.HasSubtitle) subMovies.Add(mid);
+                    if (edition.IsUncensored) uncensoredMovies.Add(mid);
+                    if (edition.IsCracked) crackedMovies.Add(mid);
+                    if (edition.IsCensored) censoredMovies.Add(mid);
+
+                    (int resRank, string resLabel) = ClassifyResolution(width, height, fileName);
+                    if (resRank > 0) {
+                        RecordResolution(resolutionRankByMovie, mid, resRank, resLabel);
+                        if (resRank == 5) fourKMovies.Add(mid);
+                    }
                 }
             }
         }
+
+        string ResolveMosaicEdition(long movieId)
+        {
+            if (uncensoredMovies.Contains(movieId)) return "无码";
+            if (crackedMovies.Contains(movieId)) return "破解";
+            if (censoredMovies.Contains(movieId)) return "有码";
+            return "有码";
+        }
+
+        string? ResolveResolutionLabel(long movieId) =>
+            resolutionRankByMovie.TryGetValue(movieId, out var r) ? r.Label : null;
 
         // 2. Load matching deleted history records
         var deletedByNorm = new Dictionary<string, DeletedMovieHistoryItemDto>(StringComparer.OrdinalIgnoreCase);
@@ -613,18 +719,26 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
 
             if (ownedByNorm.TryGetValue(norm, out var ownedExact)) {
                 ownedCount++;
+                string mosaic = ResolveMosaicEdition(ownedExact.Id);
+                string? resLabel = ResolveResolutionLabel(ownedExact.Id);
                 results.Add(new(raw, norm, "owned", MovieId: ownedExact.Id, Rating: ownedExact.Rating, Title: ownedExact.Title,
                     HasSubtitle: subMovies.Contains(ownedExact.Id),
-                    IsUncensored: uncensoredMovies.Contains(ownedExact.Id),
-                    Is4k: fourKMovies.Contains(ownedExact.Id)));
+                    IsUncensored: mosaic == "无码",
+                    Is4k: resLabel == "4K" || fourKMovies.Contains(ownedExact.Id),
+                    MosaicEdition: mosaic,
+                    ResolutionLabel: resLabel));
                 continue;
             }
             if (!strictUncensored && ownedByCompact.TryGetValue(compact, out var ownedFuzzy)) {
                 ownedCount++;
+                string mosaic = ResolveMosaicEdition(ownedFuzzy.Id);
+                string? resLabel = ResolveResolutionLabel(ownedFuzzy.Id);
                 results.Add(new(raw, norm, "owned", MovieId: ownedFuzzy.Id, Rating: ownedFuzzy.Rating, Title: ownedFuzzy.Title,
                     HasSubtitle: subMovies.Contains(ownedFuzzy.Id),
-                    IsUncensored: uncensoredMovies.Contains(ownedFuzzy.Id),
-                    Is4k: fourKMovies.Contains(ownedFuzzy.Id)));
+                    IsUncensored: mosaic == "无码",
+                    Is4k: resLabel == "4K" || fourKMovies.Contains(ownedFuzzy.Id),
+                    MosaicEdition: mosaic,
+                    ResolutionLabel: resLabel));
                 continue;
             }
             if (deletedByNorm.TryGetValue(norm, out var delExact)) {

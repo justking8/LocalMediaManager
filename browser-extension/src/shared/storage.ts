@@ -10,7 +10,7 @@ export const DEFAULT_CONFIG: ExtensionConfig = {
   cardVisualMode: 'scrim',
   hideOwned: false,
   hideDeleted: false,
-  showEditionBadges: false,
+  showEditionBadges: true,
   showFloatingBar: false,
   floatingBarCollapsed: false,
 }
@@ -54,7 +54,7 @@ export function normalizeConfig(raw?: Partial<ExtensionConfig> | null): Extensio
     cardVisualMode: 'scrim',
     hideOwned: Boolean(raw?.hideOwned),
     hideDeleted: Boolean(raw?.hideDeleted),
-    showEditionBadges: false,
+    showEditionBadges: raw?.showEditionBadges !== undefined ? Boolean(raw.showEditionBadges) : true,
     showFloatingBar: false,
     floatingBarCollapsed: Boolean(raw?.floatingBarCollapsed),
   }

@@ -17,5 +17,7 @@ export function movieWallPageCapacity(input: MovieWallCapacityInput): number | u
   const rowHeight = cardHeight + rowGap
   const availableHeight = Math.max(rowHeight, viewportHeight - containerTop - (input.bottomMargin ?? 16))
   const rows = Math.max(1, Math.ceil(availableHeight / rowHeight))
-  return Math.min(input.maxPageSize ?? 96, columns * rows)
+  const rawMax = input.maxPageSize ?? 120
+  const alignedMax = rawMax >= columns ? Math.floor(rawMax / columns) * columns : rawMax
+  return Math.min(alignedMax, columns * rows)
 }

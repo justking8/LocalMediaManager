@@ -23,6 +23,7 @@ export const ALL_METADATA_HEALTH_FIELDS: readonly MetadataHealthFieldOption[] = 
   { key: 'poster', label: '封面', group: 'core', defaultEnabled: true },
   { key: 'fanart', label: '背景图', group: 'core', defaultEnabled: true },
   { key: 'nfo', label: 'NFO 文件', group: 'core', defaultEnabled: true },
+  { key: 'subtitle', label: '中文字幕', group: 'core', defaultEnabled: true },
   { key: 'director', label: '导演', group: 'optional', defaultEnabled: false },
   { key: 'series', label: '系列', group: 'optional', defaultEnabled: false },
   { key: 'description', label: '剧情简介', group: 'optional', defaultEnabled: false },
@@ -64,10 +65,12 @@ export interface MetadataHealthRulesDialogProps {
   enabledFields: string[]
   hideRepeatedNoResult?: boolean
   autoSuppressedCount?: number
+  missingSubtitleCount?: number
   fields?: MetadataHealthField[]
   mode?: 'immediate' | 'draft'
   busy?: boolean
   returnTargetEl?: HTMLElement | null
+  playShrinkCueOnClose?: boolean
   onClose: () => void
   onApply: (nextFields: string[], nextHideRepeatedNoResult: boolean) => void | Promise<void>
 }
@@ -77,10 +80,12 @@ export function MetadataHealthRulesDialog({
   enabledFields,
   hideRepeatedNoResult = false,
   autoSuppressedCount = 0,
+  missingSubtitleCount,
   fields,
   mode = 'immediate',
   busy = false,
   returnTargetEl,
+  playShrinkCueOnClose = false,
   onClose,
   onApply,
 }: MetadataHealthRulesDialogProps) {
@@ -114,6 +119,10 @@ export function MetadataHealthRulesDialog({
 
   const closeWithShrink = useCallback(() => {
     if (shrinking) return
+    if (!playShrinkCueOnClose) {
+      onClose()
+      return
+    }
     const target = returnTargetEl ?? (document.querySelector('[data-guide-target="home-health-rules"]') as HTMLElement | null)
     const paperEl = (contentRef.current?.closest('.MuiDialog-paper') as HTMLElement | null)
       ?? (document.querySelector('.MuiDialog-root .MuiDialog-paper') as HTMLElement | null)
@@ -141,7 +150,7 @@ export function MetadataHealthRulesDialog({
       onClose()
       triggerTargetLandingCue(target, theme.palette.primary.main, '平时点这里即可调整')
     }, SHRINK_ANIMATION_MS)
-  }, [onClose, returnTargetEl, shrinking, theme.palette.primary.main])
+  }, [onClose, playShrinkCueOnClose, returnTargetEl, shrinking, theme.palette.primary.main])
 
   const handleApplyClick = async () => {
     if (busy || shrinking) return
@@ -156,8 +165,11 @@ export function MetadataHealthRulesDialog({
   const missingByKey = useMemo(() => {
     const map = new Map<string, number>()
     for (const item of fields ?? []) map.set(item.key.toLowerCase(), item.missing)
+    if (typeof missingSubtitleCount === 'number' && !map.has('subtitle')) {
+      map.set('subtitle', missingSubtitleCount)
+    }
     return map
-  }, [fields])
+  }, [fields, missingSubtitleCount])
 
   const draftSet = useMemo(() => new Set(draft), [draft])
   const toggleField = (key: string) => {
@@ -317,7 +329,7 @@ export function MetadataHealthRulesDialog({
                   )}
                 </Stack>
                 <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.4, lineHeight: 1.5 }}>
-                  普通同步无结果 ≥ 3 次、深度同步无结果 ≥ 1 次或 AI 补全无结果 ≥ 1 次，任一满足即不再计入「缺少信息 / 资料不完整」（排除网络/代理故障，不改动影片已有资料）。
+                  普通同步无结果/无新增 ≥ 3 次、深度同步无结果/无新增 ≥ 1 次、AI 补全无结果 ≥ 1 次或在线字幕无结果 ≥ 1 次，任一满足即自动归入对应「已忽略」列表（排除网络/代理/限流故障，不改动影片已有资料，可随时恢复检查）。
                 </Typography>
               </Box>
               <Switch
@@ -332,7 +344,7 @@ export function MetadataHealthRulesDialog({
       </DialogContent>
       <DialogActions sx={{ px: 2.5, py: 1.5, justifyContent: 'space-between' }}>
         <Button size="small" color="inherit" disabled={busy} onClick={() => setDraft([...DEFAULT_METADATA_HEALTH_FIELDS])}>
-          恢复默认 (9 项)
+          恢复默认 ({DEFAULT_METADATA_HEALTH_FIELDS.length} 项)
         </Button>
         <Stack direction="row" spacing={1}>
           <Button size="small" disabled={busy || shrinking} onClick={closeWithShrink}>取消</Button>

@@ -43,6 +43,7 @@ export function WorkspacePage({
   stickyToolbar = false,
   collapsibleToolbar = false,
   toolbarExtra,
+  toolbarEndExtra,
   toolbarHighlighted = false,
   headerMaxWidth = false,
   headerAlign = 'center',
@@ -67,6 +68,7 @@ export function WorkspacePage({
   stickyToolbar?: boolean
   collapsibleToolbar?: boolean
   toolbarExtra?: ReactNode
+  toolbarEndExtra?: ReactNode
   toolbarHighlighted?: boolean
   headerMaxWidth?: number | false
   headerAlign?: 'left' | 'center'
@@ -125,9 +127,10 @@ export function WorkspacePage({
             {headerSearch && <Box sx={{ flex: { xs: '1 1 100%', md: toolbarExtra ? '1 1 180px' : '1 1 240px' }, minWidth: { xs: 0, md: toolbarExtra ? 150 : 200 }, maxWidth: { xs: '100%', md: toolbarExtra ? 260 : 380 }, '& .MuiFormControl-root': { width: '100%', minWidth: 0 }, '& .MuiInputBase-root': { height: 36 } }}>{headerSearch}</Box>}
             {filters && <Box sx={{ flex: '0 1 auto', width: { xs: '100%', md: 'auto' }, minWidth: 0, '& .MuiButtonBase-root': { whiteSpace: 'nowrap' } }}>{filters}</Box>}
             {onClearFilters && activeFilterCount > 0 && <Button size="small" color="inherit" onClick={onClearFilters} sx={{ flexShrink: 0, minWidth: 40, height: 36 }}>清空</Button>}
-            {(toolbarExtra || hasActions) && <Box sx={{ ml: { xs: 0, md: 'auto' }, width: { xs: '100%', md: 'auto' }, display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap', justifyContent: { xs: 'flex-start', md: 'flex-end' } }}>
+            {(toolbarExtra || hasActions || toolbarEndExtra) && <Box sx={{ ml: { xs: 0, md: 'auto' }, width: { xs: '100%', md: 'auto' }, display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap', justifyContent: { xs: 'flex-start', md: 'flex-end' } }}>
               {toolbarExtra}
               {hasActions && <WorkspaceToolbar compact primaryActions={primaryActions} secondaryActions={secondaryActions} moreActions={moreActions}/>}
+              {toolbarEndExtra}
             </Box>}
           </Box>
         </Paper>

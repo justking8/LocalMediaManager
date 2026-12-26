@@ -1387,22 +1387,13 @@ export default function GuidePage() {
                         background: isSelected
                           ? `linear-gradient(135deg, ${alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.18 : 0.09)}, ${theme.palette.background.paper} 68%)`
                           : theme.palette.background.paper,
-                        transition: 'border-color .14s ease, background .14s ease',
+                        boxShadow: isSelected
+                          ? `0 2px 12px ${alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.24 : 0.14)}, inset 0 0 0 0.5px ${theme.palette.primary.main}`
+                          : 'none',
+                        transition: 'border-color .14s ease, background .14s ease, box-shadow .14s ease',
                         '&:hover': {
                           borderColor: alpha(theme.palette.primary.main, 0.55),
                         },
-                        '&::before': isSelected
-                          ? {
-                              content: '""',
-                              position: 'absolute',
-                              left: 0,
-                              top: 12,
-                              bottom: 12,
-                              width: 3.5,
-                              borderRadius: '0 4px 4px 0',
-                              bgcolor: 'primary.main',
-                            }
-                          : undefined,
                       })}
                     >
                       <Stack direction="row" spacing={0.85} sx={{ alignItems: 'flex-start', justifyContent: 'space-between' }}>

@@ -51,12 +51,16 @@ public sealed record MissingSubtitleMovieItemDto(
     string Code,
     string Title,
     long LibraryId,
-    string LibraryName);
+    string LibraryName,
+    string? IgnoreReason = null);
 
 public sealed record MissingSubtitlesReportDto(
     int TotalMissing,
     string PreferredLanguage,
-    IReadOnlyList<MissingSubtitleMovieItemDto> Items);
+    IReadOnlyList<MissingSubtitleMovieItemDto> Items,
+    bool Enabled = true,
+    IReadOnlyList<MissingSubtitleMovieItemDto>? IgnoredItems = null,
+    int TotalIgnored = 0);
 
 public sealed record LocalSubtitleScanResultDto(
     int Moved,
@@ -75,7 +79,9 @@ public sealed class SubtitleCatSyncService(
     string databasePath,
     VideoSubtitleService subtitleService,
     MetadataProviderSettingsService providerSettings,
-    TaskLogService taskLogs)
+    TaskLogService taskLogs,
+    MetadataHealthAnalysisService? healthService = null,
+    DashboardSnapshotService? dashboards = null)
 {
     public const string TaskTypeName = "SubtitleSync";
     private const string SubtitleCatOrigin = "https://www.subtitlecat.com";
@@ -85,6 +91,14 @@ public sealed class SubtitleCatSyncService(
     private const int ConsecutiveRateLimitBreakThreshold = 3;
     private const int NoResultCooldownDays = 7;
     private const int MaxDownloadBytes = 10 * 1024 * 1024;
+    private static readonly TimeSpan ReportCacheMinRebuildInterval = TimeSpan.FromSeconds(60);
+
+    private readonly object reportCacheGate = new();
+    private long reportCacheStamp;
+    private long reportCacheMainStamp;
+    private DateTimeOffset reportCacheBuiltAt;
+    private MissingSubtitlesReportDto? cachedFullReport;
+    private Task<MissingSubtitlesReportDto>? inFlightFullReport;
 
     private static readonly Regex SearchLinkRegex = new(
         @"<a\s+[^>]*href\s*=\s*[""'](?<href>/?subs/[^""'#?]+\.html)[""'][^>]*>(?<text>.*?)</a>",
@@ -105,6 +119,64 @@ public sealed class SubtitleCatSyncService(
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     private readonly SemaphoreSlim batchGate = new(1, 1);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, CancellationTokenSource> runningTasks = new();
+
+    public async Task RecoverInterruptedTasksAsync(CancellationToken token = default)
+    {
+        if (!File.Exists(databasePath)) return;
+        try
+        {
+            await SqliteBusyRetry.ExecuteAsync(async ct =>
+            {
+                await using var conn = await SqlitePriority.OpenAsync(databasePath, SqliteOpenMode.ReadWrite, ct, foreground: false);
+                if (!await SqlitePriority.TableExistsAsync(conn, "Tasks", ct)) return;
+                await using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    UPDATE Tasks
+                       SET Status='Failed', Stage='Interrupted',
+                           ResultSummary='服务重启导致上次字幕同步任务中断，请重新发起。',
+                           ErrorMessage='服务重启中断字幕同步',
+                           CompletedAt=$at, UpdatedAt=$at
+                     WHERE TaskType=$type AND Status IN ('Pending','Running','Retrying')
+                    """;
+                cmd.Parameters.AddWithValueSafe("$type", TaskTypeName);
+                cmd.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
+                await cmd.ExecuteNonQueryAsync(ct);
+            }, token);
+        }
+        catch { }
+    }
+
+    public async Task<TaskMutationResult> CancelAsync(long taskId)
+    {
+        if (runningTasks.TryGetValue(taskId, out CancellationTokenSource? cts))
+        {
+            try { await cts.CancelAsync(); } catch { }
+        }
+        bool updated = false;
+        await SqliteBusyRetry.ExecuteAsync(async ct =>
+        {
+            await using var conn = await SqlitePriority.OpenAsync(databasePath, SqliteOpenMode.ReadWrite, ct, foreground: true);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE Tasks
+                   SET CancellationRequested=1,
+                       Status=CASE WHEN Status IN ('Pending','Running','Retrying','Paused') THEN 'Cancelled' ELSE Status END,
+                       Stage=CASE WHEN Status IN ('Pending','Running','Retrying','Paused') THEN 'Cancelled' ELSE Stage END,
+                       ResultSummary=CASE WHEN Status IN ('Pending','Running','Retrying','Paused') THEN '字幕同步已取消' ELSE ResultSummary END,
+                       CompletedAt=CASE WHEN Status IN ('Pending','Running','Retrying','Paused') THEN $at ELSE CompletedAt END,
+                       UpdatedAt=$at
+                 WHERE Id=$id AND TaskType=$type
+                """;
+            cmd.Parameters.AddWithValueSafe("$id", taskId);
+            cmd.Parameters.AddWithValueSafe("$type", TaskTypeName);
+            cmd.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
+            updated = await cmd.ExecuteNonQueryAsync(ct) > 0;
+        }, CancellationToken.None);
+        return updated
+            ? new(taskId, "Cancelled", "字幕同步任务已取消。")
+            : new(taskId, "Cancelled", "字幕同步任务已停止。");
+    }
 
     public async Task<SubtitleSearchResultDto> SearchMovieSubtitlesAsync(long movieId, CancellationToken token)
     {
@@ -150,18 +222,160 @@ public sealed class SubtitleCatSyncService(
         string fileName = NormalizeDownloadFileName(command.FileName, fallbackName);
 
         await using var stream = new MemoryStream(content, writable: false);
-        return await subtitleService.UploadManagedSubtitleAsync(movieId, command.MediaFileId, fileName, stream, content.Length, token);
+        VideoSubtitleListDto updated = await subtitleService.UploadManagedSubtitleAsync(movieId, command.MediaFileId, fileName, stream, content.Length, token);
+        await MetadataHealthRules.ClearSubtitleNoResultAttemptsAsync(databasePath, movieId, CancellationToken.None);
+        InvalidateSubtitleCaches();
+        return updated;
     }
 
-    public async Task<MissingSubtitlesReportDto> ReadMissingSubtitlesReportAsync(CancellationToken token)
+    public void InvalidateCache()
+    {
+        lock (reportCacheGate) {
+            cachedFullReport = null;
+            reportCacheStamp = 0;
+            reportCacheMainStamp = 0;
+            reportCacheBuiltAt = DateTimeOffset.MinValue;
+        }
+    }
+
+    public async Task<MissingSubtitlesReportDto> ReadMissingSubtitlesReportAsync(
+        CancellationToken token,
+        int limit = 0,
+        bool forceRefresh = false)
+    {
+        MissingSubtitlesReportDto full = await GetOrBuildFullMissingSubtitlesReportAsync(token, forceRefresh);
+        return ProjectMissingSubtitlesReport(full, limit);
+    }
+
+    public async Task<MissingSubtitlesReportDto?> ReadMissingSubtitlesReportFastAsync(
+        CancellationToken token,
+        int limit = 0,
+        int maxWaitMs = 3500,
+        bool forceRefresh = false)
+    {
+        MissingSubtitlesReportDto? stale;
+        Task<MissingSubtitlesReportDto> task = AcquireFullReportTask(forceRefresh, out stale, out MissingSubtitlesReportDto? immediateHit);
+        if (immediateHit is not null)
+            return ProjectMissingSubtitlesReport(immediateHit, limit);
+
+        if (maxWaitMs <= 0)
+            return stale is not null ? ProjectMissingSubtitlesReport(stale, limit) : null;
+
+        try {
+            MissingSubtitlesReportDto completed = await task.WaitAsync(TimeSpan.FromMilliseconds(maxWaitMs), token);
+            return ProjectMissingSubtitlesReport(completed, limit);
+        } catch (TimeoutException) {
+            return stale is not null ? ProjectMissingSubtitlesReport(stale, limit) : null;
+        }
+    }
+
+    private Task<MissingSubtitlesReportDto> GetOrBuildFullMissingSubtitlesReportAsync(CancellationToken token, bool forceRefresh)
+    {
+        Task<MissingSubtitlesReportDto> task = AcquireFullReportTask(forceRefresh, out _, out MissingSubtitlesReportDto? immediateHit);
+        return immediateHit is not null ? Task.FromResult(immediateHit) : task.WaitAsync(token);
+    }
+
+    private Task<MissingSubtitlesReportDto> AcquireFullReportTask(
+        bool forceRefresh,
+        out MissingSubtitlesReportDto? staleSnapshot,
+        out MissingSubtitlesReportDto? immediateHit)
+    {
+        long stamp = SqlitePriority.ComputeDatabaseTicksStamp(databasePath);
+        long mainStamp = ReadDatabaseMainStamp(databasePath);
+        lock (reportCacheGate) {
+            staleSnapshot = cachedFullReport;
+            if (!forceRefresh && cachedFullReport is not null) {
+                if (reportCacheStamp == stamp) {
+                    immediateHit = cachedFullReport;
+                    return Task.FromResult(cachedFullReport);
+                }
+                if (reportCacheMainStamp == mainStamp && DateTimeOffset.UtcNow - reportCacheBuiltAt < ReportCacheMinRebuildInterval) {
+                    immediateHit = cachedFullReport;
+                    return Task.FromResult(cachedFullReport);
+                }
+            }
+            immediateHit = null;
+            if (inFlightFullReport is not null)
+                return inFlightFullReport;
+
+            var tcs = new TaskCompletionSource<MissingSubtitlesReportDto>(TaskCreationOptions.RunContinuationsAsynchronously);
+            inFlightFullReport = tcs.Task;
+            _ = PopulateFullMissingSubtitlesReportAsync(stamp, mainStamp, tcs);
+            return tcs.Task;
+        }
+    }
+
+    private async Task PopulateFullMissingSubtitlesReportAsync(
+        long stamp,
+        long mainStamp,
+        TaskCompletionSource<MissingSubtitlesReportDto> completion)
+    {
+        try {
+            MissingSubtitlesReportDto built = await BuildFullMissingSubtitlesReportAsync(CancellationToken.None);
+            lock (reportCacheGate) {
+                cachedFullReport = built;
+                reportCacheStamp = stamp;
+                reportCacheMainStamp = mainStamp;
+                reportCacheBuiltAt = DateTimeOffset.UtcNow;
+                if (ReferenceEquals(inFlightFullReport, completion.Task))
+                    inFlightFullReport = null;
+            }
+            completion.TrySetResult(built);
+        } catch (Exception ex) {
+            lock (reportCacheGate) {
+                if (ReferenceEquals(inFlightFullReport, completion.Task))
+                    inFlightFullReport = null;
+            }
+            completion.TrySetException(ex);
+        }
+    }
+
+    private async Task<MissingSubtitlesReportDto> BuildFullMissingSubtitlesReportAsync(CancellationToken token)
     {
         string lang = await ReadPreferredLanguageAsync(token);
-        BatchTargetSnapshot targets = await CollectBatchTargetsAsync(null, null, respectCooldown: false, token);
+        bool enabled = true;
+        if (File.Exists(databasePath)) {
+            await using SqliteConnection db = await SqlitePriority.OpenAsync(databasePath, SqliteOpenMode.ReadOnly, token);
+            IReadOnlyList<string> enabledFields = await MetadataHealthRules.ReadEnabledFieldsAsync(db, token);
+            enabled = MetadataHealthRules.IsSubtitleCheckEnabled(enabledFields);
+        }
+        if (!enabled)
+            return new(0, lang, [], Enabled: false, IgnoredItems: [], TotalIgnored: 0);
+
+        BatchTargetSnapshot targets = await CollectBatchTargetsAsync(null, null, respectCooldown: false, excludeIgnored: true, token);
         var items = targets.Eligible
-            .Take(200)
             .Select(x => new MissingSubtitleMovieItemDto(x.MovieId, x.Code, x.Title, x.LibraryId, x.LibraryName))
             .ToArray();
-        return new(targets.Eligible.Count, lang, items);
+        var ignoredItems = targets.Ignored
+            .Select(x => new MissingSubtitleMovieItemDto(x.MovieId, x.Code, x.Title, x.LibraryId, x.LibraryName, x.IgnoreReason))
+            .ToArray();
+        return new(targets.Eligible.Count, lang, items, Enabled: true, IgnoredItems: ignoredItems, TotalIgnored: targets.Ignored.Count);
+    }
+
+    private static MissingSubtitlesReportDto ProjectMissingSubtitlesReport(MissingSubtitlesReportDto full, int limit)
+    {
+        int safeLimit = limit <= 0 ? int.MaxValue : Math.Clamp(limit, 1, 100_000);
+        if (full.Items.Count <= safeLimit && (full.IgnoredItems?.Count ?? 0) <= safeLimit)
+            return full;
+        return full with {
+            Items = full.Items.Take(safeLimit).ToArray(),
+            IgnoredItems = (full.IgnoredItems ?? []).Take(safeLimit).ToArray(),
+        };
+    }
+
+    private static long ReadDatabaseMainStamp(string path)
+    {
+        try { return File.GetLastWriteTimeUtc(path).Ticks; }
+        catch { return 0; }
+    }
+
+    private void InvalidateSubtitleCaches()
+    {
+        InvalidateCache();
+        LibraryCacheVersion.BumpMetadata(databasePath);
+        SmartOrganizationReader.Invalidate(databasePath);
+        healthService?.Invalidate();
+        dashboards?.Invalidate();
     }
 
     public async Task<LocalSubtitleScanResultDto> ScanLocalSubtitlesAsync(CancellationToken token)
@@ -179,6 +393,7 @@ public sealed class SubtitleCatSyncService(
             return new(0, 0, 0, 0, "没有启用的本地媒体库。");
 
         SubtitleAutoManageSummary summary = await subtitleService.AutoManageSidecarSubtitlesForLibrariesAsync(libIds, token);
+        InvalidateSubtitleCaches();
         string msg = summary.Moved + summary.Copied > 0
             ? $"本地字幕扫描完成：移入软件目录 {summary.Moved} 条，复制托管 {summary.Copied} 条，原地识别/跳过 {summary.Skipped} 条。"
             : $"本地字幕扫描完成：已原地识别并保留原目录外挂字幕（共 {summary.Skipped} 条；如需移入软件目录可在媒体库编辑中开启「移动外挂字幕到软件目录」）。";
@@ -194,7 +409,7 @@ public sealed class SubtitleCatSyncService(
         var allEligible = new List<EligibleMovieRow>();
         var seen = new HashSet<long>();
         foreach (long libId in libraryIds.Where(id => id > 0).Distinct()) {
-            BatchTargetSnapshot targets = await CollectBatchTargetsAsync(null, libId, respectCooldown: true, token);
+            BatchTargetSnapshot targets = await CollectBatchTargetsAsync(null, libId, respectCooldown: true, excludeIgnored: true, token);
             foreach (EligibleMovieRow row in targets.Eligible) {
                 if (seen.Add(row.MovieId)) allEligible.Add(row);
             }
@@ -208,7 +423,8 @@ public sealed class SubtitleCatSyncService(
 
     public async Task<SubtitleBatchCompletePreviewDto> PreviewBatchAsync(SubtitleBatchCompletePreviewCommand command, CancellationToken token)
     {
-        BatchTargetSnapshot targets = await CollectBatchTargetsAsync(command.MovieIds, command.LibraryId, respectCooldown: false, token);
+        bool explicitSelection = command.MovieIds is { Count: > 0 };
+        BatchTargetSnapshot targets = await CollectBatchTargetsAsync(command.MovieIds, command.LibraryId, respectCooldown: false, excludeIgnored: !explicitSelection, token);
         return new(
             EligibleCount: targets.Eligible.Count,
             SkippedHasSubtitleCount: targets.SkippedHasSubtitle,
@@ -220,9 +436,10 @@ public sealed class SubtitleCatSyncService(
     {
         string lang = await ReadPreferredLanguageAsync(token);
         string langLabel = LanguageDisplayLabel(lang);
-        BatchTargetSnapshot targets = await CollectBatchTargetsAsync(command.MovieIds, command.LibraryId, respectCooldown: false, token);
+        bool explicitSelection = command.MovieIds is { Count: > 0 };
+        BatchTargetSnapshot targets = await CollectBatchTargetsAsync(command.MovieIds, command.LibraryId, respectCooldown: false, excludeIgnored: !explicitSelection, token);
         if (targets.Eligible.Count == 0) {
-            return new(null, 0, $"没有需要补全{langLabel}字幕的标准番号影片（均已有字幕、自带硬字幕或无标准番号）。");
+            return new(null, 0, $"没有需要补全{langLabel}字幕的标准番号影片（均已有字幕、自带字幕、已忽略或无标准番号）。");
         }
         long taskId = await CreateTaskAsync("Manual", targets.Eligible.Count, lang, token);
         List<EligibleMovieRow> snapshot = targets.Eligible;
@@ -240,7 +457,7 @@ public sealed class SubtitleCatSyncService(
         string lang = await ReadPreferredLanguageAsync(token);
         string langLabel = LanguageDisplayLabel(lang);
         // No artificial 80-movie cap: process all remaining eligible movies slowly with jitter + backoff + 7-day cooldown
-        BatchTargetSnapshot targets = await CollectBatchTargetsAsync(null, null, respectCooldown: true, token);
+        BatchTargetSnapshot targets = await CollectBatchTargetsAsync(null, null, respectCooldown: true, excludeIgnored: true, token);
         if (targets.Eligible.Count == 0) {
             long emptyTaskId = await CreateTaskAsync("Scheduled", 0, lang, token);
             await CompleteTaskAsync(emptyTaskId, "Completed", $"全部标准番号影片均已有字幕或处于冷却期，无需补全{langLabel}字幕。", null, 0, token);
@@ -254,7 +471,10 @@ public sealed class SubtitleCatSyncService(
 
     private async Task RunBatchWorkerAsync(long taskId, List<EligibleMovieRow> targets, string trigger, string lang, CancellationToken token = default)
     {
-        await batchGate.WaitAsync(token);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        runningTasks[taskId] = linkedCts;
+        CancellationToken effectiveToken = linkedCts.Token;
+        bool gateAcquired = false;
         int downloaded = 0;
         int notFound = 0;
         int failed = 0;
@@ -262,46 +482,51 @@ public sealed class SubtitleCatSyncService(
         int consecutiveRateLimits = 0;
         bool pausedByRateLimit = false;
         string langLabel = LanguageDisplayLabel(lang);
-        Dictionary<string, long> cooldownMap = await ReadNoResultCooldownMapAsync(token);
+        Dictionary<string, long> cooldownMap = new(StringComparer.OrdinalIgnoreCase);
         bool cooldownDirty = false;
         try {
+            await batchGate.WaitAsync(effectiveToken);
+            gateAcquired = true;
+            cooldownMap = await ReadNoResultCooldownMapAsync(effectiveToken);
             string triggerLabel = trigger switch { "Scheduled" => "定时计划", "PostScan" => "扫描后自动补全", _ => "手动批量" };
-            await taskLogs.WriteAsync(taskId, "Info", $"开始执行标准番号{langLabel}字幕同步（触发：{triggerLabel}，待处理 {targets.Count} 部，慢速随机间隔防风控）。", token);
+            await taskLogs.WriteAsync(taskId, "Info", $"开始执行标准番号{langLabel}字幕同步（触发：{triggerLabel}，待处理 {targets.Count} 部，慢速随机间隔防风控）。", effectiveToken);
 
             for (int i = 0; i < targets.Count; i++) {
-                token.ThrowIfCancellationRequested();
+                effectiveToken.ThrowIfCancellationRequested();
                 EligibleMovieRow row = targets[i];
                 try {
-                    VideoSubtitleListDto current = await subtitleService.ListAsync(row.MovieId, null, token);
+                    VideoSubtitleListDto current = await subtitleService.ListAsync(row.MovieId, null, effectiveToken);
                     if (current.Items.Count > 0) {
                         processed++;
-                        await UpdateTaskProgressAsync(taskId, processed, $"已跳过 {row.Code}（已有字幕）", token);
+                        await UpdateTaskProgressAsync(taskId, processed, $"已跳过 {row.Code}（已有字幕）", effectiveToken);
                         continue;
                     }
 
-                    IReadOnlyList<SubtitleSearchCandidateDto> candidates = await SearchSubtitleCatAsync(row.Code, lang, token);
+                    IReadOnlyList<SubtitleSearchCandidateDto> candidates = await SearchSubtitleCatAsync(row.Code, lang, effectiveToken);
                     consecutiveRateLimits = 0;
 
                     if (candidates.Count == 0) {
                         notFound++;
                         cooldownMap[$"{row.MovieId}:{lang}"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                         cooldownDirty = true;
-                        await taskLogs.WriteAsync(taskId, "Info", $"{row.Code}：未找到{langLabel}字幕（已记入 7 天自动冷却）。", token);
+                        await MetadataHealthRules.RecordNoResultAttemptAsync(databasePath, row.MovieId, "subtitle", CancellationToken.None);
+                        await taskLogs.WriteAsync(taskId, "Info", $"{row.Code}：未找到{langLabel}字幕（已记入 7 天自动冷却与无结果记录）。", effectiveToken);
                     } else {
                         SubtitleSearchCandidateDto best = candidates[0];
-                        byte[] bytes = await FetchSubtitleBytesAsync(best.DownloadUrl, token);
+                        byte[] bytes = await FetchSubtitleBytesAsync(best.DownloadUrl, effectiveToken);
                         if (!LooksLikeValidSubtitleContent(bytes)) {
                             consecutiveRateLimits++;
                             failed++;
-                            await taskLogs.WriteAsync(taskId, "Warning", $"{row.Code}：返回内容疑似限流或非有效字幕，已跳过。", token);
+                            await taskLogs.WriteAsync(taskId, "Warning", $"{row.Code}：返回内容疑似限流或非有效字幕，已跳过。", effectiveToken);
                         } else {
                             await using var ms = new MemoryStream(bytes, writable: false);
                             string fileName = NormalizeDownloadFileName(best.FileName, $"{row.Code}.{lang}.srt");
-                            await subtitleService.UploadManagedSubtitleAsync(row.MovieId, null, fileName, ms, bytes.Length, token);
+                            await subtitleService.UploadManagedSubtitleAsync(row.MovieId, null, fileName, ms, bytes.Length, effectiveToken);
                             cooldownMap.Remove($"{row.MovieId}:{lang}");
                             cooldownDirty = true;
+                            await MetadataHealthRules.ClearSubtitleNoResultAttemptsAsync(databasePath, row.MovieId, CancellationToken.None);
                             downloaded++;
-                            await taskLogs.WriteAsync(taskId, "Info", $"{row.Code}：已下载并托管{langLabel}字幕（{fileName}）。", token);
+                            await taskLogs.WriteAsync(taskId, "Info", $"{row.Code}：已下载并托管{langLabel}字幕（{fileName}）。", effectiveToken);
                         }
                     }
                 } catch (OperationCanceledException) {
@@ -309,35 +534,36 @@ public sealed class SubtitleCatSyncService(
                 } catch (RateLimitPauseException rlEx) {
                     consecutiveRateLimits++;
                     failed++;
-                    await taskLogs.WriteAsync(taskId, "Warning", $"{row.Code}：触发来源限流/风控（{rlEx.Message}，连续第 {consecutiveRateLimits} 次）。", token);
+                    await taskLogs.WriteAsync(taskId, "Warning", $"{row.Code}：触发来源限流/风控（{rlEx.Message}，连续第 {consecutiveRateLimits} 次）。", effectiveToken);
                     if (consecutiveRateLimits >= ConsecutiveRateLimitBreakThreshold) {
                         pausedByRateLimit = true;
-                        await taskLogs.WriteAsync(taskId, "Warning", $"连续 {consecutiveRateLimits} 次遇到来源限流/风控，已暂停本轮以保护 IP；下次自动从剩余 {targets.Count - processed - 1} 部未补影片继续。", token);
+                        await taskLogs.WriteAsync(taskId, "Warning", $"连续 {consecutiveRateLimits} 次遇到来源限流/风控，已暂停本轮以保护 IP；下次自动从剩余 {targets.Count - processed - 1} 部未补影片继续。", effectiveToken);
                         break;
                     }
                     int backoffSeconds = consecutiveRateLimits == 1 ? 30 : 90;
-                    await taskLogs.WriteAsync(taskId, "Info", $"防风控退避等待 {backoffSeconds} 秒后继续…", token);
-                    await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), token);
+                    await taskLogs.WriteAsync(taskId, "Info", $"防风控退避等待 {backoffSeconds} 秒后继续…", effectiveToken);
+                    await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), effectiveToken);
                 } catch (Exception ex) {
                     failed++;
-                    await taskLogs.WriteAsync(taskId, "Warning", $"{row.Code}：字幕获取失败（{FormatFriendlyNetworkError(ex)}）。", token);
+                    await taskLogs.WriteAsync(taskId, "Warning", $"{row.Code}：字幕获取失败（{FormatFriendlyNetworkError(ex)}）。", effectiveToken);
                 }
 
                 processed++;
-                await UpdateTaskProgressAsync(taskId, processed, $"已处理 {processed}/{targets.Count}（成功 {downloaded}）", token);
+                await UpdateTaskProgressAsync(taskId, processed, $"已处理 {processed}/{targets.Count}（成功 {downloaded}）", effectiveToken);
                 if (i + 1 < targets.Count) {
                     int jitterMs = Random.Shared.Next(MinPoliteDelayMs, MaxPoliteDelayMs + 1);
-                    await Task.Delay(jitterMs, token);
+                    await Task.Delay(jitterMs, effectiveToken);
                 }
             }
 
-            if (cooldownDirty) await SaveNoResultCooldownMapAsync(cooldownMap, token);
+            if (cooldownDirty) await SaveNoResultCooldownMapAsync(cooldownMap, effectiveToken);
+            if (downloaded > 0 || notFound > 0) InvalidateSubtitleCaches();
 
             string summary = pausedByRateLimit
                 ? $"{langLabel}字幕同步因来源限流已温和暂停：已完成 {processed}/{targets.Count}，成功 {downloaded} 部，未找到 {notFound} 部，剩余影片将在下次自动续跑。"
                 : $"{langLabel}字幕同步完成：成功下载 {downloaded} 部，未找到 {notFound} 部，失败 {failed} 部（共 {targets.Count} 部）。";
             string finalStatus = pausedByRateLimit || (failed > 0 && downloaded == 0 && notFound == 0) ? "CompletedWithWarnings" : "Completed";
-            await CompleteTaskAsync(taskId, finalStatus, summary, null, processed, token);
+            await CompleteTaskAsync(taskId, finalStatus, summary, null, processed, effectiveToken);
         } catch (OperationCanceledException) {
             if (cooldownDirty) await SaveNoResultCooldownMapAsync(cooldownMap, CancellationToken.None);
             await CompleteTaskAsync(taskId, "Cancelled", $"字幕同步已取消（已完成 {processed}/{targets.Count}，成功 {downloaded}）。", null, processed, CancellationToken.None);
@@ -346,7 +572,8 @@ public sealed class SubtitleCatSyncService(
             await taskLogs.WriteAsync(taskId, "Error", $"字幕同步任务异常终止：{ex.Message}", CancellationToken.None);
             await CompleteTaskAsync(taskId, "Failed", $"字幕同步失败：{ex.Message}", ex.Message, processed, CancellationToken.None);
         } finally {
-            batchGate.Release();
+            runningTasks.TryRemove(taskId, out _);
+            if (gateAcquired) batchGate.Release();
         }
     }
 
@@ -621,23 +848,26 @@ public sealed class SubtitleCatSyncService(
         }
     }
 
-    private sealed record EligibleMovieRow(long MovieId, string Code, string Title, long LibraryId, string LibraryName);
+    private sealed record EligibleMovieRow(long MovieId, string Code, string Title, long LibraryId, string LibraryName, string? IgnoreReason = null);
 
     private sealed record BatchTargetSnapshot(
         List<EligibleMovieRow> Eligible,
         int SkippedHasSubtitle,
-        int SkippedNoCode);
+        int SkippedNoCode,
+        List<EligibleMovieRow> Ignored);
 
     private async Task<BatchTargetSnapshot> CollectBatchTargetsAsync(
         IReadOnlyList<long>? movieIds,
         long? libraryId,
         bool respectCooldown,
+        bool excludeIgnored,
         CancellationToken token)
     {
         var eligible = new List<EligibleMovieRow>();
+        var ignored = new List<EligibleMovieRow>();
         int skippedHasSub = 0;
         int skippedNoCode = 0;
-        if (!File.Exists(databasePath)) return new(eligible, 0, 0);
+        if (!File.Exists(databasePath)) return new(eligible, 0, 0, ignored);
 
         string lang = await ReadPreferredLanguageAsync(token);
         Dictionary<string, long> cooldownMap = respectCooldown
@@ -645,8 +875,27 @@ public sealed class SubtitleCatSyncService(
             : [];
         long cooldownCutoff = DateTimeOffset.UtcNow.AddDays(-NoResultCooldownDays).ToUnixTimeSeconds();
 
-        var candidates = new List<(long MovieId, string Code, string Title, long LibraryId, string LibraryName, bool HasSubTag, bool HasHardcodedFile)>();
+        HashSet<long> hardcodedIds;
+        HashSet<long> manualIgnoredSubIds;
+        HashSet<long> autoSuppressedSubIds;
+        var libraryRootFolders = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var candidates = new List<(long MovieId, string Code, string Title, long LibraryId, string LibraryName, bool HasSubTag, bool HasHardcodedFile, string[] VideoPaths)>();
         await using (SqliteConnection db = await SqlitePriority.OpenAsync(databasePath, SqliteOpenMode.ReadOnly, token)) {
+            hardcodedIds = await MetadataHealthRules.ReadHardcodedSubtitleMovieIdsAsync(db, token);
+            manualIgnoredSubIds = await MetadataHealthRules.ReadManualIgnoredSubtitleMovieIdsAsync(db, token);
+            bool hideRepeatedNoResult = await MetadataHealthRules.ReadHideRepeatedNoResultAsync(db, token);
+            autoSuppressedSubIds = hideRepeatedNoResult
+                ? await MetadataHealthRules.ReadAutoSuppressedSubtitleMovieIdsAsync(db, token)
+                : [];
+            if (await SqlitePriority.TableExistsAsync(db, "LibraryFolders", token)) {
+                await using SqliteCommand lfCmd = db.CreateCommand();
+                lfCmd.CommandText = "SELECT FolderPath FROM LibraryFolders WHERE COALESCE(IsEnabled, 1) = 1 AND trim(COALESCE(FolderPath, '')) <> ''";
+                await using SqliteDataReader lfReader = await lfCmd.ExecuteReaderAsync(token);
+                while (await lfReader.ReadAsync(token)) {
+                    string fp = lfReader.GetString(0).Trim();
+                    if (!string.IsNullOrEmpty(fp)) libraryRootFolders.Add(fp);
+                }
+            }
             bool hasIsFolder = await SqlitePriority.ColumnExistsAsync(db, "Libraries", "IsFolder", token);
             string isFolderCond = hasIsFolder ? "COALESCE(l.IsFolder, 0) = 0" : "1=1";
             var where = new List<string> {
@@ -662,7 +911,7 @@ public sealed class SubtitleCatSyncService(
             }
             if (movieIds is { Count: > 0 }) {
                 long[] ids = movieIds.Where(id => id > 0).Distinct().Take(2000).ToArray();
-                if (ids.Length == 0) return new(eligible, 0, 0);
+                if (ids.Length == 0) return new(eligible, 0, 0, ignored);
                 string ph = string.Join(",", ids.Select((_, idx) => $"$m{idx}"));
                 where.Add($"m.Id IN ({ph})");
                 for (int i = 0; i < ids.Length; i++) cmd.Parameters.AddWithValueSafe($"$m{i}", ids[i]);
@@ -689,8 +938,8 @@ public sealed class SubtitleCatSyncService(
             await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token)) {
                 string joinedPaths = reader.IsDBNull(6) ? string.Empty : reader.GetString(6);
-                bool hasHardcoded = joinedPaths.Split('|', StringSplitOptions.RemoveEmptyEntries)
-                    .Any(p => HasHardcodedSubtitleIndicator(Path.GetFileName(p)));
+                string[] videoPaths = joinedPaths.Split('|', StringSplitOptions.RemoveEmptyEntries);
+                bool hasHardcoded = videoPaths.Any(p => HasHardcodedSubtitleIndicator(Path.GetFileName(p)));
                 candidates.Add((
                     reader.GetInt64(0),
                     reader.GetString(1),
@@ -698,32 +947,46 @@ public sealed class SubtitleCatSyncService(
                     reader.GetInt64(3),
                     reader.GetString(4),
                     reader.GetInt64(5) == 1,
-                    hasHardcoded));
+                    hasHardcoded,
+                    videoPaths));
             }
         }
 
+        // Pre-filter candidates needing filesystem subtitle checks, then inspect in a single batched pass
+        // (zero N+1 SQLite connections, directory-grouped sidecar scan).
+        var needFsCheck = new List<(long MovieId, string Code, IReadOnlyList<string> VideoPaths)>(candidates.Count);
+        var normalizedCodes = new Dictionary<long, string>(candidates.Count);
+        foreach (var c in candidates) {
+            string normalized = NormalizeStandardCode(c.Code);
+            if (string.IsNullOrWhiteSpace(normalized)) continue;
+            normalizedCodes[c.MovieId] = normalized;
+            if (c.HasSubTag || c.HasHardcodedFile || hardcodedIds.Contains(c.MovieId)) continue;
+            needFsCheck.Add((c.MovieId, normalized, c.VideoPaths));
+        }
+        HashSet<long> moviesWithSubtitles = await subtitleService.FindMovieIdsWithSubtitlesBatchAsync(needFsCheck, libraryRootFolders, token);
+
         foreach (var c in candidates) {
             token.ThrowIfCancellationRequested();
-            string normalized = NormalizeStandardCode(c.Code);
-            if (string.IsNullOrWhiteSpace(normalized)) {
+            if (!normalizedCodes.TryGetValue(c.MovieId, out string? normalized)) {
                 skippedNoCode++;
                 continue;
             }
-            if (c.HasSubTag || c.HasHardcodedFile) {
+            if (c.HasSubTag || c.HasHardcodedFile || hardcodedIds.Contains(c.MovieId) || moviesWithSubtitles.Contains(c.MovieId)) {
                 skippedHasSub++;
+                continue;
+            }
+            bool isManualIgnored = manualIgnoredSubIds.Contains(c.MovieId);
+            bool isAutoSuppressed = !isManualIgnored && autoSuppressedSubIds.Contains(c.MovieId);
+            if (excludeIgnored && (isManualIgnored || isAutoSuppressed)) {
+                ignored.Add(new(c.MovieId, normalized, c.Title, c.LibraryId, c.LibraryName, isManualIgnored ? "manual" : "auto-no-result"));
                 continue;
             }
             if (respectCooldown && cooldownMap.TryGetValue($"{c.MovieId}:{lang}", out long lastAt) && lastAt >= cooldownCutoff) {
                 continue;
             }
-            VideoSubtitleListDto existing = await subtitleService.ListAsync(c.MovieId, null, token);
-            if (existing.Items.Count > 0) {
-                skippedHasSub++;
-                continue;
-            }
             eligible.Add(new(c.MovieId, normalized, c.Title, c.LibraryId, c.LibraryName));
         }
-        return new(eligible, skippedHasSub, skippedNoCode);
+        return new(eligible, skippedHasSub, skippedNoCode, ignored);
     }
 
     private async Task<string> ReadPreferredLanguageAsync(CancellationToken token)

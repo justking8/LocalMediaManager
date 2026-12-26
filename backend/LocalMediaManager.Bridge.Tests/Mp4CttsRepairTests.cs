@@ -261,6 +261,40 @@ public sealed class Mp4CttsRepairTests : IDisposable
         Assert.Equal(0, backwards);
     }
 
+    [Fact]
+    public void AdaptivePlaybackHlsService_SoftwareThreadCapAndChromiumMkvDirectPlayPolicy()
+    {
+        Assert.Equal(2, AdaptivePlaybackHlsService.ResolveSoftwareThreadCount(2));
+        Assert.Equal(3, AdaptivePlaybackHlsService.ResolveSoftwareThreadCount(4));
+        Assert.Equal(4, AdaptivePlaybackHlsService.ResolveSoftwareThreadCount(6));
+        Assert.Equal(6, AdaptivePlaybackHlsService.ResolveSoftwareThreadCount(8));
+        Assert.Equal(6, AdaptivePlaybackHlsService.ResolveSoftwareThreadCount(16));
+
+        const string webView2Ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+        const string safariUa = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+        const string firefoxUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0";
+
+        var okH264Aac = new ProbeStreamDetails(3600, "h264", "yuv420p", "progressive", "aac");
+        var okH264Opus = new ProbeStreamDetails(3600, "h264", "yuv420p", null, "opus");
+        var ac3Audio = new ProbeStreamDetails(3600, "h264", "yuv420p", "progressive", "ac3");
+        var hevc10Bit = new ProbeStreamDetails(3600, "hevc", "yuv420p10le", "progressive", "aac");
+        var interlaced = new ProbeStreamDetails(3600, "h264", "yuv420p", "tt", "aac");
+
+        Assert.True(AdaptivePlaybackHlsService.CanDirectPlayMkvOnChromium(okH264Aac, webView2Ua));
+        Assert.True(AdaptivePlaybackHlsService.CanDirectPlayMkvOnChromium(okH264Opus, webView2Ua));
+        Assert.False(AdaptivePlaybackHlsService.CanDirectPlayMkvOnChromium(okH264Aac, safariUa));
+        Assert.False(AdaptivePlaybackHlsService.CanDirectPlayMkvOnChromium(okH264Aac, firefoxUa));
+        Assert.False(AdaptivePlaybackHlsService.CanDirectPlayMkvOnChromium(ac3Audio, webView2Ua));
+        Assert.False(AdaptivePlaybackHlsService.CanDirectPlayMkvOnChromium(hevc10Bit, webView2Ua));
+        Assert.False(AdaptivePlaybackHlsService.CanDirectPlayMkvOnChromium(interlaced, webView2Ua));
+
+        var locator = new FfmpegLocator(Path.Combine(tempDir, "dummy.db"), tempDir, searchEnvironmentPath: false);
+        var settings = new FfmpegPluginSettingsService(Path.Combine(tempDir, "dummy.db"), locator);
+        using var service = new AdaptivePlaybackHlsService(locator, settings, new Mp4CttsRepairService(), tempDir);
+        Assert.Equal(0, service.StopSessions("non-existent-ticket"));
+        Assert.Equal(0, service.StopSessions(null));
+    }
+
     private static string RunTool(string executable, params string[] args) =>
         RunToolInDir(executable, null, args);
 

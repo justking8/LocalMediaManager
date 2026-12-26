@@ -10,54 +10,80 @@ public sealed record HardwareTranscodeStatusDto(
     string Mode,
     string Summary);
 
+public sealed record HardwareEncoderSelection(
+    string Backend,
+    string EncoderName,
+    string? DevicePath,
+    string Summary);
+
 /// <summary>
-/// Detects Linux VAAPI (Intel / AMD iGPU) hardware H.264 transcoding readiness via real FFmpeg probe.
-/// Never fails on machines without /dev/dri: gracefully degrades to CPU software transcoding.
+/// Detects Linux VAAPI (Intel / AMD iGPU) and Windows GPU (NVIDIA NVENC / Intel QSV / AMD AMF)
+/// hardware H.264 transcoding readiness via real 128x128 FFmpeg encode probes.
+/// Never fails on GPU-less machines: gracefully degrades to low-impact CPU software transcoding.
 /// </summary>
 public sealed class HardwareTranscodeService(
     FfmpegLocator locator,
     FfmpegPluginSettingsService pluginSettings,
     PlaybackSettingsService? playbackSettings = null)
 {
-    private sealed record CachedProbe(bool Available, string? DevicePath, string Detail, DateTimeOffset CheckedAtUtc);
+    private sealed record CachedProbe(bool Available, string Backend, string? EncoderName, string? DevicePath, string Detail, DateTimeOffset CheckedAtUtc);
 
     private readonly ConcurrentDictionary<string, CachedProbe> probeCache = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim probeGate = new(1, 1);
     private static readonly TimeSpan FailureRetryTtl = TimeSpan.FromMinutes(3);
 
-    public async Task<string?> ResolveActiveVaapiDeviceAsync(string? ffmpegPath, CancellationToken token = default)
+    private static readonly (string Backend, string Encoder, string DisplayLabel)[] WindowsEncoderCandidates =
+    [
+        ("nvenc", "h264_nvenc", "NVIDIA NVENC"),
+        ("qsv", "h264_qsv", "Intel QSV"),
+        ("amf", "h264_amf", "AMD AMF"),
+    ];
+
+    public async Task<HardwareEncoderSelection?> ResolveActiveEncoderAsync(string? ffmpegPath, CancellationToken token = default)
     {
         string mode = await ReadModeAsync(token).ConfigureAwait(false);
         if (string.Equals(mode, "off", StringComparison.OrdinalIgnoreCase))
             return null;
-        if (!OperatingSystem.IsLinux())
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows())
             return null;
         if (string.IsNullOrWhiteSpace(ffmpegPath))
             ffmpegPath = await ResolveFfmpegPathAsync(token).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(ffmpegPath))
             return null;
 
-        CachedProbe probe = await ProbeLinuxVaapiAsync(ffmpegPath, token).ConfigureAwait(false);
-        return probe.Available ? probe.DevicePath : null;
+        CachedProbe probe = OperatingSystem.IsLinux()
+            ? await ProbeLinuxVaapiAsync(ffmpegPath, token).ConfigureAwait(false)
+            : await ProbeWindowsHardwareAsync(ffmpegPath, token).ConfigureAwait(false);
+        return probe.Available && !string.IsNullOrWhiteSpace(probe.EncoderName)
+            ? new(probe.Backend, probe.EncoderName, probe.DevicePath, probe.Detail)
+            : null;
+    }
+
+    public async Task<string?> ResolveActiveVaapiDeviceAsync(string? ffmpegPath, CancellationToken token = default)
+    {
+        HardwareEncoderSelection? selection = await ResolveActiveEncoderAsync(ffmpegPath, token).ConfigureAwait(false);
+        return selection is { Backend: "vaapi" } ? selection.DevicePath : null;
     }
 
     public async Task<HardwareTranscodeStatusDto> GetStatusAsync(CancellationToken token = default)
     {
         string mode = await ReadModeAsync(token).ConfigureAwait(false);
         if (string.Equals(mode, "off", StringComparison.OrdinalIgnoreCase))
-            return new(false, "software", null, "off", "已在播放器设置中手动关闭硬件加速（仅使用 CPU 软解转码）");
+            return new(false, "software", null, "off", "已在播放器设置中手动关闭硬件加速（仅使用低扰动 CPU 软解转码）");
 
-        if (!OperatingSystem.IsLinux())
-            return new(false, "software", null, "auto", "当前非 Linux/NAS 容器环境，兼容转码自动使用 CPU 软解");
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows())
+            return new(false, "software", null, "auto", "当前平台不支持显卡硬编探测，兼容转码自动使用低扰动 CPU 软解");
 
         string? ffmpegPath = await ResolveFfmpegPathAsync(token).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(ffmpegPath))
-            return new(false, "software", null, "auto", "未检测到 FFmpeg，暂无法探测 VAAPI 核显加速");
+            return new(false, "software", null, "auto", "未检测到 FFmpeg，暂无法探测硬件加速");
 
-        CachedProbe probe = await ProbeLinuxVaapiAsync(ffmpegPath, token).ConfigureAwait(false);
+        CachedProbe probe = OperatingSystem.IsLinux()
+            ? await ProbeLinuxVaapiAsync(ffmpegPath, token).ConfigureAwait(false)
+            : await ProbeWindowsHardwareAsync(ffmpegPath, token).ConfigureAwait(false);
         return new(
             probe.Available,
-            probe.Available ? "vaapi" : "software",
+            probe.Available ? probe.Backend : "software",
             probe.DevicePath,
             "auto",
             probe.Detail);
@@ -134,18 +160,85 @@ public sealed class HardwareTranscodeService(
         }
     }
 
+    private async Task<CachedProbe> ProbeWindowsHardwareAsync(string ffmpegPath, CancellationToken token)
+    {
+        string cacheKey = $"{ffmpegPath}|win-hw";
+        if (probeCache.TryGetValue(cacheKey, out CachedProbe? hit)
+            && (hit.Available || DateTimeOffset.UtcNow - hit.CheckedAtUtc < FailureRetryTtl))
+            return hit;
+
+        await probeGate.WaitAsync(token).ConfigureAwait(false);
+        try {
+            if (probeCache.TryGetValue(cacheKey, out CachedProbe? secondHit)
+                && (secondHit.Available || DateTimeOffset.UtcNow - secondHit.CheckedAtUtc < FailureRetryTtl))
+                return secondHit;
+
+            CachedProbe measured = await RunRealWindowsProbeAsync(ffmpegPath, token).ConfigureAwait(false);
+            probeCache[cacheKey] = measured;
+            return measured;
+        } finally {
+            probeGate.Release();
+        }
+    }
+
+    private static async Task<CachedProbe> RunRealWindowsProbeAsync(string ffmpegPath, CancellationToken token)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        foreach ((string backend, string encoder, string label) in WindowsEncoderCandidates) {
+            token.ThrowIfCancellationRequested();
+            var psi = new ProcessStartInfo {
+                FileName = ffmpegPath,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            foreach (string arg in BuildWindowsProbeArguments(encoder))
+                psi.ArgumentList.Add(arg);
+
+            try {
+                using Process? proc = Process.Start(psi);
+                if (proc is null) continue;
+                try { proc.StandardInput.Close(); } catch { }
+                Task<string> stderrTask = proc.StandardError.ReadToEndAsync(CancellationToken.None);
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(4));
+                try {
+                    await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                } catch (OperationCanceledException) when (!token.IsCancellationRequested) {
+                    TryKillProcess(proc);
+                    await DrainTaskQuietlyAsync(stderrTask).ConfigureAwait(false);
+                    continue;
+                } catch (OperationCanceledException) {
+                    TryKillProcess(proc);
+                    await DrainTaskQuietlyAsync(stderrTask).ConfigureAwait(false);
+                    throw;
+                }
+                _ = await DrainTaskQuietlyAsync(stderrTask).ConfigureAwait(false);
+                if (proc.ExitCode == 0)
+                    return new(true, backend, encoder, null, $"Windows 显卡硬编已启用（{label} / {encoder}）", now);
+            } catch (OperationCanceledException) {
+                throw;
+            } catch {
+                // Try next encoder candidate.
+            }
+        }
+        return new(false, "software", null, null, "未检测到可用的 Windows 显卡硬编（NVENC / QSV / AMF），自动使用低扰动 CPU 软解转码", now);
+    }
+
     private static async Task<CachedProbe> RunRealVaapiProbeAsync(string ffmpegPath, string? device, CancellationToken token)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
         if (string.IsNullOrWhiteSpace(device))
-            return new(false, null, "未检测到 /dev/dri 核显渲染节点，自动使用 CPU 软解转码", now);
+            return new(false, "software", null, null, "未检测到 /dev/dri 核显渲染节点，自动使用 CPU 软解转码", now);
 
         try {
             using FileStream _ = new(device, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
         } catch (UnauthorizedAccessException) {
-            return new(false, device, $"检测到 {device} 但容器缺少读写权限，已自动回退 CPU 软解", now);
+            return new(false, "software", null, device, $"检测到 {device} 但容器缺少读写权限，已自动回退 CPU 软解", now);
         } catch (Exception ex) when (ex is IOException) {
-            return new(false, device, $"无法打开核显节点 {device}（{ex.Message}），已自动回退 CPU 软解", now);
+            return new(false, "software", null, device, $"无法打开核显节点 {device}（{ex.Message}），已自动回退 CPU 软解", now);
         }
 
         // Run a fast 128x128 0.1s h264_vaapi encode smoke probe to guarantee driver + hardware support.
@@ -163,7 +256,7 @@ public sealed class HardwareTranscodeService(
         try {
             using Process? proc = Process.Start(psi);
             if (proc is null)
-                return new(false, device, "无法启动 FFmpeg 进行 VAAPI 探测，已自动回退 CPU 软解", now);
+                return new(false, "software", null, device, "无法启动 FFmpeg 进行 VAAPI 探测，已自动回退 CPU 软解", now);
             try { proc.StandardInput.Close(); } catch { }
             Task<string> stderrTask = proc.StandardError.ReadToEndAsync(CancellationToken.None);
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -173,7 +266,7 @@ public sealed class HardwareTranscodeService(
             } catch (OperationCanceledException) when (!token.IsCancellationRequested) {
                 TryKillProcess(proc);
                 await DrainTaskQuietlyAsync(stderrTask).ConfigureAwait(false);
-                return new(false, device, $"VAAPI 核显探测超时（{device}），已自动回退 CPU 软解", now);
+                return new(false, "software", null, device, $"VAAPI 核显探测超时（{device}），已自动回退 CPU 软解", now);
             } catch (OperationCanceledException) {
                 TryKillProcess(proc);
                 await DrainTaskQuietlyAsync(stderrTask).ConfigureAwait(false);
@@ -181,15 +274,15 @@ public sealed class HardwareTranscodeService(
             }
             string err = await DrainTaskQuietlyAsync(stderrTask).ConfigureAwait(false);
             if (proc.ExitCode == 0)
-                return new(true, device, $"VAAPI 核显硬编已启用（{device}，Intel / AMD 硬件加速）", now);
+                return new(true, "vaapi", "h264_vaapi", device, $"VAAPI 核显硬编已启用（{device}，Intel / AMD 硬件加速）", now);
 
             string firstLine = err.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? $"exit {proc.ExitCode}";
             if (firstLine.Length > 100) firstLine = firstLine[..100] + "…";
-            return new(false, device, $"检测到 {device} 但 VAAPI 驱动探测未通过（{firstLine}），已自动回退 CPU 软解", now);
+            return new(false, "software", null, device, $"检测到 {device} 但 VAAPI 驱动探测未通过（{firstLine}），已自动回退 CPU 软解", now);
         } catch (OperationCanceledException) {
             throw;
         } catch (Exception ex) {
-            return new(false, device, $"VAAPI 探测异常（{ex.Message}），已自动回退 CPU 软解", now);
+            return new(false, "software", null, device, $"VAAPI 探测异常（{ex.Message}），已自动回退 CPU 软解", now);
         }
     }
 
@@ -217,6 +310,18 @@ public sealed class HardwareTranscodeService(
         "-i", "color=c=black:s=128x128:d=0.1",
         "-vf", "format=nv12,hwupload",
         "-c:v", "h264_vaapi",
+        "-f", "null",
+        "-",
+    ];
+
+    internal static string[] BuildWindowsProbeArguments(string encoderName) =>
+    [
+        "-hide_banner",
+        "-loglevel", "error",
+        "-f", "lavfi",
+        "-i", "color=c=black:s=128x128:d=0.1",
+        "-vf", "format=nv12",
+        "-c:v", encoderName,
         "-f", "null",
         "-",
     ];

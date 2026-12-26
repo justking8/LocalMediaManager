@@ -22,6 +22,10 @@ internal static class DatabaseUpgradeRunner
             string journalMode = Convert.ToString(await ScalarAsync(connection, "PRAGMA journal_mode=WAL")) ?? "unknown";
             if (!journalMode.Equals("wal", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException($"New database requires WAL mode, but SQLite returned '{journalMode}'.");
+            // Brand-new empty DB creation has no pre-existing user data to lose on crash;
+            // coalesce per-migration disk fsyncs (50+ separate commits) during initial schema creation,
+            // then immediately restore synchronous=NORMAL and run full WAL + integrity/FK verification.
+            await ExecuteAsync(connection, "PRAGMA synchronous=OFF;");
             string first = Path.Combine(AppContext.BaseDirectory, "migrations", "0001_InitialSchema.sql");
             string sql = await File.ReadAllTextAsync(first);
             await using (var command = connection.CreateCommand()) { command.CommandText = sql; await command.ExecuteNonQueryAsync(); }
@@ -43,6 +47,7 @@ internal static class DatabaseUpgradeRunner
                 freshMetaTube.Parameters.AddWithValue("$at", DateTimeOffset.UtcNow.ToString("O"));
                 await freshMetaTube.ExecuteNonQueryAsync();
             }
+            await ExecuteAsync(connection, "PRAGMA synchronous=NORMAL; PRAGMA wal_checkpoint(TRUNCATE);");
         }
         SqliteConnection.ClearAllPools();
         SqliteDatabaseMaintenance.EnsureWalHeader(database);

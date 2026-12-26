@@ -905,11 +905,22 @@ export interface MissingSubtitleMovieItem {
   title: string
   libraryId: number
   libraryName: string
+  ignoreReason?: 'manual' | 'auto-no-result' | null
 }
 export interface MissingSubtitlesReport {
   totalMissing: number
   preferredLanguage: string
   items: MissingSubtitleMovieItem[]
+  enabled?: boolean
+  ignoredItems?: MissingSubtitleMovieItem[]
+  totalIgnored?: number
+}
+export interface HardcodedSubtitleMarkResult {
+  changed: boolean
+  updatedCount: number
+  deletedManagedCount: number
+  totalHardcodedCount: number
+  message: string
 }
 export interface LocalSubtitleScanResult {
   moved: number
@@ -928,9 +939,9 @@ export interface MaintenanceReport {
   limit: number
   offset: number
 }
-export type SmartOrganizationCategoryKey = 'duplicates' | 'missing-media' | 'metadata' | 'images' | 'tasks'
+export type SmartOrganizationCategoryKey = 'duplicates' | 'missing-media' | 'metadata' | 'images' | 'subtitles' | 'tasks'
 export interface SmartOrganizationCategory { key: SmartOrganizationCategoryKey; label: string; count: number }
-export interface SmartOrganizationIssue { category: SmartOrganizationCategoryKey; severity: 'error' | 'warning'; title: string; detail: string; movieId?: number; taskId?: number; movieCode?: string | null; movieTitle?: string | null; missingFields?: string[] | null; hasSource?: boolean | null; webEnrichStatus?: string | null; webEnrichAttemptedAt?: string | null }
+export interface SmartOrganizationIssue { category: SmartOrganizationCategoryKey; severity: 'error' | 'warning'; title: string; detail: string; movieId?: number; taskId?: number; movieCode?: string | null; movieTitle?: string | null; missingFields?: string[] | null; hasSource?: boolean | null; webEnrichStatus?: string | null; webEnrichAttemptedAt?: string | null; ignoreReason?: 'manual' | 'auto-no-result' | null }
 export interface SmartImageRepairBreakdown { missingPoster: number; missingFanart: number; noNumber: number; withNumber: number; missingLocalCover?: number; missingPreview?: number; missingScreenshot?: number }
 export interface SmartDuplicateBreakdown { ruleGroups: number; multiFileGroups: number; visualGroups: number }
 export interface SmartOrganizationReport {
@@ -940,6 +951,8 @@ export interface SmartOrganizationReport {
   ignoredMetadataIssues?: SmartOrganizationIssue[]
   duplicateBreakdown?: SmartDuplicateBreakdown
   ignoredImageIssues?: SmartOrganizationIssue[]
+  ignoredSubtitleIssues?: SmartOrganizationIssue[]
+  subtitleCheckEnabled?: boolean
 }
 export interface MetadataHealthIgnoreResult {
   changed: boolean
@@ -1387,6 +1400,9 @@ export interface VideoSubtitleTrack {
 
 export interface VideoSubtitleList {
   items: VideoSubtitleTrack[]
+  isHardcodedMarked?: boolean
+  isSubtitleIgnored?: boolean
+  isStandardLibrary?: boolean
 }
 
 export interface VisualDuplicateItem {

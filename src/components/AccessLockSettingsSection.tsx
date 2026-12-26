@@ -1,8 +1,9 @@
 import ContentCopyRoundedIcon from '@mui/icons-material/ContentCopyRounded'
 import LanguageRoundedIcon from '@mui/icons-material/LanguageRounded'
+import LockOpenRoundedIcon from '@mui/icons-material/LockOpenRounded'
 import LockRoundedIcon from '@mui/icons-material/LockRounded'
 import OpenInNewRoundedIcon from '@mui/icons-material/OpenInNewRounded'
-import { Alert, Box, Button, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, FormControl, InputLabel, MenuItem, Paper, Select, Stack, Switch, TextField, Typography } from '@mui/material'
+import { Alert, Box, Button, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, FormControl, InputLabel, MenuItem, Paper, Select, Stack, Switch, TextField, ToggleButton, ToggleButtonGroup, Typography } from '@mui/material'
 import { useEffect, useState } from 'react'
 import { accessLock, ACCESS_LOCK_CHANGED_EVENT, type AccessLockStatus } from '@/services/accessLock'
 import { bridge } from '@/services/bridge'
@@ -19,11 +20,15 @@ const presets = [
 ]
 const custom = '自定义密保问题…'
 
+type LockDialogMode = 'none' | 'enable' | 'edit' | 'disable'
+type EditSubTab = 'password' | 'security'
+
 export function AccessLockSettingsSection() {
   const [status, setStatus] = useState<AccessLockStatus>()
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
-  const [open, setOpen] = useState(false)
+  const [dialogMode, setDialogMode] = useState<LockDialogMode>('none')
+  const [editTab, setEditTab] = useState<EditSubTab>('password')
   const [currentPassword, setCurrentPassword] = useState('')
   const [password, setPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
@@ -31,6 +36,7 @@ export function AccessLockSettingsSection() {
   const [customQuestion, setCustomQuestion] = useState('')
   const [answer, setAnswer] = useState('')
   const [busy, setBusy] = useState(false)
+  const [idleLockBusy, setIdleLockBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [directWeb, setDirectWeb] = useState<DirectWebAccessStatus>()
@@ -81,27 +87,99 @@ export function AccessLockSettingsSection() {
     setDirectWebNotice(copied ? `已复制直连地址：${directWebUrl}` : `当前浏览器限制自动复制，请手动复制：${directWebUrl}`)
   }
 
-  const save = async () => {
+  const resetDialogFields = () => {
+    setError('')
+    setCurrentPassword('')
+    setPassword('')
+    setConfirmPassword('')
+    setQuestionChoice(presets[0])
+    setCustomQuestion('')
+    setAnswer('')
+  }
+
+  const openEnableDialog = () => {
+    resetDialogFields()
+    setDialogMode('enable')
+  }
+
+  const openEditDialog = () => {
+    resetDialogFields()
+    setEditTab('password')
+    setDialogMode('edit')
+  }
+
+  const openDisableDialog = () => {
+    resetDialogFields()
+    setDialogMode('disable')
+  }
+
+  const closeDialog = () => {
+    if (busy) return
+    setDialogMode('none')
+    setError('')
+  }
+
+  const saveEnable = async () => {
     setBusy(true); setError(''); setNotice('')
     const question = questionChoice === custom ? customQuestion.trim() : questionChoice
     try {
-      await accessLock.configure(password, confirmPassword, question, answer, status?.enabled ? currentPassword : undefined)
-      setOpen(false); setNotice(status?.enabled ? '访问密码与密保已更新。' : '访问密码锁已开启。')
+      await accessLock.configure(password, confirmPassword, question, answer, undefined, 'both')
+      setDialogMode('none')
+      setNotice('访问密码锁已开启。')
+      await refresh()
+      window.dispatchEvent(new Event(ACCESS_LOCK_CHANGED_EVENT))
+    } catch (reason) { setError(reason instanceof Error ? reason.message : '开启失败。') }
+    finally { setBusy(false) }
+  }
+
+  const saveEdit = async () => {
+    if (!currentPassword.trim()) { setError('请先输入当前访问密码。'); return }
+    setBusy(true); setError(''); setNotice('')
+    try {
+      if (editTab === 'password') {
+        await accessLock.configure(password, confirmPassword, '', '', currentPassword, 'password')
+        setDialogMode('none')
+        setNotice('访问密码已更新，原有找回密保已自动保留。')
+      } else {
+        const question = questionChoice === custom ? customQuestion.trim() : questionChoice
+        await accessLock.configure('', '', question, answer, currentPassword, 'security')
+        setDialogMode('none')
+        setNotice('找回密保已更新，当前访问密码保持不变。')
+      }
       await refresh()
       window.dispatchEvent(new Event(ACCESS_LOCK_CHANGED_EVENT))
     } catch (reason) { setError(reason instanceof Error ? reason.message : '保存失败。') }
     finally { setBusy(false) }
   }
+
   const disable = async () => {
-    if (!currentPassword) { setError('请先输入当前访问密码。'); return }
-    setBusy(true); setError('')
+    if (!currentPassword.trim()) { setError('请先输入当前访问密码。'); return }
+    setBusy(true); setError(''); setNotice('')
     try {
       await accessLock.disable(currentPassword)
-      setOpen(false); setNotice('访问密码锁已关闭。')
+      setDialogMode('none')
+      setNotice('访问密码锁已关闭。')
       await refresh()
       window.dispatchEvent(new Event(ACCESS_LOCK_CHANGED_EVENT))
     } catch (reason) { setError(reason instanceof Error ? reason.message : '关闭失败。') }
     finally { setBusy(false) }
+  }
+
+  const toggleIdleAutoLock = async (nextEnabled: boolean) => {
+    if (idleLockBusy) return
+    setIdleLockBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      const updated = await accessLock.setIdleAutoLock(nextEnabled)
+      setStatus(prev => (prev ? { ...prev, idleAutoLockEnabled: nextEnabled } : prev))
+      setNotice(updated.message || (nextEnabled ? '已开启无操作 30 分钟自动锁定。' : '已关闭无操作 30 分钟自动锁定。'))
+      window.dispatchEvent(new Event(ACCESS_LOCK_CHANGED_EVENT))
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '更新自动锁定开关失败。')
+    } finally {
+      setIdleLockBusy(false)
+    }
   }
 
   return <Stack spacing={2}>
@@ -118,23 +196,44 @@ export function AccessLockSettingsSection() {
           </div>
         </Stack>
         <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap', flexShrink: 0 }}>
-          {loading ? <CircularProgress size={20}/> : <>
-            <Button variant={status?.enabled ? 'outlined' : 'contained'} disabled={Boolean(loadError)} onClick={() => { setOpen(true); setError(''); setCurrentPassword(''); setPassword(''); setConfirmPassword(''); setAnswer('') }}>{status?.enabled ? '修改密码或密保' : '开启密码锁'}</Button>
-            {status?.enabled && <Button color="error" variant="text" onClick={() => { setOpen(true); setError(''); setCurrentPassword('') }}>关闭密码锁</Button>}
-          </>}
+          {loading ? <CircularProgress size={20}/> : status?.enabled ? <>
+            <Button variant="outlined" disabled={Boolean(loadError)} onClick={openEditDialog}>修改密码或密保</Button>
+            <Button color="error" variant="text" disabled={Boolean(loadError)} onClick={openDisableDialog}>关闭密码锁</Button>
+          </> : (
+            <Button variant="contained" disabled={Boolean(loadError)} onClick={openEnableDialog}>开启密码锁</Button>
+          )}
         </Stack>
       </Stack>
       {loadError && <Alert severity="error" action={<Button color="inherit" size="small" onClick={() => void refresh()}>重试</Button>}>{loadError}</Alert>}
+      {!loading && !loadError && (
+        <Box sx={{ pt: 1.25, borderTop: 1, borderColor: 'divider', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1.5 }}>
+          <Box sx={{ minWidth: 0 }}>
+            <Typography variant="body2" sx={{ fontWeight: 700 }}>无操作 30 分钟自动锁定</Typography>
+            <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+              默认开启；无论是否勾选「在此设备记住 30 天」，连续 30 分钟无交互（内置视频播放期间不计时）将自动锁屏。未勾选记住 30 天时，关闭标签页重开也会立即要求重输密码。
+            </Typography>
+          </Box>
+          <Switch
+            checked={status?.idleAutoLockEnabled ?? true}
+            disabled={idleLockBusy}
+            onChange={(_, checked) => void toggleIdleAutoLock(checked)}
+            slotProps={{ input: { 'aria-label': '无操作 30 分钟自动锁定' } }}
+          />
+        </Box>
+      )}
       {notice && <Alert severity="success">{notice}</Alert>}
       <Typography variant="caption" color="text.secondary">忘记密码与密保时，可删除数据目录中的 access-lock.json，或设置环境变量 LMM_RESET_ACCESS_LOCK=1 后重启服务。</Typography>
 
-      <Dialog open={open} onClose={busy ? undefined : () => setOpen(false)} fullWidth maxWidth="sm">
-        <DialogTitle>{status?.enabled ? '修改访问密码锁' : '开启访问密码锁'}</DialogTitle>
+      {/* 1. 开启访问密码锁弹窗 */}
+      <Dialog open={dialogMode === 'enable'} onClose={closeDialog} fullWidth maxWidth="xs">
+        <DialogTitle>开启访问密码锁</DialogTitle>
         <DialogContent>
-          <Stack spacing={1.5} sx={{ pt: 0.5 }}>
-            {status?.enabled && <TextField type="password" label="当前访问密码" value={currentPassword} onChange={event => setCurrentPassword(event.target.value)} autoFocus/>}
-            <TextField type="password" label="访问密码" value={password} onChange={event => setPassword(event.target.value)}/>
-            <TextField type="password" label="确认密码" value={confirmPassword} onChange={event => setConfirmPassword(event.target.value)}/>
+          <Stack spacing={1.5} sx={{ pt: 0.75 }}>
+            <Typography variant="caption" color="text.secondary">
+              设置访问密码与找回密保，保护桌面端、NAS 与网页端访问。
+            </Typography>
+            <TextField type="password" label="访问密码" value={password} onChange={event => setPassword(event.target.value)} autoFocus />
+            <TextField type="password" label="确认密码" value={confirmPassword} onChange={event => setConfirmPassword(event.target.value)} />
             <FormControl>
               <InputLabel>密保问题</InputLabel>
               <Select label="密保问题" value={questionChoice} onChange={event => setQuestionChoice(event.target.value)}>
@@ -142,15 +241,119 @@ export function AccessLockSettingsSection() {
                 <MenuItem value={custom}>{custom}</MenuItem>
               </Select>
             </FormControl>
-            {questionChoice === custom && <TextField label="自定义密保问题" value={customQuestion} onChange={event => setCustomQuestion(event.target.value)}/>}
-            <TextField label="密保答案" value={answer} onChange={event => setAnswer(event.target.value)}/>
+            {questionChoice === custom && <TextField label="自定义密保问题" value={customQuestion} onChange={event => setCustomQuestion(event.target.value)} />}
+            <TextField label="密保答案" value={answer} onChange={event => setAnswer(event.target.value)} />
             {error && <Alert severity="error">{error}</Alert>}
           </Stack>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setOpen(false)} disabled={busy}>取消</Button>
-          {status?.enabled && <Button color="error" onClick={() => void disable()} disabled={busy}>关闭密码锁</Button>}
-          <Button variant="contained" onClick={() => void save()} disabled={busy}>{busy ? '保存中…' : '保存'}</Button>
+          <Button onClick={closeDialog} disabled={busy}>取消</Button>
+          <Button variant="contained" onClick={() => void saveEnable()} disabled={busy}>{busy ? '开启中…' : '确认开启'}</Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* 2. 独立「修改密码或密保」弹窗（方案 A：顶部切换改密码 / 改密保，无红色关闭按钮） */}
+      <Dialog open={dialogMode === 'edit'} onClose={closeDialog} fullWidth maxWidth="xs">
+        <DialogTitle>修改密码或密保</DialogTitle>
+        <DialogContent>
+          <Stack spacing={1.5} sx={{ pt: 0.5 }}>
+            <ToggleButtonGroup
+              exclusive
+              fullWidth
+              size="small"
+              color="primary"
+              value={editTab}
+              onChange={(_, next: EditSubTab | null) => {
+                if (!next) return
+                setEditTab(next)
+                setError('')
+              }}
+              aria-label="修改项切换"
+            >
+              <ToggleButton value="password">修改访问密码</ToggleButton>
+              <ToggleButton value="security">修改找回密保</ToggleButton>
+            </ToggleButtonGroup>
+            <Typography variant="caption" color="text.secondary">
+              {editTab === 'password'
+                ? '更新访问密码，原有找回密保将自动保留。'
+                : '更新密保问题与答案，当前访问密码保持不变。'}
+            </Typography>
+            <TextField
+              type="password"
+              label="当前访问密码"
+              value={currentPassword}
+              onChange={event => setCurrentPassword(event.target.value)}
+              autoFocus
+            />
+            {editTab === 'password' ? (
+              <>
+                <TextField type="password" label="新访问密码" value={password} onChange={event => setPassword(event.target.value)} />
+                <TextField
+                  type="password"
+                  label="确认新密码"
+                  value={confirmPassword}
+                  onChange={event => setConfirmPassword(event.target.value)}
+                  onKeyDown={event => { if (event.key === 'Enter' && !busy) void saveEdit() }}
+                />
+              </>
+            ) : (
+              <>
+                <FormControl>
+                  <InputLabel>新的密保问题</InputLabel>
+                  <Select label="新的密保问题" value={questionChoice} onChange={event => setQuestionChoice(event.target.value)}>
+                    {presets.map(item => <MenuItem key={item} value={item}>{item}</MenuItem>)}
+                    <MenuItem value={custom}>{custom}</MenuItem>
+                  </Select>
+                </FormControl>
+                {questionChoice === custom && <TextField label="自定义密保问题" value={customQuestion} onChange={event => setCustomQuestion(event.target.value)} />}
+                <TextField
+                  label="新的密保答案"
+                  value={answer}
+                  onChange={event => setAnswer(event.target.value)}
+                  onKeyDown={event => { if (event.key === 'Enter' && !busy) void saveEdit() }}
+                />
+              </>
+            )}
+            {error && <Alert severity="error">{error}</Alert>}
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={closeDialog} disabled={busy}>取消</Button>
+          <Button variant="contained" onClick={() => void saveEdit()} disabled={busy}>
+            {busy ? '保存中…' : (editTab === 'password' ? '保存新密码' : '保存新密保')}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* 3. 独立「关闭访问密码锁」极简弹窗（仅 1 个当前密码框） */}
+      <Dialog open={dialogMode === 'disable'} onClose={closeDialog} fullWidth maxWidth="xs">
+        <DialogTitle>
+          <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+            <LockOpenRoundedIcon color="error" fontSize="small" />
+            <span>关闭访问密码锁</span>
+          </Stack>
+        </DialogTitle>
+        <DialogContent>
+          <Stack spacing={1.5} sx={{ pt: 0.75 }}>
+            <Alert severity="warning">
+              关闭后，桌面端、NAS 与网页端打开将不再需要密码即可直接访问媒体库。
+            </Alert>
+            <TextField
+              type="password"
+              label="当前访问密码"
+              value={currentPassword}
+              onChange={event => setCurrentPassword(event.target.value)}
+              onKeyDown={event => { if (event.key === 'Enter' && !busy) void disable() }}
+              autoFocus
+            />
+            {error && <Alert severity="error">{error}</Alert>}
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={closeDialog} disabled={busy}>取消</Button>
+          <Button color="error" variant="contained" onClick={() => void disable()} disabled={busy}>
+            {busy ? '关闭中…' : '确认关闭'}
+          </Button>
         </DialogActions>
       </Dialog>
     </Stack>

@@ -194,6 +194,8 @@ public sealed class ExtensionIntegrationTests : IDisposable
         Assert.True(owned1.HasSubtitle);
         Assert.True(owned1.Is4k);
         Assert.False(owned1.IsUncensored);
+        Assert.Equal("有码", owned1.MosaicEdition);
+        Assert.Equal("4K", owned1.ResolutionLabel);
 
         CodeCheckItemDto owned2 = res.Items[1];
         Assert.Equal("owned", owned2.Status);
@@ -201,6 +203,8 @@ public sealed class ExtensionIntegrationTests : IDisposable
         Assert.False(owned2.HasSubtitle);
         Assert.False(owned2.Is4k);
         Assert.True(owned2.IsUncensored);
+        Assert.Equal("无码", owned2.MosaicEdition);
+        Assert.Equal("1080P", owned2.ResolutionLabel);
 
         CodeCheckItemDto deleted = res.Items[2];
         Assert.Equal("deleted", deleted.Status);

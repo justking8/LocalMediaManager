@@ -836,6 +836,15 @@ public sealed class MediaStoragePathResolver(string databasePath, string install
     private string? cachedSettingsStamp;
     private MediaStorageSettingsDto? cachedSettings;
 
+    public void InvalidateSettingsCache()
+    {
+        lock (settingsCacheLock)
+        {
+            cachedSettingsStamp = null;
+            cachedSettings = null;
+        }
+    }
+
     public async Task<MediaStorageSettingsDto> GetSettingsAsync(CancellationToken token = default)
     {
         string stamp = SqlitePriority.ComputeDatabaseFileStamp(databasePath);
@@ -851,10 +860,8 @@ public sealed class MediaStoragePathResolver(string databasePath, string install
         command.CommandText = "SELECT Key,ValueJson FROM AppSettings WHERE Key LIKE 'mediaStorage.%'";
         await using SqliteDataReader reader = await command.ExecuteReaderAsync(token);
         while (await reader.ReadAsync(token)) values[reader.GetString(0)] = reader.GetString(1);
-        string root = !string.IsNullOrWhiteSpace(runtimeRootOverride)
-            ? Path.GetFullPath(runtimeRootOverride)
-            : TextSetting(values, "mediaStorage.rootPath", "");
-        if (string.IsNullOrWhiteSpace(root)) root = defaults.RootPath;
+        string configuredRoot = TextSetting(values, "mediaStorage.rootPath", "");
+        string root = ResolveEffectiveRoot(configuredRoot, runtimeRootOverride, defaults.RootPath);
         var resolved = new MediaStorageSettingsDto(
             root,
             TextSetting(values, "mediaStorage.directory.posters", defaults.PostersDirectory),
@@ -880,6 +887,72 @@ public sealed class MediaStoragePathResolver(string databasePath, string install
             cachedSettings = resolved;
         }
         return resolved;
+    }
+
+    internal static string ResolveEffectiveRoot(string configuredRoot, string? runtimeRootOverride, string defaultRoot, bool? portableModeOverride = null)
+    {
+        string cleanConfigured = (configuredRoot ?? string.Empty).Trim();
+        string cleanRuntime = (runtimeRootOverride ?? string.Empty).Trim();
+        bool isPortable = portableModeOverride ?? string.Equals(Environment.GetEnvironmentVariable("LMM_PORTABLE_MODE")?.Trim(), "1", StringComparison.Ordinal);
+
+        if (!string.IsNullOrWhiteSpace(cleanConfigured))
+        {
+            if (string.Equals(cleanRuntime.TrimEnd('/', '\\'), "/media-storage", StringComparison.OrdinalIgnoreCase)
+                && cleanConfigured.Replace('\\', '/').StartsWith("/media-roots/", StringComparison.OrdinalIgnoreCase)
+                && Directory.Exists("/media-storage")
+                && IsFnosStorageMountAligned(cleanConfigured, "/media-storage"))
+            {
+                return "/media-storage";
+            }
+
+            if (string.IsNullOrWhiteSpace(cleanRuntime))
+                return Path.GetFullPath(cleanConfigured);
+
+            // When LMM_IMAGE_ROOT is set as a container/portable default, honor an existing
+            // user-selected root (e.g. Windows Portable or Docker /media-roots/*) immediately,
+            // while still letting runtimeRootOverride take over when an old DB path doesn't exist.
+            bool configuredIsContainerSelection = cleanConfigured.Replace('\\', '/').StartsWith("/media-roots/", StringComparison.OrdinalIgnoreCase);
+            if ((isPortable || configuredIsContainerSelection) && Directory.Exists(cleanConfigured))
+                return Path.GetFullPath(cleanConfigured);
+        }
+
+        if (!string.IsNullOrWhiteSpace(cleanRuntime))
+            return Path.GetFullPath(cleanRuntime);
+        return defaultRoot;
+    }
+
+    private static bool IsFnosStorageMountAligned(string containerMediaRootPath, string targetMount)
+    {
+        try
+        {
+            string? mediaJson = Environment.GetEnvironmentVariable("LMM_FNOS_MEDIA_MOUNTS");
+            string? storageJson = Environment.GetEnvironmentVariable("LMM_FNOS_STORAGE_MOUNTS");
+            if (string.IsNullOrWhiteSpace(mediaJson) || string.IsNullOrWhiteSpace(storageJson))
+                return false;
+            var mediaMounts = JsonSerializer.Deserialize<Dictionary<string, string>>(mediaJson);
+            var storageMounts = JsonSerializer.Deserialize<Dictionary<string, string>>(storageJson);
+            if (mediaMounts is null || storageMounts is null) return false;
+            string? storageHost = storageMounts
+                .FirstOrDefault(kv => string.Equals(kv.Value.TrimEnd('/'), targetMount.TrimEnd('/'), StringComparison.Ordinal))
+                .Key?.TrimEnd('/');
+            if (string.IsNullOrWhiteSpace(storageHost)) return false;
+
+            string normalizedSelected = containerMediaRootPath.Replace('\\', '/').TrimEnd('/');
+            foreach ((string hostRoot, string containerRoot) in mediaMounts)
+            {
+                string cRoot = containerRoot.TrimEnd('/');
+                if (string.Equals(normalizedSelected, cRoot, StringComparison.Ordinal))
+                    return string.Equals(hostRoot.TrimEnd('/'), storageHost, StringComparison.Ordinal);
+                if (normalizedSelected.StartsWith(cRoot + "/", StringComparison.Ordinal))
+                {
+                    string rel = normalizedSelected[(cRoot.Length + 1)..];
+                    string resolvedHost = hostRoot.TrimEnd('/') + "/" + rel;
+                    return string.Equals(resolvedHost, storageHost, StringComparison.Ordinal);
+                }
+            }
+            return false;
+        }
+        catch { return false; }
     }
 
     private static string ResourceDirectory(MediaStorageSettingsDto settings, string resourceType) => resourceType switch

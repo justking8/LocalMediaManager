@@ -179,6 +179,139 @@ public sealed class Dev370V14Tests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task MetadataHealthRules_SubtitleFieldDefaultUpgradeAndSchemeARestore_WorkCorrectly()
+    {
+        Assert.Contains("subtitle", MetadataHealthRules.DefaultEnabledFields);
+        Assert.DoesNotContain("中文字幕", MetadataHealthRules.DefaultLabels);
+
+        var mediaStorage = new MediaStoragePathResolver(Database, root);
+        var coordinator = new SettingsSaveCoordinator(
+            Database, root, Path.Combine(root, "legacy.db"),
+            new MetadataProviderSettingsService(Database),
+            new NfoService(Database, mediaStorage),
+            new PlaybackSettingsService(Database, Path.Combine(root, "legacy.db")));
+
+        // Seed legacy enabledFields JSON without subtitleRuleConfigured => must inherit subtitle=ON
+        await using (var db = new SqliteConnection($"Data Source={Database}")) {
+            await db.OpenAsync();
+            await using var cmd = db.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO AppSettings(Key,ValueJson,ValueType,UpdatedAt)
+                VALUES('metadataHealth.enabledFields','["code","title"]','json','2026-12-20T00:00:00Z')
+                ON CONFLICT(Key) DO UPDATE SET ValueJson=excluded.ValueJson;
+                INSERT INTO Movies(Id,Code,Title,CreatedAt,UpdatedAt) VALUES(501,'ABW-314','Test Movie','2026-12-20T00:00:00Z','2026-12-20T00:00:00Z');
+                """;
+            await cmd.ExecuteNonQueryAsync();
+            IReadOnlyList<string> inherited = await MetadataHealthRules.ReadEnabledFieldsAsync(db);
+            Assert.Contains("subtitle", inherited);
+        }
+
+        // Explicitly saving without "subtitle" sets subtitleRuleConfigured=true and persists disabled
+        await coordinator.SaveMetadataHealthRulesAsync(["code", "title"], hideRepeatedNoResult: true);
+        await using (var db = new SqliteConnection($"Data Source={Database}")) {
+            await db.OpenAsync();
+            IReadOnlyList<string> saved = await MetadataHealthRules.ReadEnabledFieldsAsync(db);
+            Assert.DoesNotContain("subtitle", saved);
+        }
+
+        // Scheme A: auto-excluded movie can be genuinely restored via UpdateIgnoredMovieIdsAsync(ignore: false)
+        await MetadataHealthRules.RecordNoResultAttemptAsync(Database, 501, "deep");
+        await using (var db = new SqliteConnection($"Data Source={Database}")) {
+            await db.OpenAsync();
+            Assert.Contains(501L, await MetadataHealthRules.ReadIgnoredMovieIdsAsync(db));
+        }
+        MetadataHealthIgnoreResult restoreRes = await MetadataHealthRules.UpdateIgnoredMovieIdsAsync(Database, [501L], false);
+        Assert.True(restoreRes.Changed);
+        Assert.Equal(1, restoreRes.UpdatedCount);
+        await using (var db = new SqliteConnection($"Data Source={Database}")) {
+            await db.OpenAsync();
+            Assert.DoesNotContain(501L, await MetadataHealthRules.ReadIgnoredMovieIdsAsync(db));
+        }
+
+        // Subtitle auto-exclusion + restore + hardcoded mark attaching "字幕" tag
+        await MetadataHealthRules.RecordNoResultAttemptAsync(Database, 501, "subtitle");
+        await using (var db = new SqliteConnection($"Data Source={Database}")) {
+            await db.OpenAsync();
+            Assert.Contains(501L, await MetadataHealthRules.ReadIgnoredSubtitleMovieIdsAsync(db));
+        }
+        MetadataHealthIgnoreResult subRestore = await MetadataHealthRules.UpdateIgnoredSubtitleMovieIdsAsync(Database, [501L], false);
+        Assert.True(subRestore.Changed);
+        await using (var db = new SqliteConnection($"Data Source={Database}")) {
+            await db.OpenAsync();
+            Assert.DoesNotContain(501L, await MetadataHealthRules.ReadIgnoredSubtitleMovieIdsAsync(db));
+        }
+
+        HardcodedSubtitleMarkResult mark = await MetadataHealthRules.UpdateHardcodedSubtitleMovieIdsAsync(Database, [501L], true);
+        Assert.True(mark.Changed);
+        await using (var db = new SqliteConnection($"Data Source={Database}")) {
+            await db.OpenAsync();
+            Assert.Contains(501L, await MetadataHealthRules.ReadHardcodedSubtitleMovieIdsAsync(db));
+            await using var tagCmd = db.CreateCommand();
+            tagCmd.CommandText = "SELECT COUNT(*) FROM MovieTags mt JOIN Tags t ON t.Id=mt.TagId WHERE mt.MovieId=501 AND t.Name='字幕'";
+            Assert.Equal(1L, Convert.ToInt64(await tagCmd.ExecuteScalarAsync()));
+        }
+    }
+
+    [Fact]
+    public async Task SubtitleCatSyncService_BatchMissingReportDetectsManagedSidecarAndCaches()
+    {
+        string mediaDir = Path.Combine(root, "media-batch-sub");
+        string storageDir = Path.Combine(root, "storage-batch-sub");
+        Directory.CreateDirectory(mediaDir);
+        Directory.CreateDirectory(Path.Combine(storageDir, "ABP-101"));
+
+        string vidManaged = Path.Combine(mediaDir, "ABP-101.mp4");
+        string vidSidecar = Path.Combine(mediaDir, "ABP-102.mp4");
+        string vidMissing = Path.Combine(mediaDir, "ABP-103.mp4");
+        await File.WriteAllBytesAsync(vidManaged, [1, 2, 3]);
+        await File.WriteAllBytesAsync(vidSidecar, [1, 2, 3]);
+        await File.WriteAllBytesAsync(vidMissing, [1, 2, 3]);
+        await File.WriteAllTextAsync(Path.Combine(storageDir, "ABP-101", "ABP-101.zh.srt"), "1\n00:00:01,000 --> 00:00:02,000\nmanaged\n");
+        await File.WriteAllTextAsync(Path.Combine(mediaDir, "ABP-102.srt"), "1\n00:00:01,000 --> 00:00:02,000\nsidecar\n");
+
+        await using (var db = new SqliteConnection($"Data Source={Database}")) {
+            await db.OpenAsync();
+            await using var cmd = db.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO Libraries(Id, Name, IsEnabled, SortOrder, CreatedAt, UpdatedAt, LibraryType)
+                VALUES(91, 'StandardBatch', 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'Standard');
+                INSERT INTO LibraryFolders(LibraryId, FolderPath, NormalizedPath, IncludeSubfolders, IsEnabled, ScanMode, CreatedAt, UpdatedAt)
+                VALUES(91, $dir, $dir, 1, 1, 'normal', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                INSERT INTO Movies(Id, Code, Title, CreatedAt, UpdatedAt) VALUES
+                    (601, 'ABP-101', 'HasManaged', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                    (602, 'ABP-102', 'HasSidecar', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                    (603, 'ABP-103', 'MissingSub', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                INSERT INTO MediaFiles(MovieId, LibraryId, FilePath, NormalizedPath, FileName, MediaType, IsPrimary, ExistsState, CreatedAt, UpdatedAt) VALUES
+                    (601, 91, $v1, $v1, 'ABP-101.mp4', 'Video', 1, 'Present', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                    (602, 91, $v2, $v2, 'ABP-102.mp4', 'Video', 1, 'Present', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                    (603, 91, $v3, $v3, 'ABP-103.mp4', 'Video', 1, 'Present', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                """;
+            cmd.Parameters.AddWithValueSafe("$dir", mediaDir);
+            cmd.Parameters.AddWithValueSafe("$v1", vidManaged);
+            cmd.Parameters.AddWithValueSafe("$v2", vidSidecar);
+            cmd.Parameters.AddWithValueSafe("$v3", vidMissing);
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        var locator = new FfmpegLocator(Database, root, searchEnvironmentPath: false);
+        var resolver = new MediaStoragePathResolver(Database, root, storageDir);
+        var videoSubs = new VideoSubtitleService(Database, locator, new FfmpegPluginSettingsService(Database, locator), new ResourceAccessTicketService(), resolver);
+        var sync = new SubtitleCatSyncService(Database, videoSubs, new MetadataProviderSettingsService(Database), new TaskLogService(Database));
+
+        MissingSubtitlesReportDto report = await sync.ReadMissingSubtitlesReportAsync(CancellationToken.None);
+        Assert.True(report.Enabled);
+        Assert.Equal(1, report.TotalMissing);
+        Assert.Single(report.Items);
+        Assert.Equal(603, report.Items[0].MovieId);
+
+        // Cached fast read hits instantaneously and returns the same result.
+        MissingSubtitlesReportDto? cached = await sync.ReadMissingSubtitlesReportFastAsync(CancellationToken.None, maxWaitMs: 500);
+        Assert.NotNull(cached);
+        Assert.Equal(1, cached!.TotalMissing);
+        sync.InvalidateCache();
+    }
+
     private static string FindMovieNumberRules()
     {
         for (DirectoryInfo? current = new(AppContext.BaseDirectory); current is not null; current = current.Parent) {

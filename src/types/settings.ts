@@ -262,7 +262,62 @@ export interface FnosPathDisplayMappings {
 }
 export interface MediaDirectoryItem { name: string; path: string }
 export interface MediaDirectoryListing { available: boolean; path: string; name: string; directories: MediaDirectoryItem[]; message?: string }
-export interface UnifiedSettingsSaveResult { settings: UnifiedSettings; changedFields: string[]; message: string }
+export interface MediaStorageRootMigrationStatus {
+  active: boolean
+  taskId?: number | null
+  state: 'idle' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  sourceRootPath?: string | null
+  targetRootPath?: string | null
+  totalFiles: number
+  copiedFiles: number
+  skippedMissingFiles: number
+  totalBytes: number
+  copiedBytes: number
+  progress: number
+  stageMessage?: string | null
+  oldDirectoryBytes?: number | null
+  completedAt?: string | null
+  error?: string | null
+  completionAcknowledged: boolean
+}
+
+export interface BackupDirectoryMigrationSummary {
+  sourceDirectory: string
+  targetDirectory: string
+  copiedFiles: number
+  skippedExistingFiles: number
+  copiedBytes: number
+  oldBackupBytes: number
+}
+
+export interface BackupDirectoryMigrationStatus {
+  active: boolean
+  taskId?: number | null
+  state: 'idle' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  sourceDirectory?: string | null
+  sourceDirectories?: string[]
+  targetDirectory?: string | null
+  totalFiles: number
+  copiedFiles: number
+  skippedExistingFiles: number
+  totalBytes: number
+  copiedBytes: number
+  oldBackupBytes: number
+  progress: number
+  stageMessage?: string | null
+  completedAt?: string | null
+  error?: string | null
+  completionAcknowledged: boolean
+}
+
+export interface UnifiedSettingsSaveResult {
+  settings: UnifiedSettings
+  changedFields: string[]
+  message: string
+  rootMigrationTaskId?: number | null
+  backupDirectoryMigration?: BackupDirectoryMigrationSummary | null
+  backupMigrationTaskId?: number | null
+}
 
 export interface DataSafetyOverview {
   databasePath: string; databaseBytes: number; configDatabasePath: string

@@ -735,6 +735,276 @@ public sealed class SettingsSaveCoordinatorTests : IAsyncLifetime
         await Assert.ThrowsAsync<ArgumentException>(() => coordinator.SaveAsync(read));
     }
 
+    [Fact]
+    public async Task BackupDirectoryChangeReturnsMigrationSummaryWhenExistingZipsAreCopied()
+    {
+        string oldDir = Path.Combine(root, "backups-old");
+        string newDir = Path.Combine(root, "backups-new");
+        string emptyDir = Path.Combine(root, "backups-empty");
+        Directory.CreateDirectory(oldDir);
+        Directory.CreateDirectory(newDir);
+        Directory.CreateDirectory(emptyDir);
+
+        UnifiedSettingsDto current = await coordinator.ReadAsync();
+        UnifiedSettingsSaveResult toEmpty = await coordinator.SaveAsync(current with
+        {
+            DataBackup = current.DataBackup with { BackupDirectory = oldDir },
+        });
+        Assert.Null(toEmpty.BackupDirectoryMigration);
+
+        byte[] sampleZip = [0x50, 0x4B, 0x05, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        await File.WriteAllBytesAsync(Path.Combine(oldDir, "lmm-backup-20261226-000001.zip"), sampleZip);
+
+        UnifiedSettingsDto afterFirst = await coordinator.ReadAsync();
+        UnifiedSettingsSaveResult migrated = await coordinator.SaveAsync(afterFirst with
+        {
+            DataBackup = afterFirst.DataBackup with { BackupDirectory = newDir },
+        });
+        Assert.NotNull(migrated.BackupDirectoryMigration);
+        Assert.Equal(1, migrated.BackupDirectoryMigration!.CopiedFiles);
+        Assert.Equal(sampleZip.Length, migrated.BackupDirectoryMigration.CopiedBytes);
+        Assert.Equal(sampleZip.Length, migrated.BackupDirectoryMigration.OldBackupBytes);
+        Assert.Equal(Path.GetFullPath(oldDir), Path.GetFullPath(migrated.BackupDirectoryMigration.SourceDirectory));
+        Assert.Equal(Path.GetFullPath(newDir), Path.GetFullPath(migrated.BackupDirectoryMigration.TargetDirectory));
+        Assert.True(File.Exists(Path.Combine(oldDir, "lmm-backup-20261226-000001.zip")));
+        Assert.True(File.Exists(Path.Combine(newDir, "lmm-backup-20261226-000001.zip")));
+    }
+
+    [Fact]
+    public async Task BackupDirectoryMigrationTaskRescuesHistoricalDefaultBackupsWhenPreviousCustomDirIsEmpty()
+    {
+        string emptyCustomDir = Path.Combine(root, "empty-custom-backups");
+        string newTargetDir = Path.Combine(root, "target-backups-22222");
+        string defaultBackupDir = Path.Combine(Path.GetDirectoryName(Database)!, "backups");
+        Directory.CreateDirectory(emptyCustomDir);
+        Directory.CreateDirectory(newTargetDir);
+        Directory.CreateDirectory(defaultBackupDir);
+
+        // Simulate legacy state: an older build saved an empty custom path in AppSettings
+        // while real .zip backups remained in the default runtime backup directory.
+        UnifiedSettingsDto current = await coordinator.ReadAsync();
+        await coordinator.SaveAsync(current with
+        {
+            DataBackup = current.DataBackup with { BackupDirectory = emptyCustomDir },
+        });
+
+        byte[] zipBytes = [0x50, 0x4B, 0x05, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        await File.WriteAllBytesAsync(Path.Combine(defaultBackupDir, "lmm-backup-20261225-010000.zip"), zipBytes);
+        await File.WriteAllBytesAsync(Path.Combine(defaultBackupDir, "lmm-backup-20261226-010000.zip"), zipBytes);
+
+        var taskLogs = new TaskLogService(Database);
+        var migrationService = new BackupDirectoryMigrationTaskService(Database, taskLogs);
+        var bgCoordinator = new SettingsSaveCoordinator(
+            Database,
+            InstallRoot,
+            LegacyDatabase,
+            new MetadataProviderSettingsService(Database),
+            new NfoService(Database, new MediaStoragePathResolver(Database, InstallRoot)),
+            new PlaybackSettingsService(Database, LegacyDatabase),
+            backupMigrationTasks: migrationService);
+
+        UnifiedSettingsDto beforeSwitch = await bgCoordinator.ReadAsync();
+        UnifiedSettingsSaveResult enqueued = await bgCoordinator.SaveAsync(beforeSwitch with
+        {
+            DataBackup = beforeSwitch.DataBackup with { BackupDirectory = newTargetDir },
+        });
+        Assert.NotNull(enqueued.BackupMigrationTaskId);
+        Assert.True(enqueued.BackupMigrationTaskId > 0);
+        // Setting must not switch prematurely before the background worker verifies copy
+        Assert.Equal(Path.GetFullPath(emptyCustomDir), (await bgCoordinator.ReadAsync()).DataBackup.BackupDirectory);
+
+        await migrationService.ExecuteTaskAsync(enqueued.BackupMigrationTaskId!.Value, CancellationToken.None);
+
+        BackupDirectoryMigrationStatusDto status = migrationService.GetStatus();
+        Assert.False(status.Active);
+        Assert.Equal("completed", status.State);
+        Assert.Equal(2, status.CopiedFiles);
+        Assert.Equal(zipBytes.Length * 2, status.CopiedBytes);
+        Assert.Equal(zipBytes.Length * 2, status.OldBackupBytes);
+        Assert.False(status.CompletionAcknowledged);
+        Assert.Equal(Path.GetFullPath(newTargetDir), (await bgCoordinator.ReadAsync()).DataBackup.BackupDirectory);
+        Assert.True(File.Exists(Path.Combine(newTargetDir, "lmm-backup-20261225-010000.zip")));
+        Assert.True(File.Exists(Path.Combine(newTargetDir, "lmm-backup-20261226-010000.zip")));
+        // Original backups remain untouched for user safety
+        Assert.True(File.Exists(Path.Combine(defaultBackupDir, "lmm-backup-20261225-010000.zip")));
+
+        BackupDirectoryMigrationStatusDto ack = migrationService.AcknowledgeCompletion();
+        Assert.True(ack.CompletionAcknowledged);
+    }
+
+    [Fact]
+    public async Task HealthCheckCleansMultiBatchAutoScreenshotsRespectingUserSettingAndPreservingManualAndSingleBatch()
+    {
+        string freshRoot = Path.Combine(root, "full-schema-health");
+        Directory.CreateDirectory(freshRoot);
+        await DatabaseUpgradeRunner.InitializeFreshAsync(freshRoot);
+        string fullDb = Path.Combine(freshRoot, "data", "LocalMediaManager.db");
+        string mediaRoot = Path.Combine(freshRoot, "MediaStorage");
+        Directory.CreateDirectory(mediaRoot);
+        var resolver = new MediaStoragePathResolver(fullDb, freshRoot, mediaRoot);
+        var images = new ImageWorkflowService(fullDb, mediaRoot, resolver);
+        var ffmpegSettings = new FfmpegPluginSettingsService(fullDb, new FfmpegLocator(fullDb, freshRoot));
+
+        // Save user's custom RetainedCount = 6 (proving no hardcoded 8!)
+        FfmpegPluginSettingsDto currentFfmpeg = await ffmpegSettings.ReadAsync();
+        await ffmpegSettings.SaveAsync(currentFfmpeg with { RetainedCount = 6 });
+
+        // Minimal valid 1x1 PNG bytes
+        byte[] pngBytes = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+
+        await using (var conn = new SqliteConnection($"Data Source={fullDb}"))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO Movies(Id, Code, Title, CreatedAt, UpdatedAt) VALUES
+                  (101, 'PRED-824', 'Duplicated Multi-Batch', '2026-12-20T00:00:00Z', '2026-12-26T00:00:00Z'),
+                  (102, 'SINGLE-012', 'Single Batch 12 Shots', '2026-12-20T00:00:00Z', '2026-12-26T00:00:00Z');
+                """;
+            await cmd.ExecuteNonQueryAsync();
+
+            async Task InsertShotAsync(long movieId, string name, string ownership, bool locked, string provider, string downloadedAt, double? capSec)
+            {
+                string filePath = Path.Combine(mediaRoot, "Screenshots", movieId.ToString(), name);
+                Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
+                await File.WriteAllBytesAsync(filePath, pngBytes);
+                await using var ins = conn.CreateCommand();
+                ins.CommandText = """
+                    INSERT INTO Images(MovieId, ImageType, FilePath, Width, Height, FileSize, IsPrimary, IsLocked, IsDerived, Ownership, SourceProvider, ValidationStatus, DownloadedAt, CreatedAt, UpdatedAt, CaptureSeconds)
+                    VALUES($m, 'Screenshot', $p, 1, 1, $sz, 0, $lk, $der, $own, $prov, 'Valid', $at, $at, $at, $cap)
+                    """;
+                ins.Parameters.AddWithValue("$m", movieId);
+                ins.Parameters.AddWithValue("$p", filePath);
+                ins.Parameters.AddWithValue("$sz", pngBytes.Length);
+                ins.Parameters.AddWithValue("$lk", locked ? 1 : 0);
+                ins.Parameters.AddWithValue("$der", ownership == "Generated" ? 1 : 0);
+                ins.Parameters.AddWithValue("$own", ownership);
+                ins.Parameters.AddWithValue("$prov", provider);
+                ins.Parameters.AddWithValue("$at", downloadedAt);
+                ins.Parameters.AddWithValue("$cap", capSec.HasValue ? capSec.Value : DBNull.Value);
+                await ins.ExecuteNonQueryAsync();
+            }
+
+            // Movie 101: 6 old non-timestamped + 6 new timestamped FFmpeg + 1 manual User screenshot = 13 total
+            for (int i = 0; i < 6; i++)
+                await InsertShotAsync(101, $"old-{i}.png", "Generated", false, "FFmpeg", "2026-12-21T11:24:57.000Z", null);
+            for (int i = 0; i < 6; i++)
+                await InsertShotAsync(101, $"new-{i}.png", "Generated", false, "FFmpeg", "2026-12-26T11:20:58.000Z", 120.5 + i * 60);
+            await InsertShotAsync(101, "manual-user.png", "User", true, "LocalReplace", "2026-12-26T11:22:00.000Z", 999);
+
+            // Movie 102: Single batch of 12 screenshots (even though user currently has RetainedCount=6, single batch must NOT be touched!)
+            for (int i = 0; i < 12; i++)
+                await InsertShotAsync(102, $"single-{i}.png", "Generated", false, "FFmpeg", "2026-12-22T09:00:00.000Z", 30 + i * 20);
+        }
+
+        var health = new HealthCheckService(fullDb, images, ffmpegSettings);
+        HealthCheckSnapshotDto snapshot = await health.RunAsync(full: true);
+        HealthCheckResultDto? dupCheck = snapshot.Results.FirstOrDefault(r => r.Key == "duplicate-auto-screenshots");
+        Assert.NotNull(dupCheck);
+        Assert.Equal("Completed", dupCheck!.Status);
+        Assert.Equal(6, dupCheck.Affected);
+
+        await using (var conn = new SqliteConnection($"Data Source={fullDb}"))
+        {
+            await conn.OpenAsync();
+            await using var c1 = conn.CreateCommand();
+            c1.CommandText = "SELECT COUNT(*) FROM Images WHERE MovieId=101 AND ImageType='Screenshot' AND Ownership='Generated'";
+            Assert.Equal(6L, Convert.ToInt64(await c1.ExecuteScalarAsync()));
+
+            await using var c1Cap = conn.CreateCommand();
+            c1Cap.CommandText = "SELECT COUNT(*) FROM Images WHERE MovieId=101 AND ImageType='Screenshot' AND Ownership='Generated' AND CaptureSeconds IS NOT NULL";
+            Assert.Equal(6L, Convert.ToInt64(await c1Cap.ExecuteScalarAsync()));
+
+            await using var c1User = conn.CreateCommand();
+            c1User.CommandText = "SELECT COUNT(*) FROM Images WHERE MovieId=101 AND ImageType='Screenshot' AND Ownership='User'";
+            Assert.Equal(1L, Convert.ToInt64(await c1User.ExecuteScalarAsync()));
+
+            await using var c2 = conn.CreateCommand();
+            c2.CommandText = "SELECT COUNT(*) FROM Images WHERE MovieId=102 AND ImageType='Screenshot'";
+            Assert.Equal(12L, Convert.ToInt64(await c2.ExecuteScalarAsync()));
+        }
+
+        // Re-running ReplaceGeneratedScreenshotsAsync with sourceProvider="FFmpeg" replaces all 6 old auto shots instead of accumulating to 12
+        string nextShotPath = Path.Combine(mediaRoot, "Screenshots", "101", "re-run-0.png");
+        await File.WriteAllBytesAsync(nextShotPath, pngBytes);
+        await images.ReplaceGeneratedScreenshotsAsync(
+            101,
+            [nextShotPath],
+            nextShotPath,
+            CancellationToken.None,
+            new Dictionary<string, double> { [nextShotPath] = 42.5 },
+            sourceProvider: "FFmpeg",
+            markPrimary: false);
+
+        await using (var conn = new SqliteConnection($"Data Source={fullDb}"))
+        {
+            await conn.OpenAsync();
+            await using var cAuto = conn.CreateCommand();
+            cAuto.CommandText = "SELECT COUNT(*) FROM Images WHERE MovieId=101 AND ImageType='Screenshot' AND Ownership='Generated'";
+            Assert.Equal(1L, Convert.ToInt64(await cAuto.ExecuteScalarAsync()));
+            await using var cUser = conn.CreateCommand();
+            cUser.CommandText = "SELECT COUNT(*) FROM Images WHERE MovieId=101 AND ImageType='Screenshot' AND Ownership='User'";
+            Assert.Equal(1L, Convert.ToInt64(await cUser.ExecuteScalarAsync()));
+        }
+    }
+
+    [Fact]
+    public async Task SubtitleSyncInterruptedTasksRecoverOnStartupAndCancelCleanly()
+    {
+        var taskLogs = new TaskLogService(Database);
+        var locator = new FfmpegLocator(Database, InstallRoot);
+        var ffmpegSettings = new FfmpegPluginSettingsService(Database, locator);
+        var tickets = new ResourceAccessTicketService();
+        var resolver = new MediaStoragePathResolver(Database, InstallRoot);
+        var subtitleService = new VideoSubtitleService(Database, locator, ffmpegSettings, tickets, resolver);
+        var syncService = new SubtitleCatSyncService(Database, subtitleService, new MetadataProviderSettingsService(Database), taskLogs);
+
+        long zombieId;
+        long activeCancelId;
+        await using (var conn = new SqliteConnection($"Data Source={Database}"))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO Tasks(TaskType, Status, Stage, Provider, Progress, TotalItems, CompletedItems, CreatedAt, UpdatedAt)
+                VALUES('SubtitleSync', 'Running', 'Running', 'SubtitleCat', 0, 8, 2, '2026-12-25T18:54:12Z', '2026-12-25T18:54:12Z');
+                SELECT last_insert_rowid();
+                """;
+            zombieId = Convert.ToInt64(await cmd.ExecuteScalarAsync());
+        }
+
+        await syncService.RecoverInterruptedTasksAsync();
+
+        await using (var conn = new SqliteConnection($"Data Source={Database}"))
+        {
+            await conn.OpenAsync();
+            await using var q = conn.CreateCommand();
+            q.CommandText = "SELECT Status FROM Tasks WHERE Id=$id";
+            q.Parameters.AddWithValue("$id", zombieId);
+            Assert.Equal("Failed", Convert.ToString(await q.ExecuteScalarAsync()));
+
+            await using var ins = conn.CreateCommand();
+            ins.CommandText = """
+                INSERT INTO Tasks(TaskType, Status, Stage, Provider, Progress, TotalItems, CompletedItems, CreatedAt, UpdatedAt)
+                VALUES('SubtitleSync', 'Running', 'Running', 'SubtitleCat', 10, 8, 1, '2026-12-26T10:00:00Z', '2026-12-26T10:00:00Z');
+                SELECT last_insert_rowid();
+                """;
+            activeCancelId = Convert.ToInt64(await ins.ExecuteScalarAsync());
+        }
+
+        TaskMutationResult cancelRes = await syncService.CancelAsync(activeCancelId);
+        Assert.Equal("Cancelled", cancelRes.Status);
+
+        await using (var conn = new SqliteConnection($"Data Source={Database}"))
+        {
+            await conn.OpenAsync();
+            await using var q = conn.CreateCommand();
+            q.CommandText = "SELECT Status FROM Tasks WHERE Id=$id";
+            q.Parameters.AddWithValue("$id", activeCancelId);
+            Assert.Equal("Cancelled", Convert.ToString(await q.ExecuteScalarAsync()));
+        }
+    }
+
     public Task DisposeAsync()
     {
         try { Directory.Delete(root, true); } catch { }

@@ -298,6 +298,7 @@ export function MovieWall({
   const hasExplicitInitialSearch = normalizedInitialSearch.length > 0 && normalizedInitialSearch !== (saved.query ?? '')
   const [page, setPage] = useState(canReuseSavedState && !hasExplicitInitialSearch ? saved.page ?? 1 : 1)
   const [displayPopoverAnchor, setDisplayPopoverAnchor] = useState<HTMLElement | null>(null)
+  const [displayPopoverFromSettingsCue, setDisplayPopoverFromSettingsCue] = useState(false)
   const displayPopoverCloseRef = useRef<(() => void) | null>(null)
   useEffect(() => {
     const params = new URLSearchParams(location.search)
@@ -307,7 +308,10 @@ export function MovieWall({
     const timer = window.setTimeout(() => {
       const target = displayButtonRef.current
         ?? (document.querySelector('[data-guide-target="wall-display"]') as HTMLElement | null)
-      if (target) setDisplayPopoverAnchor(target)
+      if (target) {
+        setDisplayPopoverFromSettingsCue(true)
+        setDisplayPopoverAnchor(target)
+      }
       navigate(`${location.pathname}${nextSearch ? `?${nextSearch}` : ''}`, { replace: true })
     }, 40)
     return () => window.clearTimeout(timer)
@@ -1359,6 +1363,45 @@ export function MovieWall({
 
   const inlineBatchBar = !isMobile ? batchBar?.(context, { inline: true }) : undefined
 
+  const desktopDisplayButton = (
+    <Tooltip title="显示设置">
+      <Button
+        data-guide-target="wall-display"
+        size="small"
+        ref={displayButtonRef}
+        variant="outlined"
+        color="primary"
+        aria-label="显示设置"
+        title="显示设置"
+        onClick={(event) => {
+          if (displayPopoverAnchor) {
+            if (displayPopoverCloseRef.current) displayPopoverCloseRef.current()
+            else setDisplayPopoverAnchor(null)
+            return
+          }
+          setDisplayPopoverFromSettingsCue(false)
+          setDisplayPopoverAnchor(event.currentTarget)
+        }}
+        aria-haspopup="dialog"
+        aria-expanded={Boolean(displayPopoverAnchor)}
+        sx={(theme) => ({
+          height: { xs: 32, md: 36 },
+          minWidth: 48,
+          px: 1.25,
+          flexShrink: 0,
+          whiteSpace: 'nowrap',
+          '& .MuiSvgIcon-root': { fontSize: 18 },
+          ...(displayPopoverAnchor
+            ? {
+                bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.18 : 0.1),
+                borderColor: theme.palette.primary.main,
+              }
+            : {}),
+        })}
+      ><TuneRoundedIcon fontSize="small"/></Button>
+    </Tooltip>
+  )
+
   const filters = <Stack direction="row" spacing={0.75} useFlexGap sx={{ alignItems: 'center', rowGap: 0.75, flexWrap: { xs: 'nowrap', md: 'wrap' }, overflowX: { xs: 'auto', md: 'visible' }, pb: { xs: .5, md: 0 }, maxWidth: '100%', WebkitOverflowScrolling: 'touch', scrollbarWidth: 'none', '&::-webkit-scrollbar': { display: 'none' }, minWidth: 0 }}>
     {[
       { key: 'rating', caption: '收藏评分', value: labelForRating(rating) },
@@ -1381,43 +1424,6 @@ export function MovieWall({
       </Box>
     )}
     <FloatingFilterButton label="排序" value={labelForSort(sort)} minWidth={inlineBatchBar ? 116 : 132} onClick={(event) => openMenu(event.currentTarget, 'sort')}/>
-    <Tooltip title="显示设置">
-      <Button
-        data-guide-target="wall-display"
-        size="small"
-        ref={displayButtonRef}
-        variant="outlined"
-        color="primary"
-        aria-label="显示设置"
-        title="显示设置"
-        onClick={(event) => {
-          if (displayPopoverAnchor) {
-            if (displayPopoverCloseRef.current) displayPopoverCloseRef.current()
-            else setDisplayPopoverAnchor(null)
-            return
-          }
-          setDisplayPopoverAnchor(event.currentTarget)
-        }}
-        aria-haspopup="dialog"
-        aria-expanded={Boolean(displayPopoverAnchor)}
-        sx={(theme) => ({
-          ...controlSx,
-          height: 40,
-          minWidth: 40,
-          width: 40,
-          p: 0,
-          flexShrink: 0,
-          color: theme.palette.primary.main,
-          borderColor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.52 : 0.48),
-          bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.16 : 0.1),
-          '&:hover': {
-            borderColor: theme.palette.primary.main,
-            bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.24 : 0.18),
-          },
-          '& .MuiButton-startIcon': { m: 0 },
-        })}
-      ><TuneRoundedIcon fontSize="small"/></Button>
-    </Tooltip>
     <Menu open={Boolean(menuAnchor && menuKind)} anchorEl={menuAnchor} onClose={closeMenu}>
       {menuOptions.map((item) => <MenuItem key={item.value} selected={menuKind === 'sort' ? sortBase(menuValue) === item.value : menuValue === item.value} onClick={() => menuKind && applyMenuValue(menuKind, item.value)}>
         {item.label}
@@ -1520,7 +1526,11 @@ export function MovieWall({
       anchorEl={displayPopoverAnchor}
       value={movieWallDisplay}
       closeRef={displayPopoverCloseRef}
-      onClose={() => setDisplayPopoverAnchor(null)}
+      playShrinkCueOnClose={displayPopoverFromSettingsCue}
+      onClose={() => {
+        setDisplayPopoverFromSettingsCue(false)
+        setDisplayPopoverAnchor(null)
+      }}
       onChange={(next) => {
         setMovieWallDisplay(updateMovieWallDisplay(next))
       }}
@@ -1611,7 +1621,7 @@ export function MovieWall({
         </Stack>
       </Paper>
     )}
-    <Box sx={{ position: 'relative', pb: total > effectivePageSize ? { xs: 'calc(112px + env(safe-area-inset-bottom))', md: 12 } : { xs: 3, md: 0 } }}>
+    <Box sx={{ position: 'relative', pb: total > effectivePageSize ? { xs: 'calc(112px + env(safe-area-inset-bottom))', md: 7 } : { xs: 3, md: 0 } }}>
     <LinearProgress
       aria-label="加载页面中"
       sx={{
@@ -1867,7 +1877,7 @@ export function MovieWall({
     </Box>
   }
 
-  return <WorkspacePage listToolbar stickyToolbar collapsibleToolbar={collapsibleToolbar} toolbarExtra={inlineBatchBar} toolbarHighlighted={Boolean(inlineBatchBar)} title={title} description={description?.(total)} stats={stats} headerSearch={headerSearch} primaryActions={actionItems} filters={filters} activeFilterCount={activeFilterCount} onClearFilters={clearAllFilters} loading={loading && items.length === 0} error={error}
+  return <WorkspacePage listToolbar stickyToolbar collapsibleToolbar={collapsibleToolbar} toolbarExtra={inlineBatchBar} toolbarEndExtra={!selectable ? desktopDisplayButton : undefined} toolbarHighlighted={Boolean(inlineBatchBar)} title={title} description={description?.(total)} stats={stats} headerSearch={headerSearch} primaryActions={actionItems} filters={filters} activeFilterCount={activeFilterCount} onClearFilters={clearAllFilters} loading={loading && items.length === 0} error={error}
     layoutMeasurement={displaySettingsReady && !initialLayoutReady
       ? <MovieResultContainer items={[]} display={effectiveDisplay} onPageCapacityChange={updatePageCapacity} measureOnly onPlay={movieActions.playMovie} onOpen={openMovie}/>
       : undefined}>

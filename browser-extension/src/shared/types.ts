@@ -29,6 +29,8 @@ export interface CodeCheckItem {
   hasSubtitle?: boolean
   isUncensored?: boolean
   is4k?: boolean
+  mosaicEdition?: '无码' | '破解' | '有码' | null
+  resolutionLabel?: '4K' | '2K' | '1080P' | '720P' | '标清' | null
 }
 
 export interface CodeCheckResponse {

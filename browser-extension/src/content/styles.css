@@ -5,7 +5,9 @@
   right: 4px;
   bottom: 4px;
   left: 4px;
-  z-index: 20;
+  z-index: 25 !important;
+  opacity: 1 !important;
+  filter: none !important;
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -26,23 +28,44 @@
   font-weight: 700;
   line-height: 1.4;
   letter-spacing: 0.01em;
-  background: rgba(15, 23, 42, 0.8);
-  color: #f8fafc;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.32);
+  background: rgba(15, 23, 42, 0.88) !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(255, 255, 255, 0.24) !important;
+  box-shadow: 0 2px 7px rgba(0, 0, 0, 0.42);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
   backdrop-filter: blur(6px);
   -webkit-backdrop-filter: blur(6px);
   white-space: nowrap;
+  opacity: 1 !important;
+  filter: none !important;
+}
+
+.lmm-ext-pill-owned {
+  background: rgba(5, 122, 85, 0.94) !important;
+  color: #ffffff !important;
+  border-color: rgba(110, 231, 183, 0.72) !important;
+}
+
+.lmm-ext-pill-upgrade {
+  background: rgba(217, 119, 6, 0.95) !important;
+  color: #ffffff !important;
+  border-color: rgba(253, 224, 71, 0.78) !important;
+}
+
+.lmm-ext-pill-deleted {
+  background: rgba(185, 28, 28, 0.93) !important;
+  color: #ffffff !important;
+  border-color: rgba(252, 165, 165, 0.68) !important;
 }
 
 button.lmm-ext-pill {
   cursor: pointer;
-  transition: transform 140ms ease, background 140ms ease;
+  transition: transform 140ms ease, filter 140ms ease;
 }
 
 button.lmm-ext-pill:hover {
   transform: translateY(-1px);
-  background: rgba(15, 23, 42, 0.92);
+  filter: brightness(1.08) !important;
 }
 
 .lmm-ext-dot {
@@ -53,21 +76,30 @@ button.lmm-ext-pill:hover {
 }
 
 .lmm-ext-dot-owned {
-  background: #10b981;
+  background: #6ee7b7 !important;
+  box-shadow: 0 0 4px rgba(110, 231, 183, 0.85);
+}
+
+.lmm-ext-dot-upgrade {
+  background: #fef08a !important;
+  box-shadow: 0 0 4px rgba(254, 240, 138, 0.9);
 }
 
 .lmm-ext-dot-deleted {
-  background: #94a3b8;
+  background: #fecaca !important;
+  box-shadow: 0 0 4px rgba(254, 202, 202, 0.8);
 }
 
 .lmm-ext-dot-unowned {
-  background: #f59e0b;
+  background: #f59e0b !important;
 }
 
 .lmm-ext-editions {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 3px;
+  opacity: 1 !important;
 }
 
 html[data-lmm-show-editions="0"] .lmm-ext-editions {
@@ -77,59 +109,223 @@ html[data-lmm-show-editions="0"] .lmm-ext-editions {
 .lmm-ext-mini-tag {
   display: inline-flex;
   align-items: center;
-  padding: 1px 4.5px;
+  padding: 1px 5px;
   border-radius: 4px;
-  font-size: 9px;
+  font-size: 9.5px;
   font-weight: 700;
   line-height: 1.4;
-  background: rgba(15, 23, 42, 0.74);
-  color: #e2e8f0;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  background: rgba(15, 23, 42, 0.9) !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(255, 255, 255, 0.24) !important;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.36);
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.32);
   backdrop-filter: blur(5px);
   -webkit-backdrop-filter: blur(5px);
+  white-space: nowrap;
+  opacity: 1 !important;
+  filter: none !important;
 }
 
-/* Cinema soft dark scrim — natural colors, zero ghostly white washout */
+.lmm-ext-tag-uncensored {
+  background: rgba(15, 118, 110, 0.94) !important;
+  color: #ecfeff !important;
+  border-color: rgba(94, 234, 212, 0.65) !important;
+}
+
+.lmm-ext-tag-cracked {
+  background: rgba(109, 40, 217, 0.94) !important;
+  color: #f5f3ff !important;
+  border-color: rgba(196, 181, 253, 0.68) !important;
+}
+
+.lmm-ext-tag-censored {
+  background: rgba(51, 65, 85, 0.95) !important;
+  color: #f8fafc !important;
+  border-color: rgba(203, 213, 225, 0.58) !important;
+}
+
+.lmm-ext-tag-resolution {
+  background: rgba(146, 64, 14, 0.94) !important;
+  color: #fef3c7 !important;
+  border-color: rgba(251, 191, 36, 0.65) !important;
+}
+
+.lmm-ext-tag-subtitle {
+  background: rgba(3, 105, 161, 0.95) !important;
+  color: #f0f9ff !important;
+  border-color: rgba(125, 211, 252, 0.68) !important;
+}
+
+.lmm-ext-tag-rating {
+  background: rgba(180, 83, 9, 0.95) !important;
+  color: #fef08a !important;
+  border-color: rgba(253, 224, 71, 0.72) !important;
+}
+
+/* Guard against host-site a:visited dimming span/pill text on visited cards */
+a:visited .lmm-ext-pill,
+.lmm-ext-badge-bar .lmm-ext-pill {
+  color: #ffffff !important;
+  opacity: 1 !important;
+}
+
+a:visited .lmm-ext-tag-uncensored,
+.lmm-ext-badge-bar .lmm-ext-tag-uncensored {
+  color: #ecfeff !important;
+  opacity: 1 !important;
+}
+
+a:visited .lmm-ext-tag-cracked,
+.lmm-ext-badge-bar .lmm-ext-tag-cracked {
+  color: #f5f3ff !important;
+  opacity: 1 !important;
+}
+
+a:visited .lmm-ext-tag-censored,
+.lmm-ext-badge-bar .lmm-ext-tag-censored {
+  color: #f8fafc !important;
+  opacity: 1 !important;
+}
+
+a:visited .lmm-ext-tag-resolution,
+.lmm-ext-badge-bar .lmm-ext-tag-resolution {
+  color: #fef3c7 !important;
+  opacity: 1 !important;
+}
+
+a:visited .lmm-ext-tag-subtitle,
+.lmm-ext-badge-bar .lmm-ext-tag-subtitle {
+  color: #f0f9ff !important;
+  opacity: 1 !important;
+}
+
+a:visited .lmm-ext-tag-rating,
+.lmm-ext-badge-bar .lmm-ext-tag-rating {
+  color: #fef08a !important;
+  opacity: 1 !important;
+}
+
+/* On LTX, leave native bottom-right ★ rating untouched and anchor LMM badges cleanly at bottom-left */
+html[data-lmm-site="ltx"] .lmm-ext-badge-bar {
+  left: 8px;
+  right: auto;
+  bottom: 8px;
+  max-width: calc(100% - 100px);
+  justify-content: flex-start;
+  align-content: flex-end;
+  flex-direction: row;
+  flex-wrap: wrap;
+}
+
+/* Keep native LTX rating pill bright above the cinema dark scrim without changing its position */
+html[data-lmm-site="ltx"] [data-lmm-status="owned"] .score,
+html[data-lmm-site="ltx"] [data-lmm-status="upgrade"] .score,
+html[data-lmm-site="ltx"] [data-lmm-status="deleted"] .score,
+html[data-lmm-site="ltx"] [data-lmm-status="owned"] .ssr-score,
+html[data-lmm-site="ltx"] [data-lmm-status="upgrade"] .ssr-score,
+html[data-lmm-site="ltx"] [data-lmm-status="deleted"] .ssr-score {
+  z-index: 15 !important;
+}
+
+/* Cinema soft dark scrim — natural colors, zero ghostly white washout (JavBus + LTX).
+ * Note: Vue 3's dynamic `:class` on LTX's `.cover` overwrites `el.className` when `loading`
+ * flips off on image load, wiping any injected class. Anchor LTX styles on permanent `.cover` /
+ * `.ssr-thumb` and `data-lmm-frame="1"` attributes so dimming never disappears or waits! */
 [data-lmm-status="owned"] .photo-frame::after,
-[data-lmm-status="deleted"] .photo-frame::after {
+[data-lmm-status="deleted"] .photo-frame::after,
+[data-lmm-status="owned"] .lmm-ext-card-frame::after,
+[data-lmm-status="deleted"] .lmm-ext-card-frame::after,
+[data-lmm-status="owned"] [data-lmm-frame="1"]::after,
+[data-lmm-status="deleted"] [data-lmm-frame="1"]::after,
+html[data-lmm-site="ltx"] [data-lmm-status="owned"] .cover::after,
+html[data-lmm-site="ltx"] [data-lmm-status="deleted"] .cover::after,
+html[data-lmm-site="ltx"] [data-lmm-status="owned"] .ssr-thumb::after,
+html[data-lmm-site="ltx"] [data-lmm-status="deleted"] .ssr-thumb::after {
   content: "";
   position: absolute;
   inset: 0;
-  z-index: 5;
+  z-index: 5 !important;
   pointer-events: none;
   transition: opacity 200ms ease;
 }
 
-[data-lmm-status="owned"] .photo-frame::after {
-  background: rgba(15, 23, 42, 0.24);
-  opacity: 1;
+[data-lmm-status="owned"] .photo-frame::after,
+[data-lmm-status="owned"] .lmm-ext-card-frame::after,
+[data-lmm-status="owned"] [data-lmm-frame="1"]::after,
+html[data-lmm-site="ltx"] [data-lmm-status="owned"] .cover::after,
+html[data-lmm-site="ltx"] [data-lmm-status="owned"] .ssr-thumb::after {
+  background: rgba(15, 23, 42, 0.30) !important;
+  opacity: 1 !important;
 }
 
-[data-lmm-status="deleted"] .photo-frame::after {
-  background: rgba(15, 23, 42, 0.44);
-  opacity: 1;
+[data-lmm-status="deleted"] .photo-frame::after,
+[data-lmm-status="deleted"] .lmm-ext-card-frame::after,
+[data-lmm-status="deleted"] [data-lmm-frame="1"]::after,
+html[data-lmm-site="ltx"] [data-lmm-status="deleted"] .cover::after,
+html[data-lmm-site="ltx"] [data-lmm-status="deleted"] .ssr-thumb::after {
+  background: rgba(15, 23, 42, 0.48) !important;
+  opacity: 1 !important;
+}
+
+/* Direct image brightness dim ensures clear visual contrast on dark-theme sites (LTX) too */
+html[data-lmm-site="ltx"] [data-lmm-status="owned"] .cover img,
+html[data-lmm-site="ltx"] [data-lmm-status="owned"] .ssr-thumb img,
+html[data-lmm-site="ltx"] [data-lmm-status="owned"] [data-lmm-frame="1"] img {
+  filter: brightness(0.55) saturate(0.75) !important;
+  transition: filter 200ms ease !important;
+}
+
+html[data-lmm-site="ltx"] [data-lmm-status="deleted"] .cover img,
+html[data-lmm-site="ltx"] [data-lmm-status="deleted"] .ssr-thumb img,
+html[data-lmm-site="ltx"] [data-lmm-status="deleted"] [data-lmm-frame="1"] img {
+  filter: brightness(0.40) saturate(0.55) !important;
+  transition: filter 200ms ease !important;
 }
 
 [data-lmm-status="owned"]:hover .photo-frame::after,
-[data-lmm-status="deleted"]:hover .photo-frame::after {
-  opacity: 0;
+[data-lmm-status="deleted"]:hover .photo-frame::after,
+[data-lmm-status="owned"]:hover .lmm-ext-card-frame::after,
+[data-lmm-status="deleted"]:hover .lmm-ext-card-frame::after,
+[data-lmm-status="owned"]:hover [data-lmm-frame="1"]::after,
+[data-lmm-status="deleted"]:hover [data-lmm-frame="1"]::after,
+html[data-lmm-site="ltx"] [data-lmm-status="owned"]:hover .cover::after,
+html[data-lmm-site="ltx"] [data-lmm-status="deleted"]:hover .cover::after,
+html[data-lmm-site="ltx"] [data-lmm-status="owned"]:hover .ssr-thumb::after,
+html[data-lmm-site="ltx"] [data-lmm-status="deleted"]:hover .ssr-thumb::after {
+  opacity: 0 !important;
 }
 
-/* Soft subtitle attenuation (restores 100% on hover) */
-[data-lmm-status="owned"] .photo-info {
-  opacity: 0.72;
-  transition: opacity 200ms ease;
+html[data-lmm-site="ltx"] [data-lmm-status="owned"]:hover .cover img,
+html[data-lmm-site="ltx"] [data-lmm-status="deleted"]:hover .cover img,
+html[data-lmm-site="ltx"] [data-lmm-status="owned"]:hover .ssr-thumb img,
+html[data-lmm-site="ltx"] [data-lmm-status="deleted"]:hover .ssr-thumb img,
+html[data-lmm-site="ltx"] [data-lmm-status="owned"]:hover [data-lmm-frame="1"] img,
+html[data-lmm-site="ltx"] [data-lmm-status="deleted"]:hover [data-lmm-frame="1"] img {
+  filter: none !important;
 }
 
-[data-lmm-status="deleted"] .photo-info {
-  opacity: 0.56;
-  transition: opacity 200ms ease;
+/* Soft title/metadata attenuation on both JavBus (.photo-info) and LTX (.body / .ssr-body) */
+[data-lmm-status="owned"] .photo-info,
+html[data-lmm-site="ltx"] [data-lmm-status="owned"] .body,
+html[data-lmm-site="ltx"] [data-lmm-status="owned"] .ssr-body {
+  opacity: 0.52 !important;
+  transition: opacity 200ms ease !important;
+}
+
+[data-lmm-status="deleted"] .photo-info,
+html[data-lmm-site="ltx"] [data-lmm-status="deleted"] .body,
+html[data-lmm-site="ltx"] [data-lmm-status="deleted"] .ssr-body {
+  opacity: 0.38 !important;
+  transition: opacity 200ms ease !important;
 }
 
 [data-lmm-status="owned"]:hover .photo-info,
-[data-lmm-status="deleted"]:hover .photo-info {
-  opacity: 1;
+[data-lmm-status="deleted"]:hover .photo-info,
+html[data-lmm-site="ltx"] [data-lmm-status="owned"]:hover .body,
+html[data-lmm-site="ltx"] [data-lmm-status="deleted"]:hover .body,
+html[data-lmm-site="ltx"] [data-lmm-status="owned"]:hover .ssr-body,
+html[data-lmm-site="ltx"] [data-lmm-status="deleted"]:hover .ssr-body {
+  opacity: 1 !important;
 }
 
 /* Optional hide toggles */
@@ -141,7 +337,7 @@ html[data-lmm-hide-deleted="1"] [data-lmm-status="deleted"] {
   display: none !important;
 }
 
-/* Detail page Scheme 3 — Cover bottom-right frosted overlay (zero right-column shift) */
+/* Detail page Scheme 3 — Cover bottom-right frosted overlay (offsets left of native LTX rating pill) */
 .lmm-ext-s3-overlay {
   position: absolute;
   right: 8px;
@@ -165,30 +361,45 @@ html[data-lmm-hide-deleted="1"] [data-lmm-status="deleted"] {
   font-size: 12.5px;
   font-weight: 700;
   line-height: 1.4;
-  background: rgba(15, 23, 42, 0.82);
-  color: #f8fafc;
-  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(15, 23, 42, 0.88) !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(255, 255, 255, 0.22) !important;
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.38);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.42);
   white-space: nowrap;
+}
+
+.lmm-ext-detail-owned .lmm-ext-s3-pill {
+  background: rgba(5, 122, 85, 0.94) !important;
+  border-color: rgba(110, 231, 183, 0.72) !important;
+}
+
+.lmm-ext-detail-upgrade .lmm-ext-s3-pill {
+  background: rgba(217, 119, 6, 0.95) !important;
+  border-color: rgba(253, 224, 71, 0.78) !important;
+}
+
+.lmm-ext-detail-deleted .lmm-ext-s3-pill {
+  background: rgba(185, 28, 28, 0.93) !important;
+  border-color: rgba(252, 165, 165, 0.68) !important;
 }
 
 button.lmm-ext-s3-pill {
   cursor: pointer;
-  transition: background 140ms ease, transform 140ms ease;
+  transition: filter 140ms ease, transform 140ms ease;
 }
 
 button.lmm-ext-s3-pill:hover {
-  background: rgba(15, 23, 42, 0.94);
+  filter: brightness(1.08) !important;
   transform: translateY(-1px);
 }
 
 .lmm-ext-s3-meta {
   font-weight: 500;
-  color: #cbd5e1;
+  color: rgba(255, 255, 255, 0.88) !important;
   font-size: 11.5px;
-  border-left: 1px solid rgba(255, 255, 255, 0.18);
+  border-left: 1px solid rgba(255, 255, 255, 0.28);
   padding-left: 7px;
   max-width: 280px;
   overflow: hidden;

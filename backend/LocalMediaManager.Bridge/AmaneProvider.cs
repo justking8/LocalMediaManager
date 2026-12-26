@@ -440,7 +440,7 @@ public sealed class AmaneProvider(
                     continue;
                 string? imageUrl = Strings(actor, "image_urls").FirstOrDefault();
                 if (string.IsNullOrWhiteSpace(imageUrl)) continue;
-                string resolved = Uri.TryCreate(imageUrl, UriKind.Absolute, out Uri? abs)
+                string resolved = Uri.TryCreate(imageUrl, UriKind.Absolute, out Uri? abs) && abs.Scheme is "http" or "https"
                     ? abs.ToString()
                     : new Uri(new Uri(baseUrl), imageUrl).ToString();
                 result.Add(new(actorName, resolved, "Amane"));

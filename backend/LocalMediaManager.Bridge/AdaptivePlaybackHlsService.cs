@@ -13,14 +13,16 @@ public sealed record PlaybackPlanDto(
     double DurationSeconds,
     string? RepairReason,
     bool IsInterlaced,
-    bool CanDirectPlay);
+    bool CanDirectPlay,
+    int? VideoHeight = null);
 
 internal sealed record ProbeStreamDetails(
     double DurationSeconds,
     string? VideoCodec,
     string? PixFmt,
     string? FieldOrder,
-    string? AudioCodec);
+    string? AudioCodec,
+    int? VideoHeight = null);
 
 internal sealed partial class AdaptivePlaybackHlsService : IDisposable
 {
@@ -28,7 +30,10 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
     private const long MaxFullRemuxFileBytes = 256L * 1024 * 1024;
     private const int MaxPlanCacheEntries = 512;
     private const long MaxHlsCacheBytes = 512L * 1024 * 1024;
-    private static readonly TimeSpan SessionIdleTimeout = TimeSpan.FromMinutes(3);
+    private const int SoftwareLookaheadSegments = 20;
+    private const int VaapiLookaheadSegments = 30;
+    private static readonly TimeSpan SessionIdleTimeout = TimeSpan.FromSeconds(35);
+    private static readonly TimeSpan SessionCleanupInterval = TimeSpan.FromSeconds(10);
 
     private readonly FfmpegLocator locator;
     private readonly FfmpegPluginSettingsService pluginSettings;
@@ -57,7 +62,60 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
             : Path.GetTempPath();
         cacheRoot = Path.Combine(baseTemp, "lmm-hls");
         CleanupDirectorySafe(cacheRoot);
-        cleanupTimer = new Timer(_ => SweepIdleSessions(), null, TimeSpan.FromSeconds(45), TimeSpan.FromSeconds(45));
+        cleanupTimer = new Timer(_ => SweepIdleSessions(), null, SessionCleanupInterval, SessionCleanupInterval);
+    }
+
+    internal static int ResolveSoftwareThreadCount(int processorCount)
+        => Math.Clamp((Math.Max(1, processorCount) * 3) / 4, 2, 6);
+
+    internal static bool IsChromiumUserAgent(string? userAgent)
+    {
+        if (string.IsNullOrWhiteSpace(userAgent)) return false;
+        return userAgent.Contains("Chrome/", StringComparison.OrdinalIgnoreCase)
+            || userAgent.Contains("Chromium/", StringComparison.OrdinalIgnoreCase)
+            || userAgent.Contains("Edg/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool CanDirectPlayMkvOnChromium(ProbeStreamDetails? details, string? userAgent)
+    {
+        if (details is null || details.DurationSeconds <= 0 || !IsChromiumUserAgent(userAgent))
+            return false;
+        bool isInterlaced = details.FieldOrder is "tt" or "bb" or "tb" or "bt";
+        if (isInterlaced) return false;
+        bool videoOk = string.Equals(details.VideoCodec, "h264", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(details.PixFmt, "yuv420p", StringComparison.OrdinalIgnoreCase);
+        if (!videoOk) return false;
+        string? audio = details.AudioCodec?.Trim().ToLowerInvariant();
+        return string.IsNullOrEmpty(audio) || audio is "aac" or "mp3" or "opus" or "vorbis";
+    }
+
+    public int StopSessions(string? sessionKey = null)
+    {
+        int stopped = 0;
+        bool stopAll = string.IsNullOrWhiteSpace(sessionKey);
+        foreach (var pair in sessions) {
+            if (!stopAll && !string.Equals(pair.Value.SessionKey, sessionKey, StringComparison.Ordinal))
+                continue;
+            if (sessions.TryRemove(pair.Key, out HlsTranscodeSession? removed)) {
+                removed.Dispose();
+                CleanupDirectorySafe(removed.DirectoryPath);
+                stopped++;
+            }
+        }
+        return stopped;
+    }
+
+    private void StopSiblingSessionsForKey(string sessionKey, string keepSessionHash)
+    {
+        if (string.IsNullOrWhiteSpace(sessionKey)) return;
+        foreach (var pair in sessions) {
+            if (string.Equals(pair.Key, keepSessionHash, StringComparison.Ordinal)) continue;
+            if (!string.Equals(pair.Value.SessionKey, sessionKey, StringComparison.Ordinal)) continue;
+            if (sessions.TryRemove(pair.Key, out HlsTranscodeSession? removed)) {
+                removed.Dispose();
+                CleanupDirectorySafe(removed.DirectoryPath);
+            }
+        }
     }
 
     [GeneratedRegex(@"^(?:index\.m3u8|init\.mp4|seg-(?<idx>[0-9]{1,6})\.(?<ext>m4s|ts))$", RegexOptions.CultureInvariant)]
@@ -90,13 +148,13 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
         return true;
     }
 
-    public async Task<PlaybackPlanDto> ProbePlaybackPlanAsync(string videoPath, CancellationToken token)
+    public async Task<PlaybackPlanDto> ProbePlaybackPlanAsync(string videoPath, CancellationToken token, string? userAgent = null)
     {
-        var (plan, _) = await ProbeInternalAsync(videoPath, token);
+        var (plan, _) = await ProbeInternalAsync(videoPath, token, userAgent);
         return plan;
     }
 
-    private async Task<(PlaybackPlanDto Plan, ProbeStreamDetails? Details)> ProbeInternalAsync(string videoPath, CancellationToken token)
+    private async Task<(PlaybackPlanDto Plan, ProbeStreamDetails? Details)> ProbeInternalAsync(string videoPath, CancellationToken token, string? userAgent = null)
     {
         if (string.IsNullOrWhiteSpace(videoPath))
             return (new("direct", 0, null, false, true), null);
@@ -106,7 +164,8 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
             return (new("direct", 0, null, false, true), null);
 
         string fullPath = Path.GetFullPath(videoPath);
-        string key = $"{fullPath}|{fileInfo.Length}|{fileInfo.LastWriteTimeUtc.Ticks}";
+        bool chromiumClient = IsChromiumUserAgent(userAgent);
+        string key = $"{fullPath}|{fileInfo.Length}|{fileInfo.LastWriteTimeUtc.Ticks}|{(chromiumClient ? "chr" : "std")}";
         if (planCache.TryGetValue(key, out CachedPlan? cached))
             return (cached.Plan, cached.ProbeDetails);
 
@@ -138,7 +197,7 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
                     if (inspected.AudioCodecTag is null or "mp4a") {
                         plan = new("direct", inspected.DurationSeconds, null, false, true);
                     } else {
-                        plan = new("hls-transcode", inspected.DurationSeconds, "音频兼容切片流", false, false);
+                        plan = new("direct-stream", inspected.DurationSeconds, "视频原画直通 · 仅音频兼容转码", false, true);
                     }
                 } else if (inspected.VideoCodecTag is "hvc1" or "hev1" && inspected.AudioCodecTag is null or "mp4a") {
                     plan = new("direct", inspected.DurationSeconds, null, false, true);
@@ -163,8 +222,8 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
                         && string.Equals(directProbe.PixFmt, "yuv420p", StringComparison.OrdinalIgnoreCase)
                         && !isInterlaced;
                     plan = isBrowserH264 && fileInfo.Length <= MaxFullRemuxFileBytes
-                        ? new("hls-remux", directProbe.DurationSeconds, "ISO 直读视频流切片", false, true)
-                        : new("hls-transcode", directProbe.DurationSeconds, isInterlaced ? "ISO 直读反交错转码" : "ISO 直读兼容转码", isInterlaced, false);
+                        ? new("hls-remux", directProbe.DurationSeconds, "ISO 直读视频流切片", false, true, directProbe.VideoHeight)
+                        : new("hls-transcode", directProbe.DurationSeconds, isInterlaced ? "ISO 直读反交错转码" : "ISO 直读兼容转码", isInterlaced, false, directProbe.VideoHeight);
                     StorePlanCache(key, new(plan, directProbe));
                     return (plan, directProbe);
                 }
@@ -180,14 +239,15 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
                     && string.Equals(probeDetails.PixFmt, "yuv420p", StringComparison.OrdinalIgnoreCase)
                     && !isInterlaced;
                 if (isBrowserH264 && isoFeature.TotalLength <= MaxFullRemuxFileBytes) {
-                    plan = new("hls-remux", probeDetails.DurationSeconds, $"ISO 正片直通切片（{isoFeature.DisplayName}）", false, true);
+                    plan = new("hls-remux", probeDetails.DurationSeconds, $"ISO 正片直通切片（{isoFeature.DisplayName}）", false, true, probeDetails.VideoHeight);
                 } else {
                     plan = new(
                         "hls-transcode",
                         probeDetails.DurationSeconds,
                         isInterlaced ? $"ISO 正片反交错转码（{isoFeature.DisplayName}）" : $"ISO 正片兼容转码（{isoFeature.DisplayName}）",
                         isInterlaced,
-                        false);
+                        false,
+                        probeDetails.VideoHeight);
                 }
             } else {
                 plan = new("direct", 0, "ISO 光盘镜像无法解析视频轨道（可能为加密盘），请使用外部播放器（如 PotPlayer / VLC）打开", false, false);
@@ -208,22 +268,41 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
             bool isBrowserH264 = string.Equals(probeDetails.VideoCodec, "h264", StringComparison.OrdinalIgnoreCase)
                 && string.Equals(probeDetails.PixFmt, "yuv420p", StringComparison.OrdinalIgnoreCase)
                 && !isInterlaced;
-            if (isBrowserH264 && fileInfo.Length <= MaxFullRemuxFileBytes) {
-                plan = new("hls-remux", probeDetails.DurationSeconds, "无损重封装切片流", false, true);
+            if (ext == ".mkv" && CanDirectPlayMkvOnChromium(probeDetails, userAgent)) {
+                plan = new("direct", probeDetails.DurationSeconds, null, false, true, probeDetails.VideoHeight);
+            } else if (isBrowserH264 && fileInfo.Length <= MaxFullRemuxFileBytes) {
+                plan = new("hls-remux", probeDetails.DurationSeconds, "无损重封装切片流", false, true, probeDetails.VideoHeight);
+            } else if (isBrowserH264) {
+                bool audioAlreadyCompat = probeDetails.AudioCodec is null or "aac" or "mp3";
+                plan = new(
+                    "direct-stream",
+                    probeDetails.DurationSeconds,
+                    audioAlreadyCompat ? "视频原画直通 · 无损流式封装" : "视频原画直通 · 仅音频兼容转码",
+                    false,
+                    true,
+                    probeDetails.VideoHeight);
             } else {
                 plan = new(
                     "hls-transcode",
                     probeDetails.DurationSeconds,
                     isInterlaced ? "隔行反交错转码" : "兼容切片流",
                     isInterlaced,
-                    false);
+                    false,
+                    probeDetails.VideoHeight);
             }
         } else {
-            plan = new("direct", probeDetails?.DurationSeconds ?? 0, null, false, true);
+            plan = new("direct", probeDetails?.DurationSeconds ?? 0, null, false, true, probeDetails?.VideoHeight);
         }
 
         StorePlanCache(key, new(plan, probeDetails));
         return (plan, probeDetails);
+    }
+
+    public async Task<bool> ShouldCopyAudioForDirectStreamAsync(string videoPath, CancellationToken token)
+    {
+        var (_, details) = await ProbeInternalAsync(videoPath, token);
+        string? audio = details?.AudioCodec?.Trim().ToLowerInvariant();
+        return string.IsNullOrEmpty(audio) || audio is "aac" or "mp3";
     }
 
     private void StorePlanCache(string key, CachedPlan value)
@@ -235,6 +314,9 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
         planCache[key] = value;
     }
 
+    internal static int? NormalizeRequestedMaxHeight(int? maxHeight) =>
+        maxHeight is 480 or 720 or 1080 ? maxHeight : null;
+
     public async Task ServeHlsAssetAsync(
         HttpContext context,
         string sessionKey,
@@ -242,7 +324,8 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
         string asset,
         string? requestedMode,
         bool forceDeinterlace,
-        CancellationToken token)
+        CancellationToken token,
+        int? maxHeight = null)
     {
         if (!TryParseAssetName(asset, out string kind, out int segIndex, out string segExt)) {
             context.Response.StatusCode = StatusCodes.Status400BadRequest;
@@ -250,15 +333,18 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
             return;
         }
 
-        var (plan, details) = await ProbeInternalAsync(videoPath, token);
-        bool explicitTranscode = string.Equals(requestedMode, "transcode", StringComparison.OrdinalIgnoreCase);
+        string userAgent = context.Request.Headers.UserAgent.ToString();
+        var (plan, details) = await ProbeInternalAsync(videoPath, token, userAgent);
+        int? normalizedMaxHeight = NormalizeRequestedMaxHeight(maxHeight);
+        bool explicitTranscode = string.Equals(requestedMode, "transcode", StringComparison.OrdinalIgnoreCase)
+            || normalizedMaxHeight is > 0;
         string effectiveMode = explicitTranscode
             ? "hls-transcode"
             : plan.Mode == "direct"
                 ? "hls-transcode"
                 : plan.Mode;
 
-        string querySuffix = BuildQuerySuffix(sessionKey, explicitTranscode, forceDeinterlace);
+        string querySuffix = BuildQuerySuffix(sessionKey, explicitTranscode, forceDeinterlace, normalizedMaxHeight);
 
         if (effectiveMode == "hls-mp4-ctts" && (kind != "segment" || segExt == "m4s")) {
             Mp4HlsTrackIndex? mp4Index = mp4Repair.GetOrBuildIndex(videoPath);
@@ -300,7 +386,7 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
                 return;
             }
             effectiveMode = "hls-transcode";
-            querySuffix = BuildQuerySuffix(sessionKey, explicitTranscode: true, forceDeinterlace);
+            querySuffix = BuildQuerySuffix(sessionKey, explicitTranscode: true, forceDeinterlace, normalizedMaxHeight);
         }
 
         if (kind == "init") {
@@ -362,7 +448,7 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
 
             // Remux did not finish within budget: transparently degrade to 4.0s VOD transcode grid
             effectiveMode = "hls-transcode";
-            querySuffix = BuildQuerySuffix(sessionKey, explicitTranscode: true, forceDeinterlace);
+            querySuffix = BuildQuerySuffix(sessionKey, explicitTranscode: true, forceDeinterlace, normalizedMaxHeight);
         }
 
         double duration = plan.DurationSeconds;
@@ -397,14 +483,15 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
         }
 
         bool deinterlace = plan.IsInterlaced || forceDeinterlace;
-        (string? segmentFilePath, bool usedVaapi) = await EnsureTsSegmentReadyAsync(
+        (string? segmentFilePath, string accelBackend) = await EnsureTsSegmentReadyAsync(
             ffmpegPath,
             sessionKey,
             effectiveVideoInput,
             segIndex,
             deinterlace,
             copyAudio,
-            token);
+            token,
+            normalizedMaxHeight);
 
         if (segmentFilePath is null || !File.Exists(segmentFilePath)) {
             if (!context.Response.HasStarted && !token.IsCancellationRequested) {
@@ -417,7 +504,7 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
             return;
         }
 
-        context.Response.Headers["X-LMM-Hardware-Accel"] = usedVaapi ? "vaapi" : "software";
+        context.Response.Headers["X-LMM-Hardware-Accel"] = accelBackend;
         await ServeTsFileAsync(context, segmentFilePath, "hls-transcode", token);
     }
 
@@ -475,15 +562,17 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
         return sb.ToString();
     }
 
-    private static string BuildQuerySuffix(string sessionKey, bool explicitTranscode, bool forceDeinterlace)
+    private static string BuildQuerySuffix(string sessionKey, bool explicitTranscode, bool forceDeinterlace, int? maxHeight = null)
     {
-        var qsParts = new List<string>(3);
+        var qsParts = new List<string>(4);
         if (!string.IsNullOrWhiteSpace(sessionKey))
             qsParts.Add($"ticket={Uri.EscapeDataString(sessionKey)}");
         if (explicitTranscode)
             qsParts.Add("mode=transcode");
         if (forceDeinterlace)
             qsParts.Add("deinterlace=1");
+        if (maxHeight is > 0)
+            qsParts.Add($"maxHeight={maxHeight.Value.ToString(CultureInfo.InvariantCulture)}");
         return qsParts.Count > 0 ? "?" + string.Join("&", qsParts) : string.Empty;
     }
 
@@ -496,7 +585,9 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
         bool useMp4ToAnnexB,
         int threadCount,
         string? vaapiDevice = null,
-        bool capSoftwareTo720p = false)
+        bool capSoftwareTo720p = false,
+        HardwareEncoderSelection? hardwareEncoder = null,
+        int? maxHeight = null)
     {
         if (string.IsNullOrWhiteSpace(videoPath))
             throw new ArgumentException("视频文件路径不能为空。", nameof(videoPath));
@@ -557,10 +648,14 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
             }
         }
 
-        bool useVaapi = !string.IsNullOrWhiteSpace(vaapiDevice);
+        HardwareEncoderSelection? effectiveHw = hardwareEncoder
+            ?? (!string.IsNullOrWhiteSpace(vaapiDevice)
+                ? new HardwareEncoderSelection("vaapi", "h264_vaapi", vaapiDevice, "VAAPI")
+                : null);
+        bool useVaapi = effectiveHw is { Backend: "vaapi" } && !string.IsNullOrWhiteSpace(effectiveHw.DevicePath);
         if (useVaapi) {
             args.Add("-init_hw_device");
-            args.Add($"vaapi=va:{vaapiDevice!}");
+            args.Add($"vaapi=va:{effectiveHw!.DevicePath!}");
             args.Add("-filter_hw_device");
             args.Add("va");
         }
@@ -587,10 +682,21 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
             "-avoid_negative_ts", "make_zero",
         ]);
 
+        int? normalizedMaxHeight = NormalizeRequestedMaxHeight(maxHeight);
+        string buildScaleExpr(int? capHeight, bool fastBilinear)
+        {
+            if (capHeight is > 0) {
+                string flags = fastBilinear ? ":flags=fast_bilinear" : string.Empty;
+                return $"scale=w='max(2,trunc(iw*min(1,{capHeight.Value}/ih)/2)*2)':h='max(2,trunc(ih*min(1,{capHeight.Value}/ih)/2)*2)'{flags}";
+            }
+            return "scale=trunc(iw/2)*2:trunc(ih/2)*2";
+        }
+
         if (useVaapi) {
+            string scaleExpr = buildScaleExpr(normalizedMaxHeight, fastBilinear: false);
             string vf = deinterlace
-                ? "yadif=0:-1:1,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=nv12,hwupload"
-                : "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=nv12,hwupload";
+                ? $"yadif=0:-1:1,{scaleExpr},format=nv12,hwupload"
+                : $"{scaleExpr},format=nv12,hwupload";
             args.AddRange([
                 "-vf", vf,
                 "-fps_mode", "vfr",
@@ -600,13 +706,37 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
                 "-bf", "0",
                 "-force_key_frames", $"expr:gte(t,n_forced*{SegmentDurationSeconds.ToString("0", CultureInfo.InvariantCulture)})",
             ]);
+        } else if (effectiveHw is { Backend: "nvenc" or "qsv" or "amf" }) {
+            string scaleExpr = buildScaleExpr(normalizedMaxHeight, fastBilinear: false);
+            string vf = deinterlace
+                ? $"yadif=0:-1:1,{scaleExpr},format=nv12"
+                : $"{scaleExpr},format=nv12";
+            args.AddRange([
+                "-vf", vf,
+                "-fps_mode", "vfr",
+                "-c:v", effectiveHw.EncoderName,
+                "-bf", "0",
+            ]);
+            if (effectiveHw.Backend == "nvenc")
+                args.AddRange(["-preset", "p4", "-rc", "vbr", "-cq", "24"]);
+            else if (effectiveHw.Backend == "qsv")
+                args.AddRange(["-preset", "veryfast", "-global_quality", "24"]);
+            else
+                args.AddRange(["-quality", "speed", "-rc", "cqp", "-qp_i", "24", "-qp_p", "24"]);
+            args.AddRange([
+                "-force_key_frames", $"expr:gte(t,n_forced*{SegmentDurationSeconds.ToString("0", CultureInfo.InvariantCulture)})",
+            ]);
         } else {
-            string scaleExpr = capSoftwareTo720p
-                ? "scale=w='max(2,trunc(iw*min(1,720/ih)/2)*2)':h='max(2,trunc(ih*min(1,720/ih)/2)*2)':flags=fast_bilinear"
-                : "scale=trunc(iw/2)*2:trunc(ih/2)*2";
+            int? softwareCapHeight = normalizedMaxHeight ?? (capSoftwareTo720p ? 720 : null);
+            string scaleExpr = buildScaleExpr(softwareCapHeight, fastBilinear: true);
             string vf = deinterlace
                 ? $"yadif=0:-1:1,{scaleExpr},format=yuv420p"
                 : $"{scaleExpr},format=yuv420p";
+            (string maxrate, string bufsize) = softwareCapHeight switch {
+                <= 480 => ("1400k", "2800k"),
+                <= 720 => ("2800k", "5600k"),
+                _ => ("4500k", "9000k"),
+            };
             args.AddRange([
                 "-vf", vf,
                 "-fps_mode", "vfr",
@@ -614,8 +744,8 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
                 "-preset", "ultrafast",
                 "-bf", "0",
                 "-crf", "24",
-                "-maxrate", capSoftwareTo720p ? "2800k" : "4500k",
-                "-bufsize", capSoftwareTo720p ? "5600k" : "9000k",
+                "-maxrate", maxrate,
+                "-bufsize", bufsize,
                 "-sc_threshold", "0",
                 "-force_key_frames", $"expr:gte(t,n_forced*{SegmentDurationSeconds.ToString("0", CultureInfo.InvariantCulture)})",
                 "-threads", safeThreads.ToString(CultureInfo.InvariantCulture),
@@ -639,14 +769,17 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
         return [.. args];
     }
 
-    private sealed class HlsTranscodeSession(string dir) : IDisposable
+    private sealed class HlsTranscodeSession(string sessionKey, string dir) : IDisposable
     {
+        public string SessionKey { get; } = sessionKey;
         public string DirectoryPath { get; } = dir;
         public SemaphoreSlim Gate { get; } = new(1, 1);
         public Process? Process { get; set; }
         public int StartSegment { get; set; } = -1;
-        public bool UsingVaapi { get; set; }
-        public bool VaapiFailed { get; set; }
+        public int LastRequestedSegment { get; set; }
+        public bool StoppedByLookahead { get; set; }
+        public string HardwareBackend { get; set; } = "software";
+        public bool HardwareFailed { get; set; }
         public DateTimeOffset LastAccessUtc { get; set; } = DateTimeOffset.UtcNow;
 
         public void KillProcess()
@@ -661,11 +794,73 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
             p.Dispose();
         }
 
+        public void StopForLookahead(int highestCompletedSegment)
+        {
+            StoppedByLookahead = true;
+            KillProcess();
+            CleanupPartialSegmentsAbove(DirectoryPath, highestCompletedSegment);
+        }
+
         public void Dispose()
         {
             KillProcess();
             Gate.Dispose();
         }
+    }
+
+    private static void TryLowerProcessPriority(Process process)
+    {
+        try {
+            if (!process.HasExited)
+                process.PriorityClass = ProcessPriorityClass.BelowNormal;
+        } catch { }
+    }
+
+    private static void CleanupPartialSegmentsAbove(string dir, int highestCompletedSegment)
+    {
+        try {
+            if (!Directory.Exists(dir)) return;
+            foreach (string file in Directory.EnumerateFiles(dir, "seg-*.ts")) {
+                string name = Path.GetFileNameWithoutExtension(file);
+                if (name.Length > 4
+                    && int.TryParse(name.AsSpan(4), NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx)
+                    && idx > highestCompletedSegment) {
+                    try { File.Delete(file); } catch { }
+                }
+            }
+        } catch { }
+    }
+
+    private static void StartLookaheadWatcher(HlsTranscodeSession session, Process watched, int lookaheadSegments)
+    {
+        _ = Task.Run(async () => {
+            try {
+                while (!watched.HasExited) {
+                    await Task.Delay(500).ConfigureAwait(false);
+                    if (watched.HasExited || !ReferenceEquals(session.Process, watched))
+                        return;
+                    int highestReady = GetHighestReadySegment(session.DirectoryPath);
+                    int targetLimit = Math.Max(session.StartSegment + 4, session.LastRequestedSegment + lookaheadSegments);
+                    if (highestReady < targetLimit)
+                        continue;
+
+                    if (!await session.Gate.WaitAsync(300).ConfigureAwait(false))
+                        continue;
+                    try {
+                        if (!ReferenceEquals(session.Process, watched) || watched.HasExited)
+                            return;
+                        int confirmedHighest = GetHighestReadySegment(session.DirectoryPath);
+                        int confirmedLimit = Math.Max(session.StartSegment + 4, session.LastRequestedSegment + lookaheadSegments);
+                        if (confirmedHighest >= confirmedLimit) {
+                            session.StopForLookahead(confirmedHighest);
+                            return;
+                        }
+                    } finally {
+                        session.Gate.Release();
+                    }
+                }
+            } catch { }
+        });
     }
 
     private async Task<string?> EnsureFullRemuxReadyAsync(
@@ -679,9 +874,10 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
         string rawId = $"{sessionKey}|{videoPath}|remux";
         string sessionHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(rawId))).ToLowerInvariant()[..24];
         string sessionDir = Path.Combine(cacheRoot, sessionHash);
+        StopSiblingSessionsForKey(sessionKey, sessionHash);
         HlsTranscodeSession session = sessions.GetOrAdd(sessionHash, _ => {
             Directory.CreateDirectory(sessionDir);
-            return new HlsTranscodeSession(sessionDir);
+            return new HlsTranscodeSession(sessionKey, sessionDir);
         });
         session.LastAccessUtc = DateTimeOffset.UtcNow;
 
@@ -717,10 +913,12 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
 
                 Process? started = Process.Start(psi);
                 if (started is null) return null;
+                TryLowerProcessPriority(started);
                 try { started.StandardInput.Close(); } catch { }
                 _ = started.StandardError.ReadToEndAsync(CancellationToken.None);
                 session.Process = started;
                 session.StartSegment = 0;
+                session.StoppedByLookahead = false;
             }
             watchedProcess = session.Process;
         } finally {
@@ -766,56 +964,64 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
         }
     }
 
-    private async Task<(string? SegmentPath, bool UsedVaapi)> EnsureTsSegmentReadyAsync(
+    private async Task<(string? SegmentPath, string HardwareBackend)> EnsureTsSegmentReadyAsync(
         string ffmpegPath,
         string sessionKey,
         string videoPath,
         int segIndex,
         bool deinterlace,
         bool copyAudio,
-        CancellationToken token)
+        CancellationToken token,
+        int? maxHeight = null)
     {
         bool cap720p = hardwareTranscode is not null
             && await hardwareTranscode.ShouldCapSoftwareTo720pAsync(token);
-        string rawId = $"{sessionKey}|{videoPath}|transcode|{(deinterlace ? "d" : "p")}|{(cap720p ? "720p" : "orig")}";
+        string heightKey = maxHeight is > 0 ? $"h{maxHeight.Value}" : (cap720p ? "720p" : "orig");
+        string rawId = $"{sessionKey}|{videoPath}|transcode|{(deinterlace ? "d" : "p")}|{heightKey}";
         string sessionHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(rawId))).ToLowerInvariant()[..24];
         string sessionDir = Path.Combine(cacheRoot, sessionHash);
+        StopSiblingSessionsForKey(sessionKey, sessionHash);
         HlsTranscodeSession session = sessions.GetOrAdd(sessionHash, _ => {
             Directory.CreateDirectory(sessionDir);
-            return new HlsTranscodeSession(sessionDir);
+            return new HlsTranscodeSession(sessionKey, sessionDir);
         });
         session.LastAccessUtc = DateTimeOffset.UtcNow;
 
         string targetPath = Path.Combine(sessionDir, $"seg-{segIndex}.ts");
-        bool initialVaapiFailed;
+        bool initialHwFailed;
         await session.Gate.WaitAsync(token);
         try {
-            if (IsSegmentCompleted(sessionDir, segIndex, session.Process))
-                return (targetPath, session.UsingVaapi);
-            initialVaapiFailed = session.VaapiFailed;
+            session.LastAccessUtc = DateTimeOffset.UtcNow;
+            if (segIndex > session.LastRequestedSegment)
+                session.LastRequestedSegment = segIndex;
+            if (IsSegmentCompleted(sessionDir, segIndex, session, session.Process))
+                return (targetPath, session.HardwareBackend);
+            initialHwFailed = session.HardwareFailed;
         } finally {
             session.Gate.Release();
         }
 
-        string? resolvedVaapi = initialVaapiFailed || hardwareTranscode is null
+        HardwareEncoderSelection? resolvedHw = initialHwFailed || hardwareTranscode is null
             ? null
-            : await hardwareTranscode.ResolveActiveVaapiDeviceAsync(ffmpegPath, token);
+            : await hardwareTranscode.ResolveActiveEncoderAsync(ffmpegPath, token);
 
         for (int attempt = 0; attempt < 2; attempt++) {
             bool forceRestart = attempt > 0;
             Process? watchedProcess;
-            bool attemptUsedVaapi;
+            string attemptBackend;
             await session.Gate.WaitAsync(token);
             try {
                 session.LastAccessUtc = DateTimeOffset.UtcNow;
+                if (segIndex > session.LastRequestedSegment)
+                    session.LastRequestedSegment = segIndex;
                 if (forceRestart) {
-                    session.VaapiFailed = true;
-                    session.UsingVaapi = false;
+                    session.HardwareFailed = true;
+                    session.HardwareBackend = "software";
                 }
-                if (!forceRestart && IsSegmentCompleted(sessionDir, segIndex, session.Process))
-                    return (targetPath, session.UsingVaapi);
+                if (!forceRestart && IsSegmentCompleted(sessionDir, segIndex, session, session.Process))
+                    return (targetPath, session.HardwareBackend);
 
-                string? activeVaapi = attempt == 0 && !session.VaapiFailed ? resolvedVaapi : null;
+                HardwareEncoderSelection? activeHw = attempt == 0 && !session.HardwareFailed ? resolvedHw : null;
                 int highestReady = GetHighestReadySegment(sessionDir);
                 bool processAlive = session.Process is { HasExited: false };
                 bool withinSequentialWindow = !forceRestart
@@ -829,11 +1035,12 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
                     CleanupSessionSegments(sessionDir);
                     EnforceTotalCacheBudget();
 
-                    int threads = Math.Clamp(Math.Max(2, Environment.ProcessorCount - 1), 2, 12);
+                    int threads = ResolveSoftwareThreadCount(Environment.ProcessorCount);
                     string[] args = BuildHlsFfmpegArguments(
                         videoPath, segIndex, isRemux: false, deinterlace: deinterlace,
                         copyAudio: copyAudio, useMp4ToAnnexB: false, threadCount: threads,
-                        vaapiDevice: activeVaapi, capSoftwareTo720p: cap720p);
+                        vaapiDevice: activeHw?.DevicePath, capSoftwareTo720p: cap720p,
+                        hardwareEncoder: activeHw, maxHeight: maxHeight);
                     var psi = new ProcessStartInfo {
                         FileName = ffmpegPath,
                         WorkingDirectory = sessionDir,
@@ -846,15 +1053,22 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
                     foreach (string a in args) psi.ArgumentList.Add(a);
 
                     Process? started = Process.Start(psi);
-                    if (started is null) return (null, false);
+                    if (started is null) return (null, "software");
+                    TryLowerProcessPriority(started);
                     try { started.StandardInput.Close(); } catch { }
                     _ = started.StandardError.ReadToEndAsync(CancellationToken.None);
                     session.Process = started;
                     session.StartSegment = segIndex;
-                    session.UsingVaapi = !string.IsNullOrWhiteSpace(activeVaapi);
+                    session.LastRequestedSegment = segIndex;
+                    session.StoppedByLookahead = false;
+                    session.HardwareBackend = activeHw?.Backend ?? "software";
+                    StartLookaheadWatcher(
+                        session,
+                        started,
+                        activeHw is not null ? VaapiLookaheadSegments : SoftwareLookaheadSegments);
                 }
                 watchedProcess = session.Process;
-                attemptUsedVaapi = session.UsingVaapi;
+                attemptBackend = session.HardwareBackend;
             } finally {
                 session.Gate.Release();
             }
@@ -862,39 +1076,43 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
             long deadline = Environment.TickCount64 + 25_000;
             while (Environment.TickCount64 < deadline) {
                 token.ThrowIfCancellationRequested();
-                if (IsSegmentCompleted(sessionDir, segIndex, watchedProcess)) {
+                if (IsSegmentCompleted(sessionDir, segIndex, session, watchedProcess)) {
                     session.LastAccessUtc = DateTimeOffset.UtcNow;
-                    return (targetPath, attemptUsedVaapi);
+                    return (targetPath, attemptBackend);
                 }
                 if (watchedProcess is null || watchedProcess.HasExited) {
-                    if (IsSegmentCompleted(sessionDir, segIndex, watchedProcess))
-                        return (targetPath, attemptUsedVaapi);
+                    if (IsSegmentCompleted(sessionDir, segIndex, session, watchedProcess))
+                        return (targetPath, attemptBackend);
                     break;
                 }
                 await Task.Delay(25, token);
             }
 
-            if (IsSegmentCompleted(sessionDir, segIndex, watchedProcess))
-                return (targetPath, attemptUsedVaapi);
+            if (IsSegmentCompleted(sessionDir, segIndex, session, watchedProcess))
+                return (targetPath, attemptBackend);
 
-            // Automatic transparent fallback to CPU software transcoding if VAAPI failed on this media stream.
-            if (attemptUsedVaapi && !token.IsCancellationRequested)
+            // Automatic transparent fallback to CPU software transcoding if hardware encoder failed on this media stream.
+            if (!string.Equals(attemptBackend, "software", StringComparison.Ordinal) && !token.IsCancellationRequested)
                 continue;
             break;
         }
-        return (null, false);
+        return (null, "software");
     }
 
-    private static bool IsSegmentCompleted(string sessionDir, int segIndex, Process? proc)
+    private static bool IsSegmentCompleted(string sessionDir, int segIndex, HlsTranscodeSession session, Process? proc)
     {
         try {
             string targetPath = Path.Combine(sessionDir, $"seg-{segIndex}.ts");
             if (!File.Exists(targetPath)) return false;
             string playlistPath = Path.Combine(sessionDir, "live.m3u8");
             if (IsSegmentListedInPlaylist(playlistPath, segIndex)) return true;
-            if (proc is { HasExited: true }) {
-                var info = new FileInfo(targetPath);
-                return info.Exists && info.Length > 0;
+            if (!session.StoppedByLookahead && proc is { HasExited: true }) {
+                int exitCode;
+                try { exitCode = proc.ExitCode; } catch { return false; }
+                if (exitCode == 0) {
+                    var info = new FileInfo(targetPath);
+                    return info.Exists && info.Length > 0;
+                }
             }
             return false;
         } catch {
@@ -1026,7 +1244,7 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
         psi.ArgumentList.Add("-v");
         psi.ArgumentList.Add("error");
         psi.ArgumentList.Add("-show_entries");
-        psi.ArgumentList.Add("format=duration:stream=codec_type,codec_name,pix_fmt,field_order");
+        psi.ArgumentList.Add("format=duration:stream=codec_type,codec_name,pix_fmt,field_order,height");
         psi.ArgumentList.Add("-of");
         psi.ArgumentList.Add("json");
         psi.ArgumentList.Add(videoPath);
@@ -1047,6 +1265,7 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
                 duration = parsedDur;
             }
             string? vCodec = null, pixFmt = null, fieldOrder = null, aCodec = null;
+            int? videoHeight = null;
             if (doc.RootElement.TryGetProperty("streams", out JsonElement streams) && streams.ValueKind == JsonValueKind.Array) {
                 foreach (JsonElement s in streams.EnumerateArray()) {
                     string? type = s.TryGetProperty("codec_type", out var ct) ? ct.GetString() : null;
@@ -1054,12 +1273,14 @@ internal sealed partial class AdaptivePlaybackHlsService : IDisposable
                         vCodec = s.TryGetProperty("codec_name", out var cn) ? cn.GetString() : null;
                         pixFmt = s.TryGetProperty("pix_fmt", out var pf) ? pf.GetString() : null;
                         fieldOrder = s.TryGetProperty("field_order", out var fo) ? fo.GetString() : null;
+                        if (s.TryGetProperty("height", out var hEl) && hEl.ValueKind == JsonValueKind.Number && hEl.TryGetInt32(out int parsedHeight) && parsedHeight > 0)
+                            videoHeight = parsedHeight;
                     } else if (type == "audio" && aCodec is null) {
                         aCodec = s.TryGetProperty("codec_name", out var cn) ? cn.GetString() : null;
                     }
                 }
             }
-            return new ProbeStreamDetails(duration, vCodec, pixFmt, fieldOrder, aCodec);
+            return new ProbeStreamDetails(duration, vCodec, pixFmt, fieldOrder, aCodec, videoHeight);
         } catch {
             try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
             return null;

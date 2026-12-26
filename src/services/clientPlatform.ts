@@ -5,9 +5,18 @@ export const SERVER_DATA_ROOT = '/data'
 export const SERVER_MEDIA_STORAGE_ROOT = `${SERVER_DATA_ROOT}/MediaStorage`
 
 let activeServerMode: ClientServerMode = 'Local'
+let portableDesktopMode = false
 
 export function setClientServerMode(mode: ClientServerMode) {
   activeServerMode = mode
+}
+
+export function setDesktopPortableMode(portable: boolean) {
+  portableDesktopMode = Boolean(portable)
+}
+
+export function isDesktopPortableMode(): boolean {
+  return isDesktopClient() && portableDesktopMode
 }
 
 export function currentClientServerMode(): ClientServerMode {
@@ -51,6 +60,7 @@ export function isLocalPreviewPairingEnabled(): boolean {
 
 export interface ClientCapabilities {
   isDesktop: boolean
+  isPortableDesktop: boolean
   isWeb: boolean
   isRemoteServer: boolean
   canSelectLocalFolder: boolean
@@ -66,13 +76,15 @@ export interface ClientCapabilities {
   canInstallLocalFfmpeg: boolean
 }
 
-export function clientCapabilities(override?: { isDesktop?: boolean; serverMode?: ClientServerMode }): ClientCapabilities {
+export function clientCapabilities(override?: { isDesktop?: boolean; serverMode?: ClientServerMode; isPortableDesktop?: boolean }): ClientCapabilities {
   const isDesktop = override?.isDesktop ?? isDesktopClient()
+  const isPortableDesktop = isDesktop && (override?.isPortableDesktop ?? portableDesktopMode)
   const serverMode = override?.serverMode ?? (isDesktop ? activeServerMode : 'Remote')
   const isRemoteServer = isDesktop && serverMode === 'Remote'
   const isLocalServer = isDesktop && !isRemoteServer
   return {
     isDesktop,
+    isPortableDesktop,
     isWeb: !isDesktop,
     isRemoteServer,
     canSelectLocalFolder: isDesktop,

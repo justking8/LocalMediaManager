@@ -11,6 +11,7 @@ export function canUseDesktopOneClickUpdate(result?: UpdateCheckResult): boolean
   const caps = clientCapabilities()
   return Boolean(
     caps.isDesktop
+    && !caps.isPortableDesktop
     && !caps.isRemoteServer
     && result?.status === 'update-available'
     && result.installerDownloadUrl

@@ -73,11 +73,12 @@ export function MediaCardGrid({ children, display = defaultMovieWallDisplay, onP
     if (!grid || !onPageCapacityChange || !hasItems) return
     let lastWidth = -1
     let lastViewportHeight = -1
+    let lastCardHeight = -1
     const aspectRatio = display.posterOrientation === 'landscape' ? (2 / 3) : (3 / 2)
+    const estimatedFooterHeight = display.posterOrientation === 'landscape' ? 56 : 82
     const updateCapacity = () => {
       const currentWidth = grid.clientWidth
       const currentViewportHeight = window.innerHeight
-      if (Math.abs(currentWidth - lastWidth) < 1 && Math.abs(currentViewportHeight - lastViewportHeight) < 1) return
       const card = grid.firstElementChild as HTMLElement | null
       diagnostic('MOVIEWALL_RESIZE_OBSERVER_CALLBACK', { target: 'grid', width: grid.clientWidth, height: grid.clientHeight })
       if (!card) return
@@ -86,21 +87,31 @@ export function MediaCardGrid({ children, display = defaultMovieWallDisplay, onP
       const rowGap = Number.parseFloat(styles.rowGap) || gap
       const gridRect = grid.getBoundingClientRect()
       const cardRect = card.getBoundingClientRect()
-      const nominalCardHeight = cardRect.width > 0 ? cardRect.width * aspectRatio + 98 : cardRect.height
+      const nominalCardHeight = !measureOnly && cardRect.height > 40
+        ? cardRect.height
+        : (cardRect.width > 0 ? cardRect.width * aspectRatio + estimatedFooterHeight : cardRect.height)
+      if (Math.abs(currentWidth - lastWidth) < 1
+        && Math.abs(currentViewportHeight - lastViewportHeight) < 1
+        && Math.abs(nominalCardHeight - lastCardHeight) < 2) return
       const main = grid.closest('main')
       const scrollTop = main ? main.scrollTop : window.scrollY
       const stableTop = Math.max(0, gridRect.top + scrollTop)
+      // When scrolled down to the bottom of a paginated wall, the page header scrolls off-screen
+      // and only the sticky filter bar remains (~96px). Cap containerTop so compact small-scale
+      // cards fill the full viewport without leaving an empty bottom void.
+      const effectiveTop = Math.min(stableTop, 96)
       diagnostic('MOVIEWALL_MEASURE_EFFECT_ENTER', { containerRef: true, measureCardRef: true, containerClientWidth: grid.clientWidth, containerClientHeight: grid.clientHeight, containerRect: { width: gridRect.width, height: gridRect.height }, cardClientWidth: card.clientWidth, cardClientHeight: card.clientHeight, cardRect: { width: cardRect.width, height: nominalCardHeight } })
       const capacity = movieWallPageCapacity({
         containerWidth: gridRect.width, cardWidth: cardRect.width, cardHeight: nominalCardHeight,
-        containerTop: stableTop, viewportHeight: currentViewportHeight, columnGap: gap,
+        containerTop: effectiveTop, viewportHeight: currentViewportHeight, columnGap: gap,
         rowGap,
       })
-      diagnostic('MOVIEWALL_CAPACITY_INPUT', { containerWidth: gridRect.width, containerHeight: gridRect.height, cardWidth: cardRect.width, cardHeight: nominalCardHeight, gap, rowGap, containerTop: stableTop, viewportHeight: currentViewportHeight })
+      diagnostic('MOVIEWALL_CAPACITY_INPUT', { containerWidth: gridRect.width, containerHeight: gridRect.height, cardWidth: cardRect.width, cardHeight: nominalCardHeight, gap, rowGap, containerTop: effectiveTop, viewportHeight: currentViewportHeight })
       if (capacity === undefined) diagnostic('MOVIEWALL_CAPACITY_UNDEFINED', { reasons: { containerWidth: gridRect.width <= 0, containerHeight: gridRect.height <= 0, cardWidth: cardRect.width <= 0, cardHeight: nominalCardHeight <= 0 } })
       else {
         lastWidth = currentWidth
         lastViewportHeight = currentViewportHeight
+        lastCardHeight = nominalCardHeight
         diagnostic('MOVIEWALL_CAPACITY_RESULT', { capacity })
         onPageCapacityChange(capacity)
       }
@@ -123,7 +134,7 @@ export function MediaCardGrid({ children, display = defaultMovieWallDisplay, onP
     alignItems: 'stretch',
     minWidth: 0,
     width: '100%',
-  }}>{measureOnly ? <Box aria-hidden sx={{ width: '100%', '&::before': { content: '""', display: 'block', aspectRatio: movieWallAspectRatio[display.posterOrientation] }, '&::after': { content: '""', display: 'block', height: 114 } }} /> : children}</Box>
+  }}>{measureOnly ? <Box aria-hidden sx={{ width: '100%', '&::before': { content: '""', display: 'block', aspectRatio: movieWallAspectRatio[display.posterOrientation] }, '&::after': { content: '""', display: 'block', height: display.posterOrientation === 'landscape' ? 56 : 82 } }} /> : children}</Box>
 }
 
 const isInteractiveCardControl = (target: EventTarget | null) =>

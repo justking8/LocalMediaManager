@@ -6,14 +6,16 @@ namespace LocalMediaManager.Bridge;
 public sealed record SmartOrganizationCategoryDto(string Key, string Label, long Count);
 public sealed record SmartOrganizationIssueDto(string Category, string Severity, string Title, string Detail, long? MovieId, long? TaskId,
     string? MovieCode = null, string? MovieTitle = null, IReadOnlyList<string>? MissingFields = null, bool? HasSource = null,
-    string? WebEnrichStatus = null, string? WebEnrichAttemptedAt = null);
+    string? WebEnrichStatus = null, string? WebEnrichAttemptedAt = null, string? IgnoreReason = null);
 public sealed record SmartImageRepairBreakdownDto(long MissingPoster, long MissingFanart, long NoNumber, long WithNumber, long MissingLocalCover = 0, long MissingPreview = 0, long MissingScreenshot = 0);
 public sealed record SmartDuplicateBreakdownDto(long RuleGroups, long MultiFileGroups, long VisualGroups = 0);
 public sealed record SmartOrganizationReportDto(IReadOnlyList<SmartOrganizationCategoryDto> Categories, IReadOnlyList<SmartOrganizationIssueDto> Issues,
     SmartImageRepairBreakdownDto? ImageRepairBreakdown = null,
     IReadOnlyList<SmartOrganizationIssueDto>? IgnoredMetadataIssues = null,
     SmartDuplicateBreakdownDto? DuplicateBreakdown = null,
-    IReadOnlyList<SmartOrganizationIssueDto>? IgnoredImageIssues = null);
+    IReadOnlyList<SmartOrganizationIssueDto>? IgnoredImageIssues = null,
+    IReadOnlyList<SmartOrganizationIssueDto>? IgnoredSubtitleIssues = null,
+    bool SubtitleCheckEnabled = true);
 
 public static class SmartOrganizationReader
 {
@@ -109,6 +111,8 @@ public static class SmartOrganizationReader
         List<(long MovieId, string ImageType, string FilePath, string SourceProvider)> imageRows;
         List<(long MovieId, string NfoPath)> nfoRows;
         IReadOnlyList<string> enabledFields;
+        HashSet<long> manualIgnoredMovieIds;
+        HashSet<long> autoSuppressedMovieIds;
         HashSet<long> ignoredMovieIds;
         Dictionary<long, (string Status, string? AttemptedAt)> webEnrichAttempts;
         bool hasNfo;
@@ -121,7 +125,13 @@ public static class SmartOrganizationReader
             hasDirectors = await TableExistsAsync(connection, "Directors") && await TableExistsAsync(connection, "MovieDirectors");
             hasFolderColumn = await ColumnExistsAsync(connection, "Libraries", "IsFolder");
             enabledFields = await MetadataHealthRules.ReadEnabledFieldsAsync(connection);
-            ignoredMovieIds = await MetadataHealthRules.ReadIgnoredMovieIdsAsync(connection);
+            manualIgnoredMovieIds = await MetadataHealthRules.ReadManualIgnoredMovieIdsAsync(connection);
+            bool hideRepeatedNoResult = await MetadataHealthRules.ReadHideRepeatedNoResultAsync(connection);
+            autoSuppressedMovieIds = hideRepeatedNoResult
+                ? await MetadataHealthRules.ReadAutoSuppressedMovieIdsAsync(connection)
+                : [];
+            ignoredMovieIds = new HashSet<long>(manualIgnoredMovieIds);
+            ignoredMovieIds.UnionWith(autoSuppressedMovieIds);
             webEnrichAttempts = await ReadLatestWebEnrichAttemptsAsync(connection);
             movieRows = await ReadMoviesForAnalysisAsync(connection, hasNfo, hasDirectors, hasFolderColumn);
             imageRows = await ReadActiveMovieImagesAsync(connection);
@@ -195,8 +205,8 @@ public static class SmartOrganizationReader
                 bool nfoOk = hasNfoPhysical.Contains(id);
                 var missing = new List<string>(enabledFields.Count);
                 foreach (string key in enabledFields) {
-                    // Metadata issues strictly cover non-image metadata; image deficits live in the "images" category.
-                    if (MetadataHealthRules.IsImageField(key)) continue;
+                    // Metadata issues strictly cover non-image, non-subtitle metadata; image & subtitle deficits have dedicated categories.
+                    if (MetadataHealthRules.IsImageField(key) || MetadataHealthRules.IsSubtitleField(key)) continue;
                     bool ok = key switch {
                         "nfo" => nfoOk,
                         _ => dbFlags.GetValueOrDefault(key, true),
@@ -204,11 +214,17 @@ public static class SmartOrganizationReader
                     if (!ok) missing.Add(MetadataHealthRules.LabelFor(key));
                 }
                 if (ignored) {
+                    bool isManualIgnore = manualIgnoredMovieIds.Contains(id);
+                    string ignoreReason = isManualIgnore ? "manual" : "auto-no-result";
+                    string ignoreTitle = isManualIgnore ? "手动忽略" : "自动排除（多次无结果）";
                     string missingDesc = missing.Count > 0 ? $"当前缺项：{string.Join("、", missing)}。" : "当前启用规则已完整。";
-                    ignoredMetadataIssues.Add(new("metadata", "warning", "已忽略",
-                        $"番号：{displayCode}；{missingDesc}已手动忽略，不计入首页缺少信息。", id, null,
+                    string ignoreTail = isManualIgnore
+                        ? "已手动忽略，不计入首页缺少信息。"
+                        : "多次同步无结果或零新增已自动排除，点「恢复检查」可清零计数并重新检查。";
+                    ignoredMetadataIssues.Add(new("metadata", "warning", ignoreTitle,
+                        $"番号：{displayCode}；{missingDesc}{ignoreTail}", id, null,
                         movieCodeValue, movieTitleValue, missing.ToArray(), hasSource,
-                        webEnrichAttempt.Status, webEnrichAttempt.AttemptedAt));
+                        webEnrichAttempt.Status, webEnrichAttempt.AttemptedAt, ignoreReason));
                 } else if (missing.Count > 0) {
                     string detail = $"番号：{displayCode}；缺少：{string.Join("、", missing)}。"
                         + (hasSource ? "已有同步或 NFO 记录。" : "尚无成功的同步或 NFO 导入记录。");
@@ -226,10 +242,14 @@ public static class SmartOrganizationReader
                             ? $"影片：{movieTitleValue}；"
                             : string.Empty;
                     if (ignored) {
-                        ignoredImageIssues.Add(new("images", "warning", "已忽略",
-                            $"{localPrefix}当前缺项：截图/封面。已手动忽略。", id, null,
+                        bool isManualIgnore = manualIgnoredMovieIds.Contains(id);
+                        string ignoreReason = isManualIgnore ? "manual" : "auto-no-result";
+                        string ignoreTitle = isManualIgnore ? "手动忽略" : "自动排除（多次无结果）";
+                        string ignoreTail = isManualIgnore ? "已手动忽略。" : "多次无结果已自动排除。";
+                        ignoredImageIssues.Add(new("images", "warning", ignoreTitle,
+                            $"{localPrefix}当前缺项：截图/封面。{ignoreTail}", id, null,
                             movieCodeValue, movieTitleValue, ["截图/封面"], hasSource,
-                            webEnrichAttempt.Status, webEnrichAttempt.AttemptedAt));
+                            webEnrichAttempt.Status, webEnrichAttempt.AttemptedAt, ignoreReason));
                     } else {
                         missingLocalCover++;
                         Add(groups, movieIndex, new("images", "warning", "缺少截图或封面",
@@ -256,11 +276,15 @@ public static class SmartOrganizationReader
                 if (missPreview) missingImgFields.Add(MetadataHealthRules.LabelFor("preview"));
                 if (missScreenshot) missingImgFields.Add(MetadataHealthRules.LabelFor("screenshot"));
                 if (ignored) {
+                    bool isManualIgnore = manualIgnoredMovieIds.Contains(id);
+                    string ignoreReason = isManualIgnore ? "manual" : "auto-no-result";
+                    string ignoreTitle = isManualIgnore ? "手动忽略" : "自动排除（多次无结果）";
+                    string ignoreTail = isManualIgnore ? "已手动忽略。" : "多次同步无结果或零新增已自动排除。";
                     string codePrefix = movieCodeValue is not null ? $"番号：{movieCodeValue}；" : string.Empty;
-                    ignoredImageIssues.Add(new("images", "warning", "已忽略",
-                        $"{codePrefix}当前缺项：{string.Join("、", missingImgFields)}。已手动忽略。", id, null,
+                    ignoredImageIssues.Add(new("images", "warning", ignoreTitle,
+                        $"{codePrefix}当前缺项：{string.Join("、", missingImgFields)}。{ignoreTail}", id, null,
                         movieCodeValue, movieTitleValue, missingImgFields.ToArray(), hasSource,
-                        webEnrichAttempt.Status, webEnrichAttempt.AttemptedAt));
+                        webEnrichAttempt.Status, webEnrichAttempt.AttemptedAt, ignoreReason));
                 } else {
                     if (missPoster) missingPoster++;
                     if (missFanart) missingFanart++;
@@ -302,10 +326,14 @@ public static class SmartOrganizationReader
                 if (ignoredMovieIds.Contains(movieId)) {
                     if (ignoredImageIssues.All(x => x.MovieId != movieId)) {
                         webEnrichAttempts.TryGetValue(movieId, out var brokenAttempt);
-                        ignoredImageIssues.Add(new("images", "warning", "已忽略",
-                            $"{prefix}当前缺项：图片文件丢失。已手动忽略。", movieId, null,
+                        bool isManualIgnore = manualIgnoredMovieIds.Contains(movieId);
+                        string ignoreReason = isManualIgnore ? "manual" : "auto-no-result";
+                        string ignoreTitle = isManualIgnore ? "手动忽略" : "自动排除（多次无结果）";
+                        string ignoreTail = isManualIgnore ? "已手动忽略。" : "多次无结果已自动排除。";
+                        ignoredImageIssues.Add(new("images", "warning", ignoreTitle,
+                            $"{prefix}当前缺项：图片文件丢失。{ignoreTail}", movieId, null,
                             codeVal, titleVal, ["图片文件丢失"], null,
-                            brokenAttempt.Status, brokenAttempt.AttemptedAt));
+                            brokenAttempt.Status, brokenAttempt.AttemptedAt, ignoreReason));
                     }
                     continue;
                 }
@@ -324,7 +352,78 @@ public static class SmartOrganizationReader
             Category("images", "图片异常", groups),
             Category("tasks", "失败任务", groups),
         };
-        return new(categories, groups.Values.SelectMany(value => value).ToList(), imageRepairBreakdown, ignoredMetadataIssues, duplicateBreakdown, ignoredImageIssues);
+        bool subtitleCheckEnabled = MetadataHealthRules.IsSubtitleCheckEnabled(enabledFields);
+        return new(categories, groups.Values.SelectMany(value => value).ToList(), imageRepairBreakdown, ignoredMetadataIssues, duplicateBreakdown, ignoredImageIssues, null, subtitleCheckEnabled);
+    }
+
+    public static SmartOrganizationReportDto WithSubtitles(
+        SmartOrganizationReportDto report,
+        MissingSubtitlesReportDto? subtitleReport,
+        string? category,
+        int limit)
+    {
+        if (subtitleReport is null)
+            return report;
+        string selected = NormalizeCategory(category);
+        int safeLimit = limit <= 0 ? int.MaxValue : Math.Clamp(limit, 1, 100_000);
+        bool enabled = subtitleReport.Enabled;
+        List<SmartOrganizationCategoryDto> cats = report.Categories
+            .Where(c => !string.Equals(c.Key, "subtitles", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (enabled) {
+            int insertIdx = cats.FindIndex(c => c.Key == "tasks");
+            var subCat = new SmartOrganizationCategoryDto("subtitles", "缺少字幕", subtitleReport.TotalMissing);
+            if (insertIdx >= 0) cats.Insert(insertIdx, subCat);
+            else cats.Add(subCat);
+        }
+
+        IReadOnlyList<SmartOrganizationIssueDto> activeSubIssues = [];
+        IReadOnlyList<SmartOrganizationIssueDto> ignoredSubIssues = [];
+        if (enabled && selected is "all" or "subtitles") {
+            activeSubIssues = subtitleReport.Items
+                .Take(safeLimit)
+                .Select(item => new SmartOrganizationIssueDto(
+                    Category: "subtitles",
+                    Severity: "warning",
+                    Title: "缺少字幕",
+                    Detail: $"番号：{item.Code}；所属媒体库：{item.LibraryName}（无外挂/自带字幕）。",
+                    MovieId: item.MovieId,
+                    TaskId: null,
+                    MovieCode: item.Code,
+                    MovieTitle: item.Title,
+                    MissingFields: [item.LibraryName]))
+                .ToArray();
+            ignoredSubIssues = (subtitleReport.IgnoredItems ?? [])
+                .Take(safeLimit)
+                .Select(item => {
+                    bool isManual = !string.Equals(item.IgnoreReason, "auto-no-result", StringComparison.OrdinalIgnoreCase);
+                    return new SmartOrganizationIssueDto(
+                        Category: "subtitles",
+                        Severity: "warning",
+                        Title: isManual ? "手动忽略" : "自动排除（多次无结果）",
+                        Detail: $"番号：{item.Code}；所属媒体库：{item.LibraryName}。{(isManual ? "已手动忽略缺少字幕检查。" : "在线检索无结果已自动排除，点「恢复检查」可清零计数并重新检查。")}",
+                        MovieId: item.MovieId,
+                        TaskId: null,
+                        MovieCode: item.Code,
+                        MovieTitle: item.Title,
+                        MissingFields: [item.LibraryName],
+                        IgnoreReason: isManual ? "manual" : "auto-no-result");
+                })
+                .ToArray();
+        }
+
+        IReadOnlyList<SmartOrganizationIssueDto> mergedIssues = selected == "subtitles"
+            ? activeSubIssues
+            : selected == "all"
+                ? report.Issues.Concat(activeSubIssues).ToList()
+                : report.Issues;
+
+        return report with {
+            Categories = cats,
+            Issues = mergedIssues,
+            IgnoredSubtitleIssues = ignoredSubIssues,
+            SubtitleCheckEnabled = enabled,
+        };
     }
 
     public static SmartOrganizationReportDto WithVisualDuplicates(SmartOrganizationReportDto report, int visualGroupCount)
@@ -628,7 +727,7 @@ public static class SmartOrganizationReader
         items.Add(issue);
     }
 
-    private static string NormalizeCategory(string? category) => category?.Trim().ToLowerInvariant() switch { "duplicates" or "missing-media" or "metadata" or "images" or "tasks" => category.Trim().ToLowerInvariant(), _ => "all" };
+    private static string NormalizeCategory(string? category) => category?.Trim().ToLowerInvariant() switch { "duplicates" or "missing-media" or "metadata" or "images" or "subtitles" or "tasks" => category.Trim().ToLowerInvariant(), _ => "all" };
     private static Task<bool> TableExistsAsync(SqliteConnection connection, string table) =>
         SqlitePriority.TableExistsAsync(connection, table);
     private static Task<bool> ColumnExistsAsync(SqliteConnection connection, string table, string column) =>

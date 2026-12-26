@@ -295,7 +295,8 @@ public sealed class AiMetadataService(
     ImageDownloadService? imageDownload = null,
     MediaStoragePathResolver? pathResolver = null,
     CandidateCoverPreviewStore? coverPreviews = null,
-    AiUsageStatsService? usageStats = null)
+    AiUsageStatsService? usageStats = null,
+    MetadataHealthAnalysisService? healthService = null)
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly string[] RatingAndSystemTagNames = ["五星", "四星", "三星", "二星", "一星", "已收藏", "我的收藏", "新加入"];
@@ -680,6 +681,7 @@ public sealed class AiMetadataService(
             await MetadataHealthRules.RecordNoResultAttemptAsync(databasePath, movieId, "ai", CancellationToken.None).ConfigureAwait(false);
             LibraryCacheVersion.BumpMetadata(databasePath);
             SmartOrganizationReader.Invalidate(databasePath);
+        healthService?.Invalidate();
         }
 
         return new(
@@ -2448,6 +2450,7 @@ public sealed class AiMetadataService(
         {
             LibraryCacheVersion.BumpMetadata(databasePath);
             SmartOrganizationReader.Invalidate(databasePath);
+        healthService?.Invalidate();
         }
         return added;
     }
@@ -3522,6 +3525,7 @@ public sealed class AiMetadataService(
         {
             LibraryCacheVersion.BumpMetadata(databasePath);
             SmartOrganizationReader.Invalidate(databasePath);
+        healthService?.Invalidate();
         }
 
         return (Math.Max(registered, downloadedImages.Count(i => i.Created)), downloadFailures.Count);
@@ -4314,6 +4318,7 @@ public sealed class AiMetadataService(
         }, cancellationToken, maxAttempts: 4).ConfigureAwait(false);
 
         SmartOrganizationReader.Invalidate(databasePath);
+        healthService?.Invalidate();
         LibraryCacheVersion.BumpMetadata(databasePath);
     }
 
@@ -4851,6 +4856,7 @@ public sealed class AiMetadataService(
         if (anyPersisted)
         {
             SmartOrganizationReader.Invalidate(databasePath);
+        healthService?.Invalidate();
             LibraryCacheVersion.BumpMetadata(databasePath);
         }
 

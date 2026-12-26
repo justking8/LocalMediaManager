@@ -222,6 +222,53 @@ public sealed class DataSafetyServiceTests : IAsyncLifetime
         Assert.Contains(result.Checks, item => item.Key == "integrity" && item.Status == "success");
     }
 
+    [Fact]
+    public async Task PersistedBackupDirectoryOverridesEnvFallbackAndCopiesExistingZips()
+    {
+        string prevEnv = Environment.GetEnvironmentVariable("LMM_BACKUP_ROOT") ?? "";
+        string envDefaultDir = Path.Combine(root, "env-default-backups");
+        string customTargetDir = Path.Combine(root, "custom-target-backups");
+        Directory.CreateDirectory(envDefaultDir);
+        Directory.CreateDirectory(customTargetDir);
+        try
+        {
+            Environment.SetEnvironmentVariable("LMM_BACKUP_ROOT", envDefaultDir);
+            BackupResultDto first = await Service.CreateBackupAsync(new(true, false));
+            Assert.StartsWith(envDefaultDir, first.BackupPath);
+
+            DataSafetyService.BackupDirectoryCopySummary copy = await DataSafetyService.CopyExistingBackupsAsync(envDefaultDir, customTargetDir);
+            Assert.Equal(1, copy.CopiedFiles);
+            Assert.True(copy.CopiedBytes > 0);
+            Assert.True(File.Exists(first.BackupPath));
+            Assert.True(File.Exists(Path.Combine(customTargetDir, Path.GetFileName(first.BackupPath))));
+
+            // Repeat copy is idempotent and skips identical archives
+            DataSafetyService.BackupDirectoryCopySummary secondCopy = await DataSafetyService.CopyExistingBackupsAsync(envDefaultDir, customTargetDir);
+            Assert.Equal(0, secondCopy.CopiedFiles);
+            Assert.Equal(1, secondCopy.SkippedExistingFiles);
+
+            // Persist custom backup dir while LMM_BACKUP_ROOT env is STILL pointing at envDefaultDir
+            await using (var connection = new SqliteConnection($"Data Source={Database}"))
+            {
+                await connection.OpenAsync();
+                await using var command = connection.CreateCommand();
+                command.CommandText = "INSERT INTO AppSettings(Key,ValueJson,ValueType,UpdatedAt) VALUES('dataBackup.backupDirectory',$path,'string',CURRENT_TIMESTAMP) ON CONFLICT(Key) DO UPDATE SET ValueJson=excluded.ValueJson";
+                command.Parameters.AddWithValue("$path", JsonSerializer.Serialize(customTargetDir));
+                await command.ExecuteNonQueryAsync();
+            }
+
+            BackupResultDto second = await Service.CreateBackupAsync(new(true, false));
+            Assert.StartsWith(customTargetDir, second.BackupPath);
+            DataSafetyOverviewDto overview = await Service.OverviewAsync();
+            Assert.Equal(Path.GetFullPath(customTargetDir), overview.BackupDirectory);
+            Assert.Equal(2, overview.BackupCount);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LMM_BACKUP_ROOT", string.IsNullOrEmpty(prevEnv) ? null : prevEnv);
+        }
+    }
+
     public Task DisposeAsync()
     {
         try { Directory.Delete(root, true); } catch { }

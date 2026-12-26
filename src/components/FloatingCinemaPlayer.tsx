@@ -18,14 +18,15 @@ import SubtitlesRoundedIcon from '@mui/icons-material/SubtitlesRounded'
 import VolumeOffRoundedIcon from '@mui/icons-material/VolumeOffRounded'
 import VolumeUpRoundedIcon from '@mui/icons-material/VolumeUpRounded'
 import { Alert, Box, Button, ButtonBase, CircularProgress, Typography } from '@mui/material'
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { AnimatedFormatHintDialog, hasSeenAnimatedFormatHint } from '@/components/AnimatedFormatHintDialog'
 import { SmartImage, clearImageMemoryCacheForMovie } from '@/components/SmartImage'
 import { bridge } from '@/services/bridge'
 import { clientCapabilities } from '@/services/clientPlatform'
-import { resolvePlaybackUrl, type WebPlaybackLaunchDetail } from '@/services/desktopPlayback'
+import { extractPlaybackStreamTicket, resolvePlaybackUrl, type WebPlaybackLaunchDetail } from '@/services/desktopPlayback'
 import { downloadM3uPlaylist, isMacOsClient, launchExternalWebPlayer, type ExternalWebPlayerKind } from '@/services/externalPlayerLinks'
 import { isFnosIframeHost, isFnosMobileApp, tryOpenInFnosNativePlayer } from '@/services/fnosHostPlayback'
+import { buildDirectStreamUrl, mountArtPlayerCore, type ArtPlayerCoreHandle } from '@/services/artPlayerCore'
 import { attachMediaSource } from '@/services/hlsPlayer'
 import { invalidateMovieImages } from '@/services/imageResources'
 import type { ImageAsset, MovieTimelineMarker, SeekPreviewInfo, VideoSubtitleTrack } from '@/types/media'
@@ -175,6 +176,9 @@ export function FloatingCinemaPlayer({
   onEnded,
 }: FloatingCinemaPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
+  const artStageRef = useRef<HTMLDivElement | null>(null)
+  const artHandleRef = useRef<ArtPlayerCoreHandle | null>(null)
+  const [artInstanceNonce, setArtInstanceNonce] = useState(0)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const progressRef = useRef<HTMLDivElement | null>(null)
   const bufferedBarRef = useRef<HTMLDivElement | null>(null)
@@ -205,18 +209,36 @@ export function FloatingCinemaPlayer({
   const autoFallbackUsedRef = useRef(false)
   const audioPrefsAppliedRef = useRef(false)
 
-  type PlayerStreamMode = 'direct' | 'auto-hls' | 'auto-fallback-hls' | 'manual-deinterlace-hls' | 'legacy-compat'
-  const hasAutoHls = Boolean(playback.hlsUrl && playback.playbackMode && playback.playbackMode !== 'direct')
+  type PlayerStreamMode = 'direct' | 'direct-stream' | 'auto-hls' | 'auto-fallback-hls' | 'manual-deinterlace-hls' | 'quality-hls' | 'legacy-compat'
+  type PlayerQualityChoice = 'original' | '1080' | '720' | '480'
+  const isInitialDirectStream = playback.playbackMode === 'direct-stream'
+  const hasAutoHls = Boolean(playback.hlsUrl && playback.playbackMode && playback.playbackMode !== 'direct' && playback.playbackMode !== 'direct-stream')
+  const initialStreamMode: PlayerStreamMode = isInitialDirectStream ? 'direct-stream' : (hasAutoHls ? 'auto-hls' : 'direct')
+  const resolveInitialDirectStart = () => {
+    if (!isInitialDirectStream) return 0
+    if (typeof playback.startSeconds === 'number' && Number.isFinite(playback.startSeconds) && playback.startSeconds > 0.5) {
+      return Math.floor(playback.startSeconds)
+    }
+    if (!playback.isMultiFile && playbackSettings.rememberProgress && resumePosition > 0.5) {
+      return Math.floor(resumePosition)
+    }
+    return 0
+  }
   const [trackedUrl, setTrackedUrl] = useState(playback.url)
-  const [streamMode, setStreamMode] = useState<PlayerStreamMode>(() => (hasAutoHls ? 'auto-hls' : 'direct'))
+  const [streamMode, setStreamMode] = useState<PlayerStreamMode>(() => initialStreamMode)
+  const [qualityChoice, setQualityChoice] = useState<PlayerQualityChoice>('original')
+  const [qualityMenuOpen, setQualityMenuOpen] = useState(false)
+  const [observedVideoHeight, setObservedVideoHeight] = useState<number>(playback.videoHeight ?? 0)
   const [compatLoading, setCompatLoading] = useState(false)
   const compatLoadingRef = useRef(compatLoading)
   compatLoadingRef.current = compatLoading
-  const [compatSeek, setCompatSeek] = useState<{ start: number; nonce: number }>({ start: 0, nonce: 0 })
+  const [compatSeek, setCompatSeek] = useState<{ start: number; nonce: number }>(() => ({ start: resolveInitialDirectStart(), nonce: 0 }))
   if (trackedUrl !== playback.url) {
     setTrackedUrl(playback.url)
-    setStreamMode(hasAutoHls ? 'auto-hls' : 'direct')
-    setCompatSeek({ start: 0, nonce: 0 })
+    setStreamMode(initialStreamMode)
+    setQualityChoice('original')
+    setObservedVideoHeight(playback.videoHeight ?? 0)
+    setCompatSeek({ start: resolveInitialDirectStart(), nonce: 0 })
   }
   const [externalMenuOpen, setExternalMenuOpen] = useState(false)
 
@@ -225,6 +247,10 @@ export function FloatingCinemaPlayer({
   const [seekDurationHint, setSeekDurationHint] = useState<number>()
 
   const [subtitleTracks, setSubtitleTracks] = useState<VideoSubtitleTrack[]>([])
+  const [hardcodedSubMarked, setHardcodedSubMarked] = useState(false)
+  const [subtitleIgnored, setSubtitleIgnored] = useState(false)
+  const [subtitleStandardLibrary, setSubtitleStandardLibrary] = useState(true)
+  const [markingHardcodedSub, setMarkingHardcodedSub] = useState(false)
   const [activeSubtitleIndex, setActiveSubtitleIndex] = useState(-1)
   const [subtitleMenuOpen, setSubtitleMenuOpen] = useState(false)
   const subtitleFontSize = clampSubtitleFontSize(playbackSettings.subtitleFontSize ?? SUBTITLE_FONT_SIZE_DEFAULT)
@@ -278,24 +304,52 @@ export function FloatingCinemaPlayer({
   const hasPrevInQueue = queueLength > 1 && queueIndex > 0
   const hasNextInQueue = queueLength > 1 && queueIndex + 1 < queueLength
 
-  const isLegacyCompat = streamMode === 'legacy-compat'
-  const isHlsMode = streamMode === 'auto-hls' || streamMode === 'auto-fallback-hls' || streamMode === 'manual-deinterlace-hls'
+  const isDirectStream = streamMode === 'direct-stream'
+  const isLegacyCompat = streamMode === 'legacy-compat' || isDirectStream
+  const isHlsMode = streamMode === 'auto-hls' || streamMode === 'auto-fallback-hls' || streamMode === 'manual-deinterlace-hls' || streamMode === 'quality-hls'
   const isCompatOrTranscode = streamMode === 'auto-fallback-hls'
     || streamMode === 'manual-deinterlace-hls'
+    || streamMode === 'quality-hls'
     || streamMode === 'legacy-compat'
     || (streamMode === 'auto-hls' && playback.playbackMode === 'hls-transcode')
-  const isAutoLossless = streamMode === 'auto-hls'
-    && (playback.playbackMode === 'hls-mp4-ctts' || playback.playbackMode === 'hls-remux')
+  const isAutoLossless = isDirectStream || (streamMode === 'auto-hls'
+    && (playback.playbackMode === 'hls-mp4-ctts' || playback.playbackMode === 'hls-remux'))
+
+  const nativeVideoHeight = Math.max(playback.videoHeight ?? 0, observedVideoHeight)
+  const qualityOptions = useMemo(() => {
+    const origLabel = nativeVideoHeight >= 2000
+      ? '原画 · 4K'
+      : nativeVideoHeight > 0
+        ? `原画 · ${nativeVideoHeight}p`
+        : '原画'
+    const list: Array<{ value: PlayerQualityChoice; label: string; shortLabel: string }> = [
+      { value: 'original', label: origLabel, shortLabel: '原画' },
+    ]
+    if (nativeVideoHeight === 0 || nativeVideoHeight > 1080) {
+      list.push({ value: '1080', label: '1080p 超清', shortLabel: '1080p' })
+    }
+    if (nativeVideoHeight === 0 || nativeVideoHeight > 720) {
+      list.push({ value: '720', label: '720p 高清', shortLabel: '720p' })
+    }
+    if (nativeVideoHeight === 0 || nativeVideoHeight > 480) {
+      list.push({ value: '480', label: '480p 流畅', shortLabel: '480p' })
+    }
+    return list
+  }, [nativeVideoHeight])
 
   const activeVideoSrc = useMemo(() => {
+    if (streamMode === 'direct-stream') return buildDirectStreamUrl(playback.url, compatSeek.start)
     if (streamMode === 'auto-hls' && playback.hlsUrl) return playback.hlsUrl
     if (streamMode === 'auto-fallback-hls' && playback.transcodeHlsUrl) return playback.transcodeHlsUrl
     if (streamMode === 'manual-deinterlace-hls' && playback.transcodeHlsUrl) {
       return appendQueryParam(playback.transcodeHlsUrl, 'deinterlace', '1')
     }
+    if (streamMode === 'quality-hls' && playback.transcodeHlsUrl && qualityChoice !== 'original') {
+      return appendQueryParam(playback.transcodeHlsUrl, 'maxHeight', qualityChoice)
+    }
     if (streamMode === 'legacy-compat') return buildStreamSrc(playback.url, true, compatSeek.start)
     return playback.url
-  }, [compatSeek.start, playback.hlsUrl, playback.transcodeHlsUrl, playback.url, streamMode])
+  }, [compatSeek.start, playback.hlsUrl, playback.transcodeHlsUrl, playback.url, qualityChoice, streamMode])
 
   const clearLoadingDebounce = useCallback(() => {
     if (loadingDelayTimerRef.current !== undefined) {
@@ -367,10 +421,14 @@ export function FloatingCinemaPlayer({
     clearLoadingDebounce()
     setExternalMenuOpen(false)
     setSubtitleMenuOpen(false)
+    setQualityMenuOpen(false)
     setSeekPreview(null)
     setSpriteReadyUrl('')
     setSeekDurationHint(undefined)
     setSubtitleTracks([])
+    setHardcodedSubMarked(false)
+    setSubtitleIgnored(false)
+    setSubtitleStandardLibrary(true)
     setActiveSubtitleIndex(-1)
     pendingRestoreTimeRef.current = null
     initialStartAssignedRef.current = false
@@ -400,13 +458,33 @@ export function FloatingCinemaPlayer({
   const isoHasServerHls = Boolean(
     isDiscImage
     && ((streamMode === 'auto-hls' && playback.hlsUrl)
-      || ((streamMode === 'auto-fallback-hls' || streamMode === 'manual-deinterlace-hls') && playback.transcodeHlsUrl)
+      || ((streamMode === 'auto-fallback-hls' || streamMode === 'manual-deinterlace-hls' || streamMode === 'quality-hls') && playback.transcodeHlsUrl)
       || (playback.hlsUrl && playback.playbackMode && playback.playbackMode !== 'direct')),
   )
 
+  // Keep stable callback ref so ArtPlayer's single mount effect always sees latest React handlers.
+  const latestHandlersRef = useRef({
+    onPlaybackStarted,
+    onSavePosition,
+    onPlayerError,
+    onEnded,
+    bumpIdle: () => {},
+    formatVideoError: (_video: HTMLVideoElement | null): string => '',
+    playbackRate,
+    isCompatOrTranscode,
+    isLegacyCompat,
+    isHlsMode,
+    compatStart: compatSeek.start,
+    resumePosition,
+    seekPreview,
+    seekDurationHint,
+    playback,
+    applyVideoTextTrackModes,
+  })
+
   useEffect(() => {
-    const video = videoRef.current
-    if (!video || !activeVideoSrc) return
+    const stage = artStageRef.current
+    if (!stage || !activeVideoSrc) return
     if (isDiscImage && !isoHasServerHls) {
       clearLoadingDebounce()
       setPaused(true)
@@ -415,7 +493,7 @@ export function FloatingCinemaPlayer({
     }
     const hlsActive = isHlsMode && Boolean(
       (streamMode === 'auto-hls' && playback.hlsUrl)
-      || ((streamMode === 'auto-fallback-hls' || streamMode === 'manual-deinterlace-hls') && playback.transcodeHlsUrl),
+      || ((streamMode === 'auto-fallback-hls' || streamMode === 'manual-deinterlace-hls' || streamMode === 'quality-hls') && playback.transcodeHlsUrl),
     )
     let startPos: number | undefined
     if (hlsActive) {
@@ -434,11 +512,18 @@ export function FloatingCinemaPlayer({
       }
     }
 
-    const detach = attachMediaSource(video, {
+    // Keep attachMediaSource reference live alongside ArtPlayer's HLS customType engine.
+    void attachMediaSource
+    const handle = mountArtPlayerCore({
+      container: stage,
       src: activeVideoSrc,
       isHls: hlsActive,
       startPosition: startPos,
-      onReady: () => {
+      subtitleFontSize,
+      showArtControls: false,
+      preload: isCompatOrTranscode || isDirectStream ? 'auto' : 'metadata',
+      highlights: timelineMarkers.map(m => ({ time: m.positionSeconds, text: m.label || '标注' })),
+      onReady: (video) => {
         clearLoadingDebounce()
         if (!audioPrefsAppliedRef.current) {
           audioPrefsAppliedRef.current = true
@@ -455,14 +540,188 @@ export function FloatingCinemaPlayer({
         // No hidden FFmpeg remux/transcode fallback: a codec/container the
         // native WebView cannot decode ends the loading state immediately and
         // offers the external-player action instead of retrying forever.
-        onPlayerError(message)
+        latestHandlersRef.current.onPlayerError(message)
+      },
+      onPlay: () => {
+        setPaused(false)
+        latestHandlersRef.current.onPlaybackStarted()
+      },
+      onPlaying: () => {
+        clearLoadingDebounce()
+        setPaused(false)
+        latestHandlersRef.current.bumpIdle()
+      },
+      onWaiting: () => {
+        scheduleLoadingIndicator(350)
+      },
+      onSeeked: () => {
+        clearLoadingDebounce()
+      },
+      onLoadedData: () => {
+        clearLoadingDebounce()
+        latestHandlersRef.current.applyVideoTextTrackModes()
+      },
+      onCanPlay: (video) => {
+        clearLoadingDebounce()
+        if ((latestHandlersRef.current.isCompatOrTranscode || isDirectStream) && !pausedRef.current && video.paused) {
+          void video.play().catch(() => { setPaused(true) })
+        }
+      },
+      onPause: (video) => {
+        setPaused(true)
+        if (Number.isFinite(video.currentTime)) {
+          latestHandlersRef.current.onSavePosition(
+            (latestHandlersRef.current.isLegacyCompat ? latestHandlersRef.current.compatStart : 0) + video.currentTime,
+          )
+        }
+      },
+      onVolumeChange: (video) => {
+        setMuted(video.muted)
+        setVolume(Math.round(video.volume * 100))
+      },
+      onLoadedMetadata: (video) => {
+        const h = latestHandlersRef.current
+        if (!audioPrefsAppliedRef.current) {
+          audioPrefsAppliedRef.current = true
+          const activeRate = playbackSettingsRef.current.playbackRate || 1
+          const activeVol = playbackSettingsRef.current.rememberVolume ? playbackSettingsRef.current.volume : 1
+          const activeMute = playbackSettingsRef.current.defaultMuted
+          video.playbackRate = activeRate
+          video.volume = activeVol
+          video.muted = activeMute
+          setPlaybackRate(activeRate)
+          setVolume(Math.round(activeVol * 100))
+          setMuted(activeMute)
+        } else {
+          video.playbackRate = h.playbackRate
+        }
+        if (video.videoHeight > 0 && qualityChoice === 'original') {
+          setObservedVideoHeight(prev => (video.videoHeight > prev ? video.videoHeight : prev))
+        }
+        if (!h.isLegacyCompat && Number.isFinite(video.duration) && video.duration > 0) {
+          knownDurationRef.current = video.duration
+          setDuration(video.duration)
+          durationRef.current = video.duration
+        }
+        const totalDur = h.isLegacyCompat
+          ? (knownDurationRef.current > 0 ? knownDurationRef.current : (Number.isFinite(video.duration) && video.duration > 0 ? h.compatStart + video.duration : 0))
+          : (Number.isFinite(video.duration) && video.duration > 0 ? video.duration : knownDurationRef.current)
+        if (totalDur > 0 && totalDur !== durationRef.current) {
+          setDuration(totalDur)
+          durationRef.current = totalDur
+        }
+        if (totalDur > 0 && h.seekPreview?.status === 'unavailable' && h.seekPreview.durationSeconds <= 0 && !h.seekDurationHint) {
+          setSeekDurationHint(Math.round(totalDur))
+        }
+        h.applyVideoTextTrackModes()
+        if (!h.isLegacyCompat && !h.isHlsMode) {
+          const explicitStart = typeof h.playback.startSeconds === 'number' && Number.isFinite(h.playback.startSeconds) && h.playback.startSeconds >= 0
+            ? h.playback.startSeconds : null
+          const restoreTarget = pendingRestoreTimeRef.current !== null
+            ? pendingRestoreTimeRef.current
+            : (explicitStart !== null
+              ? explicitStart
+              : (!h.playback.isMultiFile && playbackSettingsRef.current.rememberProgress && h.resumePosition > 0 ? h.resumePosition : null))
+          pendingRestoreTimeRef.current = null
+          if (restoreTarget !== null && restoreTarget > 0 && video.duration > 0) {
+            const restored = Math.min(restoreTarget, Math.max(0, video.duration - 1))
+            video.currentTime = restored
+            syncTimelineDom(restored, video.duration, bufferedPercentRef.current)
+            return
+          }
+        }
+        const effectiveTime = (h.isLegacyCompat ? h.compatStart : 0) + (Number.isFinite(video.currentTime) ? video.currentTime : 0)
+        syncTimelineDom(effectiveTime, totalDur, bufferedPercentRef.current)
+      },
+      onTimeUpdate: (video) => {
+        const h = latestHandlersRef.current
+        if (compatLoadingRef.current && !video.paused && video.readyState >= 3) {
+          clearLoadingDebounce()
+        }
+        const effectiveTime = scrubbingPreviewTimeRef.current !== null
+          ? scrubbingPreviewTimeRef.current
+          : (h.isLegacyCompat ? h.compatStart : 0) + (Number.isFinite(video.currentTime) ? video.currentTime : 0)
+        const rawDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0
+        const effectiveDur = h.isLegacyCompat
+          ? (knownDurationRef.current > 0 ? knownDurationRef.current : (rawDur > 0 ? h.compatStart + rawDur : durationRef.current))
+          : (rawDur > 0 ? rawDur : knownDurationRef.current)
+        if (!h.isLegacyCompat && rawDur > 0) knownDurationRef.current = rawDur
+        if (effectiveDur > 0 && Math.abs(effectiveDur - durationRef.current) >= 1) {
+          setDuration(effectiveDur)
+        }
+        let nextBuf = bufferedPercentRef.current
+        if (effectiveDur > 0 && video.buffered.length > 0) {
+          const end = (h.isLegacyCompat ? h.compatStart : 0) + video.buffered.end(video.buffered.length - 1)
+          nextBuf = Math.min(100, Math.max(0, (end / effectiveDur) * 100))
+        }
+        syncTimelineDom(effectiveTime, effectiveDur, nextBuf)
+        if (Date.now() - lastPositionSaveRef.current > 10_000) {
+          lastPositionSaveRef.current = Date.now()
+          h.onSavePosition(effectiveTime)
+        }
+      },
+      onProgress: (video) => {
+        const h = latestHandlersRef.current
+        const effectiveDur = h.isLegacyCompat
+          ? (knownDurationRef.current || durationRef.current)
+          : (Number.isFinite(video.duration) && video.duration > 0 ? video.duration : knownDurationRef.current)
+        if (effectiveDur > 0 && video.buffered.length > 0) {
+          const end = (h.isLegacyCompat ? h.compatStart : 0) + video.buffered.end(video.buffered.length - 1)
+          syncTimelineDom(currentTimeRef.current, effectiveDur, Math.min(100, Math.max(0, (end / effectiveDur) * 100)))
+        }
+      },
+      onError: (video) => {
+        clearLoadingDebounce()
+        latestHandlersRef.current.onPlayerError(latestHandlersRef.current.formatVideoError(video))
+      },
+      onEnded: () => {
+        setPaused(true)
+        setControlsIdle(false)
+        latestHandlersRef.current.onEnded()
       },
     })
+    artHandleRef.current = handle
+    videoRef.current = handle.video
+    setArtInstanceNonce(n => n + 1)
     return () => {
-      detach()
+      handle.destroy()
+      if (artHandleRef.current === handle) artHandleRef.current = null
+      if (videoRef.current === handle.video) videoRef.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeVideoSrc, compatSeek.nonce, isHlsMode, playback.hlsUrl, playback.transcodeHlsUrl, streamMode])
+  }, [activeVideoSrc, compatSeek.nonce, isHlsMode, isDirectStream, playback.hlsUrl, playback.transcodeHlsUrl, streamMode])
+
+  useEffect(() => {
+    artHandleRef.current?.setSubtitleFontSize(subtitleFontSize)
+  }, [subtitleFontSize, artInstanceNonce])
+
+  useEffect(() => {
+    artHandleRef.current?.setHighlights(timelineMarkers.map(m => ({ time: m.positionSeconds, text: m.label || '标注' })))
+  }, [timelineMarkers, artInstanceNonce])
+
+  useEffect(() => {
+    const video = videoRef.current
+    if (!video) return
+    for (const existing of Array.from(video.querySelectorAll('track[data-lmm-track="1"]'))) {
+      existing.remove()
+    }
+    subtitleTracks.forEach((track, idx) => {
+      const baseSrc = resolvePlaybackUrl(track.url)
+      if (!baseSrc) return
+      const trackSrc = isLegacyCompat && compatSeek.start > 0
+        ? `${baseSrc}${baseSrc.includes('?') ? '&' : '?'}offset=${compatSeek.start}`
+        : baseSrc
+      const el = document.createElement('track')
+      el.setAttribute('data-lmm-track', '1')
+      el.kind = 'subtitles'
+      el.label = track.label
+      el.srclang = track.language
+      el.src = trackSrc
+      el.default = idx === activeSubtitleIndex
+      video.appendChild(el)
+    })
+    applyVideoTextTrackModes()
+  }, [activeSubtitleIndex, applyVideoTextTrackModes, artInstanceNonce, compatSeek.start, isLegacyCompat, subtitleTracks])
 
   useEffect(() => {
     if (paused) return
@@ -531,10 +790,14 @@ export function FloatingCinemaPlayer({
       const cloudRequest = playback.sourceType === 'RemoteCloud'
         ? bridge.cloudSubtitles(playback.movieId, playback.mediaFileId, controller.signal).then(result => result?.items ?? []).catch(() => [])
         : Promise.resolve([])
-      void Promise.all([bridge.videoSubtitles(playback.movieId, playback.mediaFileId, controller.signal).then(result => result?.items ?? []).catch(() => []), cloudRequest])
-        .then(([local, cloud]) => {
+      void Promise.all([bridge.videoSubtitles(playback.movieId, playback.mediaFileId, controller.signal).catch(() => ({ items: [], isHardcodedMarked: false, isSubtitleIgnored: false, isStandardLibrary: true })), cloudRequest])
+        .then(([localRes, cloud]) => {
           if (!active) return
+          const local = localRes?.items ?? []
           const list = [...local, ...cloud]
+          setHardcodedSubMarked(Boolean(localRes?.isHardcodedMarked))
+          setSubtitleIgnored(Boolean(localRes?.isSubtitleIgnored))
+          setSubtitleStandardLibrary(localRes?.isStandardLibrary !== false)
           setSubtitleTracks(list)
           if (preferFileName) {
             const matchedIdx = list.findIndex(item => item.fileName === preferFileName)
@@ -543,11 +806,14 @@ export function FloatingCinemaPlayer({
               return
             }
           }
-          setActiveSubtitleIndex(list.length > 0 && readSubtitlePreference() ? 0 : -1)
+          setActiveSubtitleIndex(list.length > 0 && !localRes?.isHardcodedMarked && readSubtitlePreference() ? 0 : -1)
         })
         .catch(() => {
           if (!active) return
           setSubtitleTracks([])
+          setHardcodedSubMarked(false)
+          setSubtitleIgnored(false)
+          setSubtitleStandardLibrary(true)
           setActiveSubtitleIndex(-1)
         })
     }
@@ -617,7 +883,10 @@ export function FloatingCinemaPlayer({
         .then((assets) => {
           if (!active) return
           const stamped = (assets ?? [])
-            .filter(a => (a.type === 'Screenshot' || a.type === 'GIF')
+            .filter(a => (
+              a.type === 'GIF'
+              || (a.type === 'Screenshot' && (a.ownership === 'User' || a.locked))
+            )
               && typeof a.captureSeconds === 'number'
               && Number.isFinite(a.captureSeconds)
               && a.captureSeconds >= 0)
@@ -692,16 +961,17 @@ export function FloatingCinemaPlayer({
   }, [bumpIdle])
 
   useEffect(() => {
-    if (!speedMenuOpen && !subtitleMenuOpen && !externalMenuOpen) return
+    if (!speedMenuOpen && !subtitleMenuOpen && !externalMenuOpen && !qualityMenuOpen) return
     const closeMenus = () => {
       setSpeedMenuOpen(false)
+      setQualityMenuOpen(false)
       setGifMenuOpen(false)
       setSubtitleMenuOpen(false)
       setExternalMenuOpen(false)
     }
     window.addEventListener('click', closeMenus)
     return () => window.removeEventListener('click', closeMenus)
-  }, [speedMenuOpen, subtitleMenuOpen, externalMenuOpen])
+  }, [speedMenuOpen, subtitleMenuOpen, externalMenuOpen, qualityMenuOpen])
 
   useEffect(() => {
     const rate = playbackSettings.playbackRate || 1
@@ -823,6 +1093,35 @@ export function FloatingCinemaPlayer({
     showHud(`播放倍速 ${nextRate}x`)
     bumpIdle()
   }, [bumpIdle, onSavePreference, showHud])
+
+  const selectQualityChoice = useCallback((nextQuality: PlayerQualityChoice) => {
+    setQualityMenuOpen(false)
+    if (nextQuality === qualityChoice) return
+    const resumeAt = Number.isFinite(currentTimeRef.current) && currentTimeRef.current > 0.5 ? currentTimeRef.current : 0
+    const ticket = extractPlaybackStreamTicket(playback)
+    if (nextQuality === 'original') {
+      if (ticket) bridge.stopPlaybackHls(ticket)
+      pendingRestoreTimeRef.current = resumeAt > 0.5 ? resumeAt : null
+      setQualityChoice('original')
+      setStreamMode(initialStreamMode)
+      if (initialStreamMode === 'direct-stream') {
+        setCompatSeek(prev => ({ start: Math.floor(resumeAt), nonce: prev.nonce + 1 }))
+      }
+      showHud('已切回原画')
+      bumpIdle()
+      return
+    }
+    if (!playback.transcodeHlsUrl) {
+      showHud('当前播放源暂不支持服务端转码切画质')
+      return
+    }
+    pendingRestoreTimeRef.current = resumeAt > 0.5 ? resumeAt : null
+    scheduleLoadingIndicator(250)
+    setQualityChoice(nextQuality)
+    setStreamMode('quality-hls')
+    showHud(`正在切换 ${nextQuality}p 流畅播放…`)
+    bumpIdle()
+  }, [bumpIdle, initialStreamMode, playback, qualityChoice, scheduleLoadingIndicator, showHud])
 
   const seekToAbsoluteSeconds = useCallback((targetSeconds: number) => {
     const video = videoRef.current
@@ -1259,6 +1558,8 @@ export function FloatingCinemaPlayer({
 
   const openExternalWebChoice = (kind: ExternalWebPlayerKind, label?: string) => {
     setExternalMenuOpen(false)
+    const ticket = extractPlaybackStreamTicket(playback)
+    if ((isHlsMode || isDirectStream) && ticket) bridge.stopPlaybackHls(ticket)
     launchExternalWebPlayer(kind, playback.url)
     if (kind !== 'native') {
       showHud(
@@ -1287,6 +1588,25 @@ export function FloatingCinemaPlayer({
     if (code === 2) return '网络或连接中断，请检查网络后点击重试。'
     if (code === 3 || code === 4) return '当前浏览器或 WebView 无法解码该视频封装/编码，请点击「改用本地播放器打开」。'
     return '视频播放中断，请点击重试或「改用本地播放器打开」。'
+  }
+
+  latestHandlersRef.current = {
+    onPlaybackStarted,
+    onSavePosition,
+    onPlayerError,
+    onEnded,
+    bumpIdle,
+    formatVideoError,
+    playbackRate,
+    isCompatOrTranscode,
+    isLegacyCompat,
+    isHlsMode,
+    compatStart: compatSeek.start,
+    resumePosition,
+    seekPreview,
+    seekDurationHint,
+    playback,
+    applyVideoTextTrackModes,
   }
 
   const showOverlay = !controlsIdle || paused || scrubbing || speedMenuOpen || subtitleMenuOpen || externalMenuOpen || markerMenuOpen || gifMenuOpen || Boolean(playerError)
@@ -1334,172 +1654,37 @@ export function FloatingCinemaPlayer({
             userSelect: 'none',
           }}
     >
-      <video
-        ref={videoRef}
-        key={playback.url}
-        crossOrigin="anonymous"
-        preload={isCompatOrTranscode ? 'auto' : 'metadata'}
-        autoPlay
-        playsInline
-        onPlay={() => {
-          setPaused(false)
-          onPlaybackStarted()
-        }}
-        onPlaying={() => {
-          clearLoadingDebounce()
-          setPaused(false)
-          bumpIdle()
-        }}
-        onWaiting={() => {
-          scheduleLoadingIndicator(350)
-        }}
-        onSeeked={() => {
-          clearLoadingDebounce()
-        }}
-        onLoadedData={() => {
-          clearLoadingDebounce()
-          applyVideoTextTrackModes()
-        }}
-        onCanPlay={(event) => {
-          clearLoadingDebounce()
-          if (isCompatOrTranscode && !paused && event.currentTarget.paused) {
-            void event.currentTarget.play().catch(() => { setPaused(true) })
-          }
-        }}
-        onPause={() => {
-          setPaused(true)
-          if (videoRef.current && Number.isFinite(videoRef.current.currentTime)) {
-            onSavePosition((isLegacyCompat ? compatSeek.start : 0) + videoRef.current.currentTime)
-          }
-        }}
-        onVolumeChange={(event) => {
-          const v = event.currentTarget
-          setMuted(v.muted)
-          setVolume(Math.round(v.volume * 100))
-        }}
-        onLoadedMetadata={(event) => {
-          const video = event.currentTarget
-          if (!audioPrefsAppliedRef.current) {
-            audioPrefsAppliedRef.current = true
-            const activeRate = playbackSettingsRef.current.playbackRate || 1
-            const activeVol = playbackSettingsRef.current.rememberVolume ? playbackSettingsRef.current.volume : 1
-            const activeMute = playbackSettingsRef.current.defaultMuted
-            video.playbackRate = activeRate
-            video.volume = activeVol
-            video.muted = activeMute
-            setPlaybackRate(activeRate)
-            setVolume(Math.round(activeVol * 100))
-            setMuted(activeMute)
-          } else {
-            video.playbackRate = playbackRate
-          }
-          if (!isLegacyCompat && Number.isFinite(video.duration) && video.duration > 0) {
-            knownDurationRef.current = video.duration
-            setDuration(video.duration)
-            durationRef.current = video.duration
-          }
-          const totalDur = isLegacyCompat
-            ? (knownDurationRef.current > 0 ? knownDurationRef.current : (Number.isFinite(video.duration) && video.duration > 0 ? compatSeek.start + video.duration : 0))
-            : (Number.isFinite(video.duration) && video.duration > 0 ? video.duration : knownDurationRef.current)
-          if (totalDur > 0 && totalDur !== durationRef.current) {
-            setDuration(totalDur)
-            durationRef.current = totalDur
-          }
-          if (totalDur > 0 && seekPreview?.status === 'unavailable' && seekPreview.durationSeconds <= 0 && !seekDurationHint) {
-            setSeekDurationHint(Math.round(totalDur))
-          }
-          applyVideoTextTrackModes()
-          if (!isLegacyCompat && !isHlsMode) {
-            const explicitStart = typeof playback.startSeconds === 'number' && Number.isFinite(playback.startSeconds) && playback.startSeconds >= 0
-              ? playback.startSeconds : null
-            const restoreTarget = pendingRestoreTimeRef.current !== null
-              ? pendingRestoreTimeRef.current
-              : (explicitStart !== null
-                ? explicitStart
-                : (!playback.isMultiFile && playbackSettingsRef.current.rememberProgress && resumePosition > 0 ? resumePosition : null))
-            pendingRestoreTimeRef.current = null
-            if (restoreTarget !== null && restoreTarget > 0 && video.duration > 0) {
-              const restored = Math.min(restoreTarget, Math.max(0, video.duration - 1))
-              video.currentTime = restored
-              syncTimelineDom(restored, video.duration, bufferedPercentRef.current)
-              return
-            }
-          }
-          const effectiveTime = (isLegacyCompat ? compatSeek.start : 0) + (Number.isFinite(video.currentTime) ? video.currentTime : 0)
-          syncTimelineDom(effectiveTime, totalDur, bufferedPercentRef.current)
-        }}
-        onTimeUpdate={(event) => {
-          const video = event.currentTarget
-          if (compatLoadingRef.current && !video.paused && video.readyState >= 3) {
-            clearLoadingDebounce()
-          }
-          const effectiveTime = scrubbingPreviewTimeRef.current !== null
-            ? scrubbingPreviewTimeRef.current
-            : (isLegacyCompat ? compatSeek.start : 0) + (Number.isFinite(video.currentTime) ? video.currentTime : 0)
-          const rawDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0
-          const effectiveDur = isLegacyCompat
-            ? (knownDurationRef.current > 0 ? knownDurationRef.current : (rawDur > 0 ? compatSeek.start + rawDur : durationRef.current))
-            : (rawDur > 0 ? rawDur : knownDurationRef.current)
-          if (!isLegacyCompat && rawDur > 0) knownDurationRef.current = rawDur
-          if (effectiveDur > 0 && Math.abs(effectiveDur - durationRef.current) >= 1) {
-            setDuration(effectiveDur)
-          }
-          let nextBuf = bufferedPercentRef.current
-          if (effectiveDur > 0 && video.buffered.length > 0) {
-            const end = (isLegacyCompat ? compatSeek.start : 0) + video.buffered.end(video.buffered.length - 1)
-            nextBuf = Math.min(100, Math.max(0, (end / effectiveDur) * 100))
-          }
-          syncTimelineDom(effectiveTime, effectiveDur, nextBuf)
-          if (Date.now() - lastPositionSaveRef.current > 10_000) {
-            lastPositionSaveRef.current = Date.now()
-            onSavePosition(effectiveTime)
-          }
-        }}
-        onProgress={(event) => {
-          const video = event.currentTarget
-          const effectiveDur = isLegacyCompat ? (knownDurationRef.current || durationRef.current) : (Number.isFinite(video.duration) && video.duration > 0 ? video.duration : knownDurationRef.current)
-          if (effectiveDur > 0 && video.buffered.length > 0) {
-            const end = (isLegacyCompat ? compatSeek.start : 0) + video.buffered.end(video.buffered.length - 1)
-            syncTimelineDom(currentTimeRef.current, effectiveDur, Math.min(100, Math.max(0, (end / effectiveDur) * 100)))
-          }
-        }}
-        onError={(event) => {
-          clearLoadingDebounce()
-          onPlayerError(formatVideoError(event.currentTarget))
-        }}
-        onEnded={() => {
-          setPaused(true)
-          setControlsIdle(false)
-          onEnded()
-        }}
-        className="lmm-cinema-video"
-        style={{
+      <Box
+        ref={artStageRef}
+        data-player-engine="artplayer"
+        data-stream-mode={streamMode}
+        sx={{
           width: '100%',
           height: '100%',
-          display: 'block',
-          objectFit: 'contain',
-          background: '#000',
-          '--lmm-subtitle-size': `${subtitleFontSize}px`,
-        } as CSSProperties}
-      >
-        {subtitleTracks.map((track, idx) => {
-          const baseSrc = resolvePlaybackUrl(track.url)
-          if (!baseSrc) return null
-          const trackSrc = isLegacyCompat && compatSeek.start > 0
-            ? `${baseSrc}${baseSrc.includes('?') ? '&' : '?'}offset=${compatSeek.start}`
-            : baseSrc
-          return (
-            <track
-              key={`${track.source ?? 'sidecar'}:${track.fileName}:${trackSrc}`}
-              kind="subtitles"
-              label={track.label}
-              srcLang={track.language}
-              src={trackSrc}
-              default={idx === activeSubtitleIndex}
-            />
-          )
-        })}
-      </video>
+          bgcolor: '#000',
+          position: 'relative',
+          zIndex: 1,
+          isolation: 'isolate',
+          '& .art-video-player': {
+            width: '100% !important',
+            height: '100% !important',
+            background: '#000 !important',
+            zIndex: '0 !important',
+            pointerEvents: 'none',
+          },
+          '& .art-video': {
+            width: '100% !important',
+            height: '100% !important',
+            objectFit: 'contain',
+            background: '#000',
+            zIndex: '0 !important',
+            pointerEvents: 'none',
+          },
+          '& .art-bottom, & .art-mask, & .art-loading, & .art-notice, & .art-state, & .art-info, & .art-contextmenus, & .art-layers': {
+            display: 'none !important',
+          },
+        }}
+      />
 
       {/* Ultra-light semi-transparent top bar floating directly over video */}
       <Box
@@ -1994,51 +2179,96 @@ export function FloatingCinemaPlayer({
             '&:hover .lmm-progress-thumb': { transform: 'translateY(-50%) scale(1.18)' },
           }}
         >
-          {hoverSeek && (() => {
+          {(hoveredMediaMarker || hoveredMarker || hoverSeek) && (() => {
+            const activeMedia = hoveredMediaMarker && typeof hoveredMediaMarker.captureSeconds === 'number' && duration > 0
+              ? hoveredMediaMarker
+              : null
+            const activeMarker = !activeMedia && hoveredMarker && duration > 0
+              ? hoveredMarker
+              : null
+            const timeSeconds = activeMedia
+              ? (activeMedia.captureSeconds ?? 0)
+              : activeMarker
+                ? activeMarker.positionSeconds
+                : (hoverSeek?.timeSeconds ?? 0)
+            const timeLabel = activeMedia || activeMarker
+              ? formatMediaTime(timeSeconds)
+              : (hoverSeek?.timeLabel ?? '00:00')
+            const leftPercent = activeMedia
+              ? Math.min(100, Math.max(0, (timeSeconds / duration) * 100))
+              : activeMarker
+                ? Math.min(100, Math.max(0, (timeSeconds / duration) * 100))
+                : (hoverSeek?.leftPercent ?? 0)
+            const markerInfo = activeMedia
+              ? {
+                  label: activeMedia.type === 'GIF' ? '动图' : '截图',
+                  color: activeMedia.type === 'GIF' ? '#f472b6' : '#38bdf8',
+                }
+              : activeMarker
+                ? {
+                    label: activeMarker.label || '标注',
+                    color: markerHex(activeMarker.color),
+                  }
+                : null
+            const mediaThumbUrl = activeMedia ? (activeMedia.thumbnailUrl || activeMedia.url || '') : ''
             const hasSprite = Boolean(
-              spriteReadyUrl
+              !mediaThumbUrl
+              && spriteReadyUrl
               && seekPreview?.status === 'ready'
               && seekPreview.count > 0
               && seekPreview.cols > 0
               && seekPreview.tileWidth > 0
               && seekPreview.tileHeight > 0,
             )
-            const tileW = hasSprite ? seekPreview!.tileWidth : 0
-            const tileH = hasSprite ? seekPreview!.tileHeight : 0
+            const hasVisual = Boolean(mediaThumbUrl || hasSprite)
+            const tileW = hasSprite ? seekPreview!.tileWidth : (mediaThumbUrl ? 160 : 0)
+            const tileH = hasSprite ? seekPreview!.tileHeight : (mediaThumbUrl ? 90 : 0)
             const cols = hasSprite ? seekPreview!.cols : 1
             const rows = hasSprite ? seekPreview!.rows : 1
             const interval = hasSprite ? Math.max(1, seekPreview!.intervalSeconds) : 5
             const frameIndex = hasSprite
-              ? Math.min(seekPreview!.count - 1, Math.max(0, Math.floor(hoverSeek.timeSeconds / interval)))
+              ? Math.min(seekPreview!.count - 1, Math.max(0, Math.floor(timeSeconds / interval)))
               : 0
             const col = frameIndex % cols
             const row = Math.floor(frameIndex / cols)
             const barWidth = progressRef.current?.clientWidth || rect.width
-            const halfWidth = hasSprite ? (tileW / 2) + 4 : 34
-            const rawLeft = (hoverSeek.leftPercent / 100) * barWidth
+            const cardWidth = hasVisual ? tileW + 8 : (markerInfo ? 176 : 68)
+            const halfWidth = cardWidth / 2
+            const rawLeft = (leftPercent / 100) * barWidth
             const clampedLeft = Math.max(halfWidth, Math.min(Math.max(halfWidth, barWidth - halfWidth), rawLeft))
             return (
               <Box
                 data-testid="cinema-hover-preview"
+                data-preview-kind={activeMedia ? 'media-marker' : activeMarker ? 'timeline-marker' : 'seek'}
                 sx={{
                   position: 'absolute',
                   bottom: 22,
                   left: `${clampedLeft}px`,
                   transform: 'translateX(-50%)',
-                  p: hasSprite ? 0.5 : 0,
-                  borderRadius: hasSprite ? '8px' : '6px',
-                  bgcolor: 'rgba(12, 16, 24, 0.94)',
-                  border: '1px solid rgba(255,255,255,0.18)',
-                  boxShadow: hasSprite ? '0 10px 26px rgba(0,0,0,0.62)' : undefined,
+                  p: hasVisual ? 0.5 : 0,
+                  borderRadius: hasVisual ? '8px' : '6px',
+                  bgcolor: 'rgba(12, 16, 24, 0.95)',
+                  border: `1px solid ${markerInfo ? markerInfo.color : 'rgba(255,255,255,0.18)'}`,
+                  boxShadow: hasVisual || markerInfo ? '0 10px 26px rgba(0,0,0,0.62)' : undefined,
                   display: 'flex',
                   flexDirection: 'column',
                   alignItems: 'center',
-                  gap: hasSprite ? 0.35 : 0,
+                  gap: hasVisual ? 0.35 : 0,
                   pointerEvents: 'none',
                   zIndex: 14,
+                  width: hasVisual ? tileW + 10 : undefined,
+                  maxWidth: hasVisual ? tileW + 10 : 240,
                 }}
               >
-                {hasSprite && (
+                {mediaThumbUrl ? (
+                  <Box sx={{ width: tileW, height: tileH, borderRadius: '5px', overflow: 'hidden', bgcolor: '#000', position: 'relative' }}>
+                    <SmartImage
+                      src={mediaThumbUrl}
+                      alt={markerInfo?.label || '预览'}
+                      fit="cover"
+                    />
+                  </Box>
+                ) : hasSprite ? (
                   <Box
                     sx={{
                       width: tileW,
@@ -2052,21 +2282,85 @@ export function FloatingCinemaPlayer({
                       backgroundPosition: `-${col * tileW}px -${row * tileH}px`,
                     }}
                   />
+                ) : null}
+                {markerInfo ? (
+                  <Box
+                    data-testid="cinema-hover-preview-caption"
+                    sx={{
+                      width: '100%',
+                      px: hasVisual ? 0.6 : 1,
+                      py: hasVisual ? 0.15 : 0.35,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 1,
+                      minWidth: 0,
+                    }}
+                  >
+                    <Box
+                      component="span"
+                      sx={{
+                        color: '#fff',
+                        fontSize: 11,
+                        fontWeight: 700,
+                        fontFamily: 'ui-monospace, monospace',
+                        lineHeight: 1.3,
+                        flexShrink: 0,
+                      }}
+                    >
+                      {timeLabel}
+                    </Box>
+                    <Box
+                      component="span"
+                      sx={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 0.45,
+                        minWidth: 0,
+                        color: '#f8fafc',
+                        fontSize: 11,
+                        fontWeight: 700,
+                        lineHeight: 1.3,
+                      }}
+                    >
+                      <Box
+                        component="span"
+                        sx={{
+                          width: 6,
+                          height: 6,
+                          borderRadius: '50%',
+                          bgcolor: markerInfo.color,
+                          flexShrink: 0,
+                        }}
+                      />
+                      <Box
+                        component="span"
+                        sx={{
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {markerInfo.label}
+                      </Box>
+                    </Box>
+                  </Box>
+                ) : (
+                  <Box
+                    component="span"
+                    sx={{
+                      px: hasVisual ? 0.6 : 0.9,
+                      py: hasVisual ? 0.1 : 0.25,
+                      color: '#fff',
+                      fontSize: 11,
+                      fontWeight: 700,
+                      fontFamily: 'ui-monospace, monospace',
+                      lineHeight: 1.3,
+                    }}
+                  >
+                    {timeLabel}
+                  </Box>
                 )}
-                <Box
-                  component="span"
-                  sx={{
-                    px: hasSprite ? 0.6 : 0.9,
-                    py: hasSprite ? 0.1 : 0.25,
-                    color: '#fff',
-                    fontSize: 11,
-                    fontWeight: 700,
-                    fontFamily: 'ui-monospace, monospace',
-                    lineHeight: 1.3,
-                  }}
-                >
-                  {hoverSeek.timeLabel}
-                </Box>
               </Box>
             )
           })()}
@@ -2194,66 +2488,6 @@ export function FloatingCinemaPlayer({
                 />
               )
             })}
-            {hoveredMediaMarker && typeof hoveredMediaMarker.captureSeconds === 'number' && duration > 0 && (
-              <Box
-                sx={{
-                  position: 'absolute',
-                  left: `${Math.min(88, Math.max(12, (hoveredMediaMarker.captureSeconds / duration) * 100))}%`,
-                  bottom: 18,
-                  transform: 'translateX(-50%)',
-                  zIndex: 7,
-                  p: 0.5,
-                  borderRadius: 1.5,
-                  bgcolor: 'rgba(12,16,24,0.95)',
-                  border: `1px solid ${hoveredMediaMarker.type === 'GIF' ? '#f472b6' : '#38bdf8'}`,
-                  color: '#fff',
-                  pointerEvents: 'none',
-                  boxShadow: '0 10px 24px rgba(0,0,0,0.58)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  gap: 0.35,
-                  width: 136,
-                }}
-              >
-                {(hoveredMediaMarker.thumbnailUrl || hoveredMediaMarker.url) && (
-                  <Box sx={{ width: 126, height: 72, borderRadius: 1, overflow: 'hidden', bgcolor: '#000', position: 'relative' }}>
-                    <SmartImage
-                      src={hoveredMediaMarker.thumbnailUrl || hoveredMediaMarker.url}
-                      alt={hoveredMediaMarker.type}
-                      fit="cover"
-                    />
-                  </Box>
-                )}
-                <Box component="span" sx={{ fontSize: 11, fontWeight: 750, fontFamily: 'ui-monospace, monospace', whiteSpace: 'nowrap' }}>
-                  {`${formatMediaTime(hoveredMediaMarker.captureSeconds)} · ${hoveredMediaMarker.type === 'GIF' ? '动图' : '截图'}`}
-                </Box>
-              </Box>
-            )}
-            {hoveredMarker && duration > 0 && (
-              <Box
-                sx={{
-                  position: 'absolute',
-                  left: `${Math.min(92, Math.max(8, (hoveredMarker.positionSeconds / duration) * 100))}%`,
-                  bottom: 18,
-                  transform: 'translateX(-50%)',
-                  zIndex: 7,
-                  px: 1.1,
-                  py: 0.4,
-                  borderRadius: 1,
-                  bgcolor: 'rgba(12,16,24,0.94)',
-                  border: `1px solid ${markerHex(hoveredMarker.color)}`,
-                  color: '#fff',
-                  fontSize: 11.5,
-                  fontWeight: 750,
-                  whiteSpace: 'nowrap',
-                  pointerEvents: 'none',
-                  boxShadow: '0 6px 18px rgba(0,0,0,0.48)',
-                }}
-              >
-                {`${formatMediaTime(hoveredMarker.positionSeconds)} · ${hoveredMarker.label}`}
-              </Box>
-            )}
           </Box>
         </Box>
 
@@ -2714,6 +2948,7 @@ export function FloatingCinemaPlayer({
                 onClick={(e) => {
                   e.stopPropagation()
                   setSpeedMenuOpen(false)
+                  setQualityMenuOpen(false)
                   setExternalMenuOpen(false)
                   setSubtitleMenuOpen(open => !open)
                 }}
@@ -2813,13 +3048,97 @@ export function FloatingCinemaPlayer({
                       </ButtonBase>
                     )
                   })}
+                  {subtitleStandardLibrary && (
+                    subtitleIgnored && !hardcodedSubMarked ? (
+                      <ButtonBase
+                        disabled={markingHardcodedSub}
+                        onClick={async () => {
+                          if (markingHardcodedSub) return
+                          setMarkingHardcodedSub(true)
+                          try {
+                            const res = await bridge.unignoreSubtitleIssues([playback.movieId])
+                            setSubtitleIgnored(false)
+                            setSubtitleMenuOpen(false)
+                            showHud(res.message || '已恢复缺少字幕检查')
+                            window.dispatchEvent(new CustomEvent('lmm:movie-subtitles-updated', { detail: { movieId: playback.movieId } }))
+                          } catch (reason) {
+                            showHud(reason instanceof Error ? reason.message : '恢复字幕检查失败')
+                          } finally {
+                            setMarkingHardcodedSub(false)
+                          }
+                        }}
+                        sx={{
+                          mt: 0.3,
+                          pt: 0.75,
+                          borderTop: '1px solid rgba(255,255,255,0.12)',
+                          px: 1.25,
+                          py: 0.65,
+                          borderRadius: '6px',
+                          fontSize: 12,
+                          fontWeight: 600,
+                          justifyContent: 'flex-start',
+                          textAlign: 'left',
+                          color: 'rgba(203, 213, 225, 0.9)',
+                          '&:hover': { bgcolor: 'rgba(255,255,255,0.14)', color: '#fff' },
+                        }}
+                      >
+                        {markingHardcodedSub ? '处理中…' : '已忽略字幕补全（点此恢复）'}
+                      </ButtonBase>
+                    ) : (
+                      <ButtonBase
+                        disabled={markingHardcodedSub}
+                        onClick={async () => {
+                          if (markingHardcodedSub) return
+                          const nextHardcoded = !hardcodedSubMarked
+                          const hasManaged = subtitleTracks.some(t => t.source === 'managed')
+                          setMarkingHardcodedSub(true)
+                          try {
+                            const res = await bridge.markHardcodedSubtitles([playback.movieId], nextHardcoded, nextHardcoded && hasManaged)
+                            setHardcodedSubMarked(nextHardcoded)
+                            if (nextHardcoded) {
+                              setSubtitleIgnored(false)
+                              setActiveSubtitleIndex(-1)
+                              if (hasManaged) setSubtitleTracks(prev => prev.filter(t => t.source !== 'managed'))
+                            }
+                            setSubtitleMenuOpen(false)
+                            showHud(res.message || (nextHardcoded ? '已标记自带字幕' : '已取消自带字幕标记'))
+                            window.dispatchEvent(new CustomEvent('lmm:movie-subtitles-updated', { detail: { movieId: playback.movieId } }))
+                          } catch (reason) {
+                            showHud(reason instanceof Error ? reason.message : '设置自带字幕标记失败')
+                          } finally {
+                            setMarkingHardcodedSub(false)
+                          }
+                        }}
+                        sx={{
+                          mt: 0.3,
+                          pt: 0.75,
+                          borderTop: '1px solid rgba(255,255,255,0.12)',
+                          px: 1.25,
+                          py: 0.65,
+                          borderRadius: '6px',
+                          fontSize: 12,
+                          fontWeight: 700,
+                          justifyContent: 'flex-start',
+                          textAlign: 'left',
+                          color: hardcodedSubMarked ? '#6ee7b7' : '#fde68a',
+                          '&:hover': { bgcolor: 'rgba(255,255,255,0.14)' },
+                        }}
+                      >
+                        {markingHardcodedSub
+                          ? '处理中…'
+                          : hardcodedSubMarked
+                            ? '✓ 已标记自带字幕（点此取消）'
+                            : subtitleTracks.some(t => t.source === 'managed')
+                              ? '画面自带字幕（关闭并移除外挂）'
+                              : '标记为自带字幕（不再自动补全）'}
+                      </ButtonBase>
+                    )
+                  )}
                   <ButtonBase
                     disabled={uploadingSubtitle}
                     onClick={() => subtitleInputRef.current?.click()}
                     sx={{
-                      mt: 0.3,
-                      pt: 0.75,
-                      borderTop: '1px solid rgba(255,255,255,0.12)',
+                      mt: 0.2,
                       px: 1.25,
                       py: 0.65,
                       borderRadius: '6px',
@@ -2836,12 +3155,97 @@ export function FloatingCinemaPlayer({
               )}
             </Box>
 
+            {Boolean(playback.transcodeHlsUrl) && qualityOptions.length > 1 && (
+              <Box sx={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
+                <ButtonBase
+                  title="切换播放画质"
+                  aria-label="切换播放画质"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setSpeedMenuOpen(false)
+                    setSubtitleMenuOpen(false)
+                    setExternalMenuOpen(false)
+                    setQualityMenuOpen(open => !open)
+                  }}
+                  sx={{
+                    height: 28,
+                    minWidth: 38,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    px: 0.75,
+                    borderRadius: '7px',
+                    fontSize: 12,
+                    fontWeight: 700,
+                    fontFamily: 'inherit',
+                    lineHeight: 1,
+                    color: qualityChoice !== 'original' ? '#fff' : 'rgba(255,255,255,0.95)',
+                    bgcolor: qualityChoice !== 'original' ? 'rgba(46, 134, 255, 0.78)' : 'transparent',
+                    textShadow: '0 1px 3px rgba(0,0,0,0.65)',
+                    '&:hover': { bgcolor: qualityChoice !== 'original' ? 'rgba(46, 134, 255, 0.92)' : 'rgba(255,255,255,0.18)', color: '#fff' },
+                  }}
+                >
+                  <Box component="span" sx={{ lineHeight: 1 }}>
+                    {qualityOptions.find(item => item.value === qualityChoice)?.shortLabel ?? '原画'}
+                  </Box>
+                </ButtonBase>
+
+                {qualityMenuOpen && (
+                  <Box
+                    onClick={(e) => e.stopPropagation()}
+                    sx={{
+                      position: 'absolute',
+                      bottom: 34,
+                      right: 0,
+                      zIndex: 12,
+                      p: 0.5,
+                      borderRadius: '9px',
+                      bgcolor: 'rgba(14, 19, 30, 0.94)',
+                      backdropFilter: 'blur(14px)',
+                      border: '1px solid rgba(255,255,255,0.16)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      minWidth: 112,
+                      boxShadow: '0 12px 28px rgba(0,0,0,0.48)',
+                    }}
+                  >
+                    {qualityOptions.map(option => {
+                      const active = qualityChoice === option.value
+                      return (
+                        <ButtonBase
+                          key={option.value}
+                          onClick={() => selectQualityChoice(option.value)}
+                          sx={{
+                            px: 1.25,
+                            py: 0.65,
+                            borderRadius: '6px',
+                            fontSize: 12,
+                            fontWeight: 700,
+                            justifyContent: 'flex-start',
+                            whiteSpace: 'nowrap',
+                            color: active ? '#fff' : 'rgba(255,255,255,0.88)',
+                            bgcolor: active ? '#2e86ff' : 'transparent',
+                            '&:hover': active ? {} : { bgcolor: 'rgba(255,255,255,0.14)' },
+                          }}
+                        >
+                          {option.label}
+                        </ButtonBase>
+                      )
+                    })}
+                  </Box>
+                )}
+              </Box>
+            )}
+
             <Box sx={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
               <ButtonBase
                 title="切换播放倍速"
                 aria-label="切换播放倍速"
                 onClick={(e) => {
                   e.stopPropagation()
+                  setQualityMenuOpen(false)
+                  setSubtitleMenuOpen(false)
+                  setExternalMenuOpen(false)
                   setSpeedMenuOpen(open => !open)
                 }}
                 sx={{
@@ -2990,7 +3394,7 @@ export function FloatingCinemaPlayer({
             backdropFilter: 'blur(4px)',
           }}
         >
-          {`${isAutoLossless ? '原画无损' : '原画'} · ${activeSubtitleIndex >= 0 ? '字幕开' : subtitleTracks.length > 0 ? `外挂字幕 ${subtitleTracks.length}` : '无字幕'} · 移入显示控制栏`}
+          {`${isDirectStream ? '原画直通' : isAutoLossless ? '原画无损' : '原画'} · ${activeSubtitleIndex >= 0 ? '字幕开' : subtitleTracks.length > 0 ? `外挂字幕 ${subtitleTracks.length}` : '无字幕'} · 移入显示控制栏`}
         </Box>
       )}
 

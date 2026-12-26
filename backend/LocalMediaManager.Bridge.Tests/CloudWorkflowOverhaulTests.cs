@@ -48,6 +48,49 @@ public sealed class CloudWorkflowOverhaulTests : IDisposable
     }
 
     [Fact]
+    public void WebDavParsePropfind_Issue50_DecodesSpacesCjkSpecialCharsFullHttpUrls_AndSkipsDecodedSelfDir()
+    {
+        var context = new RemoteStorageContext(1, RemoteConnectionProtocol.WebDav, "http://nas:5244/dav",
+            "", new RemoteConnectionSecret(), "/", RemoteNetworkPolicy.Direct, RiskControlEnabled: true);
+        const string xml = """
+            <?xml version="1.0"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/dav/%E6%94%B6%E8%97%8F%20%E7%9B%AE%E5%BD%95/</d:href>
+                <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+              </d:response>
+              <d:response>
+                <d:href>/dav/%E6%94%B6%E8%97%8F%20%E7%9B%AE%E5%BD%95/START-608%20restored.LTX%20wm.mp4</d:href>
+                <d:propstat><d:prop><d:resourcetype/><d:getcontentlength>456</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+              </d:response>
+              <d:response>
+                <d:href>http://nas:5244/dav/%E6%94%B6%E8%97%8F%20%E7%9B%AE%E5%BD%95/PRED-743%20%E3%83%A0%E3%83%AC%231%3F120%25.mp4</d:href>
+                <d:propstat><d:prop><d:resourcetype/><d:getcontentlength>789</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+              </d:response>
+            </d:multistatus>
+            """;
+
+        IReadOnlyList<RemoteDirectoryEntry> entries = WebDavStorageProvider.ParsePropfind(xml, context, "/收藏 目录");
+        Assert.Equal(2, entries.Count);
+        Assert.Equal("START-608 restored.LTX wm.mp4", entries[0].Name);
+        Assert.Equal("/收藏 目录/START-608 restored.LTX wm.mp4", entries[0].Path);
+        Assert.Equal("PRED-743 ムレ#1?120%.mp4", entries[1].Name);
+        Assert.Equal("/收藏 目录/PRED-743 ムレ#1?120%.mp4", entries[1].Path);
+
+        string playbackUrl = WebDavStorageProvider.BuildWebDavUrl(context.BaseUrl, entries[0].Path);
+        Assert.Contains("START-608%20restored.LTX%20wm.mp4", playbackUrl);
+        Assert.DoesNotContain("%2520", playbackUrl);
+    }
+
+    [Fact]
+    public void ProviderParsing_Absolute_ResolvesRootRelativePathsAgainstBaseUri()
+    {
+        var baseUri = new Uri("https://www.javbus.com/");
+        Assert.Equal("https://www.javbus.com/pics/cover/abc.jpg", ProviderParsing.Absolute("/pics/cover/abc.jpg", baseUri));
+        Assert.Equal("https://cdn.example.com/img.jpg", ProviderParsing.Absolute("https://cdn.example.com/img.jpg", baseUri));
+    }
+
+    [Fact]
     public void CloudScan_ShouldReadNextPage_StopsOnFullSinglePage()
     {
         Assert.False(CloudLibraryScanService.ShouldReadNextPage(1, 250, 250, 250, 0));

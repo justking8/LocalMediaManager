@@ -2211,7 +2211,16 @@ public sealed partial class MetadataSyncExecutor(
             await EnqueueAutoScreenshotAfterSyncAsync(movie.Id, automatic, cancellationToken);
             if (automatic && autoSyncFailures is not null)
                 await autoSyncFailures.RecordSuccessfulAutomaticSyncAsync(movie.Id, cancellationToken);
-            await MetadataHealthRules.ClearNoResultAttemptsAsync(databasePath, movie.Id, CancellationToken.None);
+            if (HasAnyAppliedMetadataDelta(summary)) {
+                await MetadataHealthRules.ClearNoResultAttemptsAsync(databasePath, movie.Id, CancellationToken.None);
+            } else {
+                // Provider matched the movie but added zero new fields/images (e.g. optional Director/Series absent upstream).
+                // Count this toward repeated no-progress auto-exclusion so optional-field checks do not loop forever.
+                await MetadataHealthRules.RecordNoResultAttemptAsync(databasePath, movie.Id, deepRetry ? "deep" : "normal", CancellationToken.None);
+                health?.Invalidate();
+                SmartOrganizationReader.Invalidate(databasePath);
+                LibraryCacheVersion.BumpMetadata(databasePath);
+            }
         } catch (OperationCanceledException) {
             await SafeDeleteAsync(createdPaths);
             await MarkInterruptedAsync(taskId);
@@ -2234,14 +2243,36 @@ public sealed partial class MetadataSyncExecutor(
             await EnqueueAutoScreenshotAfterSyncAsync(movieId, automatic, CancellationToken.None);
             if (automatic && movieId > 0 && autoSyncFailures is not null && error.StableResourceFailure)
                 await autoSyncFailures.RecordResourceFailureAsync(movieId, "ProviderNoResult", error.Message, cancellationToken);
-            if (movieId > 0 && error.StableResourceFailure)
+            if (movieId > 0 && error.StableResourceFailure) {
                 await MetadataHealthRules.RecordNoResultAttemptAsync(databasePath, movieId, deepRetry ? "deep" : "normal", CancellationToken.None);
+                health?.Invalidate();
+                SmartOrganizationReader.Invalidate(databasePath);
+                LibraryCacheVersion.BumpMetadata(databasePath);
+            }
         } catch (Exception error) {
             await SafeDeleteAsync(createdPaths);
             await FailAsync(taskId, error);
             await SelectCoverFallbackAsync(movieId, automatic, CancellationToken.None);
             await EnqueueAutoScreenshotAfterSyncAsync(movieId, automatic, CancellationToken.None);
         } finally { deletePermit?.Dispose(); }
+    }
+
+    private static bool HasAnyAppliedMetadataDelta(string? appliedJson)
+    {
+        if (string.IsNullOrWhiteSpace(appliedJson)) return true;
+        try {
+            using JsonDocument doc = JsonDocument.Parse(appliedJson);
+            JsonElement root = doc.RootElement;
+            if (root.TryGetProperty("AddedFields", out JsonElement added) && added.ValueKind == JsonValueKind.Array && added.GetArrayLength() > 0)
+                return true;
+            foreach (string countKey in new[] { "ImagesDownloaded", "GenresWritten", "ActorsWritten", "DirectorsWritten", "StudiosWritten", "SeriesWritten" }) {
+                if (root.TryGetProperty(countKey, out JsonElement val) && val.ValueKind == JsonValueKind.Number && val.TryGetInt32(out int count) && count > 0)
+                    return true;
+            }
+            return false;
+        } catch (JsonException) {
+            return true;
+        }
     }
 
     private async Task<T> RunProviderCallAsync<T>(Func<Task<T>> operation, CancellationToken cancellationToken)
@@ -2995,7 +3026,10 @@ public sealed class TaskCommandService(string databasePath, LibraryWorkflowServi
     AiActorDuplicateTaskService? aiActorDuplicates = null,
     AiActorRecommendFilterTaskService? aiActorRecommendFilter = null,
     AiBatchTranslateTaskService? aiBatchTranslate = null,
-    ActorMovieRecalibrationTaskService? actorMovieRecalibration = null)
+    ActorMovieRecalibrationTaskService? actorMovieRecalibration = null,
+    MediaStorageRootMigrationTaskService? mediaStorageRootMigration = null,
+    BackupDirectoryMigrationTaskService? backupDirectoryMigration = null,
+    SubtitleCatSyncService? subtitleSync = null)
 {
     private static readonly HashSet<string> TerminalStatuses = new(StringComparer.OrdinalIgnoreCase) { "Completed", "CompletedWithErrors", "CompletedWithWarnings", "NoResult", "Blocked", "Failed", "Cancelled" };
     private static bool IsImageGeneration(string type) => type is "Poster" or "Preview" or "Screenshot" or "GIF";
@@ -3021,7 +3055,47 @@ public sealed class TaskCommandService(string databasePath, LibraryWorkflowServi
             return await aiBatchTranslate.CancelAsync(id);
         if (type == ActorMovieRecalibrationTaskService.TaskTypeName && actorMovieRecalibration is not null)
             return await actorMovieRecalibration.CancelAsync(id);
-        return type switch { "Sync"=>await sync.CancelAsync(id), "MetadataRepair" when repair is not null=>await repair.CancelAsync(id), "SidecarImport" when sidecarImport is not null=>await sidecarImport.CancelAsync(id), "ImageCacheRebuild"=>await imageCache.CancelAsync(id), "Organizer"=>await organizer.CancelAsync(id), "ActorProfileComplete"=>await actorProfileComplete.CancelAsync(id), "GeneratedCover" when generatedCover is not null=>await generatedCover.CancelAsync(id), var t when IsImageGeneration(t)=>await imageGeneration.CancelAsync(id), var t when IsDelete(t)=>await safeDelete.CancelAsync(id), _=>await libraries.CancelTaskAsync(id) };
+        if (type == MediaStorageRootMigrationTaskService.TaskTypeName && mediaStorageRootMigration is not null)
+            return await mediaStorageRootMigration.CancelAsync(id);
+        if (type == BackupDirectoryMigrationTaskService.TaskTypeName && backupDirectoryMigration is not null)
+            return await backupDirectoryMigration.CancelAsync(id);
+        if (type == SubtitleCatSyncService.TaskTypeName && subtitleSync is not null)
+            return await subtitleSync.CancelAsync(id);
+        if (type is "Scan" or "LibraryScan")
+            return await libraries.CancelTaskAsync(id);
+        return type switch {
+            "Sync"=>await sync.CancelAsync(id),
+            "MetadataRepair" when repair is not null=>await repair.CancelAsync(id),
+            "SidecarImport" when sidecarImport is not null=>await sidecarImport.CancelAsync(id),
+            "ImageCacheRebuild"=>await imageCache.CancelAsync(id),
+            "Organizer"=>await organizer.CancelAsync(id),
+            "ActorProfileComplete"=>await actorProfileComplete.CancelAsync(id),
+            "GeneratedCover" when generatedCover is not null=>await generatedCover.CancelAsync(id),
+            var t when IsImageGeneration(t)=>await imageGeneration.CancelAsync(id),
+            var t when IsDelete(t)=>await safeDelete.CancelAsync(id),
+            _ => await CancelGenericTaskAsync(id, type),
+        };
+    }
+
+    private async Task<TaskMutationResult> CancelGenericTaskAsync(long id, string type)
+    {
+        await using var conn = await OpenWriteAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE Tasks
+               SET CancellationRequested=1,
+                   Status=CASE WHEN Status IN ('Pending','Running','Retrying','Paused') THEN 'Cancelled' ELSE Status END,
+                   Stage=CASE WHEN Status IN ('Pending','Running','Retrying','Paused') THEN 'Cancelled' ELSE Stage END,
+                   ResultSummary=CASE WHEN Status IN ('Pending','Running','Retrying','Paused') THEN '任务已手动取消' ELSE ResultSummary END,
+                   CompletedAt=CASE WHEN Status IN ('Pending','Running','Retrying','Paused') THEN $at ELSE CompletedAt END,
+                   UpdatedAt=$at
+             WHERE Id=$id
+            """;
+        cmd.Parameters.AddWithValueSafe("$id", id);
+        cmd.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
+        int affected = await cmd.ExecuteNonQueryAsync();
+        if (affected == 0) throw new KeyNotFoundException("任务不存在。");
+        return new(id, "Cancelled", $"{type} 任务已取消。");
     }
     public async Task<object> RetryAsync(long id)
     {

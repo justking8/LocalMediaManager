@@ -7,6 +7,26 @@
 
 export const SHRINK_ANIMATION_MS = 540
 
+export const DISPLAY_LANDING_CUE_SEEN_KEY = 'lmm.landingCue.displayFromSettings.seen.v1'
+export const HEALTH_RULES_LANDING_CUE_SEEN_KEY = 'lmm.landingCue.healthRulesFromSettings.seen.v1'
+export const GUIDE_ONBOARDING_SEEN_KEY = 'lmm.guideOnboarding.seen.v1'
+
+export function hasSeenLandingCue(storageKey: string): boolean {
+  try {
+    return typeof window !== 'undefined' && window.localStorage.getItem(storageKey) === '1'
+  } catch {
+    return false
+  }
+}
+
+export function markLandingCueSeen(storageKey: string): void {
+  try {
+    if (typeof window !== 'undefined') window.localStorage.setItem(storageKey, '1')
+  } catch {
+    // Ignore storage quota / private mode restrictions
+  }
+}
+
 const LANDING_STYLE_ID = 'lmm-shrink-landing-cue-style'
 
 export function prefersReducedMotion(): boolean {

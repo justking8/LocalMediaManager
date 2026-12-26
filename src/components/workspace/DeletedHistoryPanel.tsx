@@ -304,7 +304,7 @@ export function DeletedHistoryPanel({ query, onTotalChange }: { query: string; o
                       <TableCell sx={{ fontFamily: 'ui-monospace, monospace', fontWeight: 800, whiteSpace: 'nowrap' }}>
                         {item.displayCode}
                       </TableCell>
-                      <TableCell sx={{ maxWidth: 360 }}>
+                      <TableCell sx={{ maxWidth: 230 }}>
                         <Typography variant="body2" noWrap title={item.title || undefined}>
                           {item.title || '—'}
                         </Typography>
@@ -319,11 +319,11 @@ export function DeletedHistoryPanel({ query, onTotalChange }: { query: string; o
                           ? <Chip size="small" color="warning" variant="outlined" label={`${item.lastRating} ★`} sx={{ fontWeight: 700, height: 22 }}/>
                           : <Typography variant="caption" color="text.secondary">未评分</Typography>}
                       </TableCell>
-                      <TableCell>
-                        <Stack direction="row" spacing={0.5} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
-                          <Chip size="small" variant="outlined" label={sourceTypeLabel(item.sourceLibraryType)} sx={{ height: 20, fontSize: '0.7rem' }}/>
-                          {item.libraryName && <Typography variant="caption" color="text.secondary">{item.libraryName}</Typography>}
-                          {item.reason && <Typography variant="caption" color="text.secondary">· {item.reason}</Typography>}
+                      <TableCell sx={{ whiteSpace: 'nowrap' }}>
+                        <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center', flexWrap: 'nowrap', whiteSpace: 'nowrap' }}>
+                          <Chip size="small" variant="outlined" label={sourceTypeLabel(item.sourceLibraryType)} sx={{ height: 20, fontSize: '0.7rem', flexShrink: 0 }}/>
+                          {item.libraryName && <Typography variant="caption" color="text.secondary" noWrap>{item.libraryName}</Typography>}
+                          {item.reason && <Typography variant="caption" color="text.secondary" noWrap title={item.reason}>· {item.reason}</Typography>}
                         </Stack>
                       </TableCell>
                       <TableCell sx={{ whiteSpace: 'nowrap' }}>
@@ -524,7 +524,7 @@ export function DeletedHistoryDialog({
   }, [searchInput])
 
   return (
-    <Dialog open={open} onClose={onClose} fullWidth maxWidth="md">
+    <Dialog open={open} onClose={onClose} fullWidth maxWidth="lg" slotProps={{ paper: { sx: { maxWidth: 1180 } } }}>
       <DialogTitle sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1.5, flexWrap: 'wrap' }}>
         <span>已删番号簿</span>
         <TextField

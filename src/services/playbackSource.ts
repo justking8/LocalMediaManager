@@ -31,3 +31,24 @@ export function resolvePlaybackSource(source: PlaybackSource, mode: PlaybackMode
   if (!source.url || !isValidRemoteUrl(source.url)) return unavailable('NoSource', '服务端没有返回合法的远程播放地址。', source)
   return { type: 'RemoteStream', url: source.url.trim(), mediaFileId: source.mediaFileId, extension: source.extension, fnosHostPath: source.fnosHostPath }
 }
+
+export function extractPlaybackStreamTicket(
+  playback?: { hlsUrl?: string; transcodeHlsUrl?: string; url?: string } | null,
+): string | undefined {
+  if (!playback) return undefined
+  const candidates = [playback.hlsUrl, playback.transcodeHlsUrl, playback.url]
+  for (const raw of candidates) {
+    if (!raw) continue
+    try {
+      const parsed = new URL(raw, typeof window !== 'undefined' ? window.location.href : 'http://127.0.0.1')
+      const ticket = parsed.searchParams.get('ticket')?.trim()
+      if (ticket) return ticket
+    } catch {
+      const match = /[?&]ticket=([^&#]+)/.exec(raw)
+      if (match?.[1]) {
+        try { return decodeURIComponent(match[1]) } catch { return match[1] }
+      }
+    }
+  }
+  return undefined
+}

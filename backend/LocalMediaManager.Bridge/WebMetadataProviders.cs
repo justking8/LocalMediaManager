@@ -35,7 +35,7 @@ internal static class ProviderParsing
             .Select(match => Text(match.Groups[2].Value)).Where(value => value.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     public static string? ClassText(string html, string className) => Text(Match(html, $@"class=[""'][^""']*{Regex.Escape(className)}[^""']*[""'][^>]*>([\s\S]*?)</") ?? "") is { Length: > 0 } value ? value : null;
     public static string? AttributeOrText(string html, string attribute) => Match(html, $@"{attribute}=[""']([^""']+)[""']") is { Length: > 0 } value ? Text(value) : Text(html);
-    public static string? Absolute(string? value, Uri baseUri) => string.IsNullOrWhiteSpace(value) ? null : Uri.TryCreate(value, UriKind.Absolute, out Uri? uri) ? uri.ToString() : new Uri(baseUri, WebUtility.HtmlDecode(value)).ToString();
+    public static string? Absolute(string? value, Uri baseUri) => string.IsNullOrWhiteSpace(value) ? null : Uri.TryCreate(value, UriKind.Absolute, out Uri? uri) && uri.Scheme is "http" or "https" ? uri.ToString() : new Uri(baseUri, WebUtility.HtmlDecode(value)).ToString();
     public static int? Minutes(string? value) => Digits.Match(value ?? "") is { Success: true } match && int.TryParse(match.Value, out int minutes) ? minutes * 60 : null;
     public static string? Date(string? value) => DateTime.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime date) && date.Year > 1900 ? date.ToString("yyyy-MM-dd") : null;
     public static bool Useful(ProviderMetadata value) => ProviderMetadataEvidence.HasUsefulMetadata(value);

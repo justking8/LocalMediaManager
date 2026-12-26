@@ -1340,7 +1340,7 @@ public sealed class AmaneActorProfileProvider(
         return best.Candidate;
     }
     private static string? ResolveAvatar(string? value, string baseUrl) => string.IsNullOrWhiteSpace(value) ? null
-        : Uri.TryCreate(value, UriKind.Absolute, out Uri? absolute) ? absolute.ToString() : new Uri(new Uri(baseUrl), value).ToString();
+        : Uri.TryCreate(value, UriKind.Absolute, out Uri? absolute) && absolute.Scheme is "http" or "https" ? absolute.ToString() : new Uri(new Uri(baseUrl), value).ToString();
     private static string SummarizeActorOutcomes(JsonElement? result) => result is JsonElement value && value.ValueKind == JsonValueKind.Object
         && value.TryGetProperty("outcomes", out JsonElement outcomes) && outcomes.ValueKind == JsonValueKind.Array
         ? string.Join(',', outcomes.EnumerateArray().Select(row => $"{Text(row, "site") ?? "?"}:{Text(row, "outcome") ?? "?"}/{Text(row, "reason") ?? "?"}").Take(12))

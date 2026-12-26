@@ -33,8 +33,38 @@ function isRuntimeAlive(): boolean {
   }
 }
 
-function postToPage(message: Record<string, unknown>) {
-  window.postMessage({ source: 'lmm-ext', ...message }, window.location.origin)
+function canPostToCurrentWindow(): boolean {
+  try {
+    if (!window.origin || window.origin === 'null') return false
+    if (!window.location?.origin || window.location.origin === 'null') return false
+    if (document.contentType !== 'text/html' && document.contentType !== 'application/xhtml+xml') return false
+    return true
+  } catch {
+    return false
+  }
+}
+
+function isLikelyLmmDocument(): boolean {
+  try {
+    const title = document.title || ''
+    if (/Local Media Manager|LMM浏览器插件/i.test(title)) return true
+    const path = window.location?.pathname || ''
+    if (path.includes('/api/extension/pair-page') || path.startsWith('/app/localmediamanager')) return true
+    return false
+  } catch {
+    return false
+  }
+}
+
+function postToPage(message: Record<string, unknown>, targetOrigin?: string) {
+  if (!canPostToCurrentWindow()) return
+  const origin = targetOrigin && targetOrigin !== 'null' ? targetOrigin : window.origin
+  if (!origin || origin === 'null') return
+  try {
+    window.postMessage({ source: 'lmm-ext', ...message }, origin)
+  } catch {
+    // Sandboxed / opaque-origin documents (e.g., direct image tabs) cannot accept targetOrigin
+  }
 }
 
 function safeSendMessage<T>(payload: Record<string, unknown>, onReply: (reply: T | undefined) => void) {
@@ -62,16 +92,16 @@ function safeSendMessage<T>(payload: Record<string, unknown>, onReply: (reply: T
   }
 }
 
-function announceStatus() {
+function announceStatus(targetOrigin?: string) {
   safeSendMessage<GetConfigReply>({ type: 'GET_CONFIG' }, (reply) => {
     if (!reply?.ok) return
     const cfg = reply.config
     postToPage({
       type: 'LMM_EXT_PONG',
-      version: reply.version || '3.7.1',
+      version: reply.version || '3.7.2',
       paired: Boolean(cfg?.serverUrl && cfg?.token),
       serverUrl: cfg?.serverUrl || '',
-    })
+    }, targetOrigin)
   })
 }
 
@@ -80,12 +110,12 @@ const onWindowMessage = (event: MessageEvent) => {
     dispose()
     return
   }
-  if (event.source !== window || event.origin !== window.location.origin) return
+  if (event.source !== window || !event.origin || event.origin === 'null' || event.origin !== window.location.origin) return
   const data = event.data as Record<string, unknown> | null
   if (!data || data.source !== 'lmm-web') return
 
   if (data.type === 'LMM_EXT_PING') {
-    announceStatus()
+    announceStatus(event.origin)
     return
   }
 
@@ -161,5 +191,8 @@ window.dispatchEvent(new CustomEvent(REPLACE_EVENT, { detail: instanceId }))
 window.addEventListener(REPLACE_EVENT, onReplace)
 window.addEventListener('message', onWindowMessage)
 
-// Immediately notify any already-open LMM page right after injection
-announceStatus()
+// Immediately notify only actual LMM HTML pages right after injection
+// (avoids firing postMessage into sandboxed third-party/image tabs whose DOMWindow origin is 'null').
+if (canPostToCurrentWindow() && isLikelyLmmDocument()) {
+  announceStatus()
+}

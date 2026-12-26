@@ -18,7 +18,7 @@
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
     "bridge:dev": "dotnet run --project backend/LocalMediaManager.Bridge/LocalMediaManager.Bridge.csproj",
-    "bridge:publish": "node scripts/clean-publish-dir.mjs pre src-tauri/resources/bridge && dotnet publish backend/LocalMediaManager.Bridge/LocalMediaManager.Bridge.csproj -c Release -r win-x64 --self-contained true -p:DebugType=None -p:DebugSymbols=false -o src-tauri/resources/bridge && node scripts/clean-publish-dir.mjs post src-tauri/resources/bridge",
+    "bridge:publish": "node scripts/clean-publish-dir.mjs pre src-tauri/resources/bridge && dotnet publish backend/LocalMediaManager.Bridge/LocalMediaManager.Bridge.csproj -c Release -r win-x64 --self-contained true -p:PublishReadyToRun=true -p:DebugType=None -p:DebugSymbols=false -o src-tauri/resources/bridge && node scripts/clean-publish-dir.mjs post src-tauri/resources/bridge",
     "migration:publish": "node scripts/clean-publish-dir.mjs clear-keep-gitkeep src-tauri/resources/migration"
   },
   "dependencies": {
@@ -28,6 +28,7 @@
     "@mui/material": "^9.0.1",
     "@tauri-apps/api": "2.11.1",
     "@trimjs/web-app": "0.4.2",
+    "artplayer": "^5.4.0",
     "hls.js": "^1.7.4",
     "react": "19.2.7",
     "react-dom": "19.2.7",

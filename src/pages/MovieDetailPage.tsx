@@ -687,6 +687,7 @@ function DetailImageRail({ imageTab, stillsCount, screenshotsCount, gifsCount, d
               },
             }),
             '&:hover .shot-cover-actions, &:focus-within .shot-cover-actions': { opacity: 1 },
+            '&:hover .shot-capture-time-auto, &:focus-within .shot-capture-time-auto': { opacity: 1, pointerEvents: 'auto' },
           }}
         >
         <SmartImage
@@ -787,45 +788,52 @@ function DetailImageRail({ imageTab, stillsCount, screenshotsCount, gifsCount, d
             <CheckRoundedIcon sx={{ fontSize: 14 }}/>
           </Box>
         )}
-        {typeof asset.captureSeconds === 'number' && Number.isFinite(asset.captureSeconds) && asset.captureSeconds >= 0 && (
-          <Tooltip title={`点击从 ${formatCaptureTime(asset.captureSeconds)} 播放`}>
-            <ButtonBase
-              onClick={(event) => {
-                event.stopPropagation()
-                onPlayAtSeconds?.(asset.captureSeconds!)
-              }}
-              aria-label={`从 ${formatCaptureTime(asset.captureSeconds)} 播放`}
-              sx={{
-                position: 'absolute',
-                left: '50%',
-                bottom: 8,
-                transform: 'translateX(-50%)',
-                zIndex: 4,
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 0.4,
-                px: 1.15,
-                py: 0.35,
-                borderRadius: 99,
-                bgcolor: 'rgba(10, 14, 22, 0.84)',
-                border: '1px solid rgba(255,255,255,0.28)',
-                boxShadow: '0 4px 12px rgba(0,0,0,0.42)',
-                color: '#fff',
-                fontSize: '0.78rem',
-                fontWeight: 750,
-                fontFamily: 'ui-monospace, monospace',
-                lineHeight: 1.15,
-                whiteSpace: 'nowrap',
-                backdropFilter: 'blur(6px)',
-                transition: 'background-color .15s ease, border-color .15s ease, transform .15s ease',
-                '&:hover': { bgcolor: 'primary.main', borderColor: 'primary.main', transform: 'translateX(-50%) scale(1.06)' },
-              }}
-            >
-              <PlayArrowRoundedIcon sx={{ fontSize: 15 }}/>
-              <span>{formatCaptureTime(asset.captureSeconds)}</span>
-            </ButtonBase>
-          </Tooltip>
-        )}
+        {typeof asset.captureSeconds === 'number' && Number.isFinite(asset.captureSeconds) && asset.captureSeconds >= 0 && (() => {
+          const isAutoShot = asset.type === 'Screenshot' && asset.ownership !== 'User' && !asset.locked
+          const hasTopLeftTag = isPinnedUserShot || (isDefaultHeroThumb && !isPinnedUserShot)
+          return (
+            <Tooltip title={`点击从 ${formatCaptureTime(asset.captureSeconds)} 播放`}>
+              <ButtonBase
+                className={isAutoShot ? 'shot-capture-time-pill shot-capture-time-auto' : 'shot-capture-time-pill'}
+                data-auto-shot-time={isAutoShot ? '1' : '0'}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  onPlayAtSeconds?.(asset.captureSeconds!)
+                }}
+                aria-label={`从 ${formatCaptureTime(asset.captureSeconds)} 播放`}
+                sx={{
+                  position: 'absolute',
+                  left: 6,
+                  top: hasTopLeftTag ? 28 : 6,
+                  zIndex: 4,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 0.3,
+                  px: 0.85,
+                  py: 0.22,
+                  borderRadius: 99,
+                  bgcolor: 'rgba(10, 14, 22, 0.84)',
+                  border: '1px solid rgba(255,255,255,0.28)',
+                  boxShadow: '0 3px 10px rgba(0,0,0,0.42)',
+                  color: '#fff',
+                  fontSize: '0.72rem',
+                  fontWeight: 750,
+                  fontFamily: 'ui-monospace, monospace',
+                  lineHeight: 1.15,
+                  whiteSpace: 'nowrap',
+                  backdropFilter: 'blur(6px)',
+                  opacity: isAutoShot ? 0 : 1,
+                  pointerEvents: isAutoShot ? 'none' : 'auto',
+                  transition: 'opacity .15s ease, background-color .15s ease, border-color .15s ease, transform .15s ease',
+                  '&:hover': { bgcolor: 'primary.main', borderColor: 'primary.main', transform: 'scale(1.05)' },
+                }}
+              >
+                <PlayArrowRoundedIcon sx={{ fontSize: 13 }}/>
+                <span>{formatCaptureTime(asset.captureSeconds)}</span>
+              </ButtonBase>
+            </Tooltip>
+          )
+        })()}
         {(asset.type === 'Screenshot' || asset.type === 'Preview' || asset.type === 'ExtraPic') && onSetScreenshotTarget && (
           <Stack
             className="shot-cover-actions"
@@ -1253,6 +1261,8 @@ export default function MovieDetailPage() {
   const [serverDeleteCaps, setServerDeleteCaps] = useState<{ permanentDelete: boolean; recycleBin: boolean }>({ permanentDelete: !capabilities.canRevealLocalFile, recycleBin: capabilities.canRevealLocalFile })
   const [activePlayback, setActivePlayback] = useState<ActivePlaybackState | undefined>(() => getActivePlayback())
   const [subtitleTracks, setSubtitleTracks] = useState<VideoSubtitleTrack[]>([])
+  const [hardcodedSubMarked, setHardcodedSubMarked] = useState(false)
+  const [subtitleIgnored, setSubtitleIgnored] = useState(false)
   const [subtitleBusy, setSubtitleBusy] = useState(false)
   const subtitleUploadInputRef = useRef<HTMLInputElement | null>(null)
   const probedMediaMovieIds = useRef(new Set<number>())
@@ -1731,6 +1741,8 @@ export default function MovieDetailPage() {
     const movieId = movie?.id
     if (!movieId) {
       setSubtitleTracks([])
+      setHardcodedSubMarked(false)
+      setSubtitleIgnored(false)
       return
     }
     let active = true
@@ -1738,13 +1750,18 @@ export default function MovieDetailPage() {
     const refreshSubtitles = () => {
       const cloud = selectedFile?.sourceType === 'RemoteCloud'
       const localRequest = bridge.videoSubtitles(movieId, selectedPrimaryFileId, controller.signal)
-        .then(res => res?.items ?? []).catch(() => [])
+        .catch(() => ({ items: [], isHardcodedMarked: false, isSubtitleIgnored: false }))
       const cloudRequest = cloud
         ? bridge.cloudSubtitles(movieId, selectedPrimaryFileId, controller.signal).then(res => res?.items ?? []).catch(() => [])
-        : Promise.resolve([])
+        : Promise.resolve<VideoSubtitleTrack[]>([])
       void Promise.all([localRequest, cloudRequest])
-        .then(([local, remote]) => { if (active) setSubtitleTracks([...local, ...remote]) })
-        .catch(() => { if (active) setSubtitleTracks([]) })
+        .then(([localRes, remote]) => {
+          if (!active) return
+          setHardcodedSubMarked(Boolean(localRes?.isHardcodedMarked))
+          setSubtitleIgnored(Boolean(localRes?.isSubtitleIgnored))
+          setSubtitleTracks([...(localRes?.items ?? []), ...remote])
+        })
+        .catch(() => { if (active) { setSubtitleTracks([]); setHardcodedSubMarked(false); setSubtitleIgnored(false) } })
     }
     refreshSubtitles()
     const onSubtitlesUpdated = (event: Event) => {
@@ -1832,10 +1849,58 @@ export default function MovieDetailPage() {
     try {
       const res = await bridge.deleteVideoSubtitle(movie.id, track.fileName, selectedPrimaryFileId)
       setSubtitleTracks(res?.items ?? [])
-      setNotice(`已删除托管字幕：${track.fileName}`)
+      setHardcodedSubMarked(Boolean(res?.isHardcodedMarked))
+      setSubtitleIgnored(Boolean(res?.isSubtitleIgnored))
+      if (!res?.isHardcodedMarked && !res?.isSubtitleIgnored && !isNonStandardLibrary) {
+        showToast({
+          message: `已删除托管字幕：${track.fileName}`,
+          severity: 'success',
+          actionLabel: '标记自带字幕',
+          onAction: () => { void handleToggleHardcodedSubtitle(true) },
+        })
+      } else {
+        setNotice(`已删除托管字幕：${track.fileName}`)
+      }
       window.dispatchEvent(new CustomEvent('lmm:movie-subtitles-updated', { detail: { movieId: movie.id } }))
     } catch (reason) {
       setNotice(`删除字幕失败：${reason instanceof Error ? reason.message : String(reason)}`)
+    } finally {
+      setSubtitleBusy(false)
+    }
+  }
+
+  const handleToggleHardcodedSubtitle = async (nextHardcoded: boolean) => {
+    if (!movie || subtitleBusy) return
+    setSubtitleBusy(true)
+    try {
+      const hasManaged = subtitleTracks.some(t => t.source === 'managed')
+      const res = await bridge.markHardcodedSubtitles([movie.id], nextHardcoded, nextHardcoded && hasManaged)
+      setHardcodedSubMarked(nextHardcoded)
+      if (nextHardcoded) {
+        setSubtitleIgnored(false)
+        if (hasManaged) {
+          setSubtitleTracks(prev => prev.filter(t => t.source !== 'managed'))
+        }
+      }
+      setNotice(res.message)
+      window.dispatchEvent(new CustomEvent('lmm:movie-subtitles-updated', { detail: { movieId: movie.id } }))
+    } catch (reason) {
+      setNotice(`更新自带字幕标记失败：${reason instanceof Error ? reason.message : String(reason)}`)
+    } finally {
+      setSubtitleBusy(false)
+    }
+  }
+
+  const handleRestoreIgnoredSubtitle = async () => {
+    if (!movie || subtitleBusy) return
+    setSubtitleBusy(true)
+    try {
+      const res = await bridge.unignoreSubtitleIssues([movie.id])
+      setSubtitleIgnored(false)
+      setNotice(res.message || '已恢复缺少字幕检查')
+      window.dispatchEvent(new CustomEvent('lmm:movie-subtitles-updated', { detail: { movieId: movie.id } }))
+    } catch (reason) {
+      setNotice(`恢复字幕检查失败：${reason instanceof Error ? reason.message : String(reason)}`)
     } finally {
       setSubtitleBusy(false)
     }
@@ -3642,6 +3707,24 @@ export default function MovieDetailPage() {
           <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '64px minmax(0,1fr)', sm: '72px minmax(0,1fr)' }, columnGap: 1.5, alignItems: 'center', minWidth: 0 }}>
             <Typography variant="body2" color="text.secondary" sx={{ fontWeight: 750 }}>外挂字幕</Typography>
             <Stack direction="row" spacing={.75} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap', minWidth: 0 }}>
+              {hardcodedSubMarked && (
+                <Chip
+                  size="small"
+                  color="success"
+                  variant="outlined"
+                  label="自带字幕 · 跳过补全"
+                  onDelete={!subtitleBusy ? () => void handleToggleHardcodedSubtitle(false) : undefined}
+                />
+              )}
+              {!hardcodedSubMarked && subtitleIgnored && !isNonStandardLibrary && (
+                <Chip
+                  size="small"
+                  variant="outlined"
+                  label="已忽略字幕补全"
+                  onDelete={!subtitleBusy ? () => void handleRestoreIgnoredSubtitle() : undefined}
+                  sx={{ borderStyle: 'dashed', color: 'text.secondary' }}
+                />
+              )}
               {subtitleTracks.length > 0 ? subtitleTracks.map(track => (
                 <Box key={`${track.source ?? 'sidecar'}:${track.fileName}:${track.index}`} sx={{ display: 'inline-flex', alignItems: 'center', gap: .25 }}>
                   <Chip
@@ -3655,7 +3738,18 @@ export default function MovieDetailPage() {
                   />
                   {track.source === 'cloud' && <IconButton size="small" aria-label="下载字幕" title="下载字幕" onClick={() => window.open(`${track.url}&download=1`, '_blank')}><DownloadRoundedIcon sx={{ fontSize: 16 }}/></IconButton>}
                 </Box>
-              )) : <Typography variant="body2" color="text.secondary">暂无</Typography>}
+              )) : (!hardcodedSubMarked && !subtitleIgnored ? <Typography variant="body2" color="text.secondary">暂无</Typography> : null)}
+              {!hardcodedSubMarked && !subtitleIgnored && !isNonStandardLibrary && (
+                <Chip
+                  clickable
+                  size="small"
+                  variant="outlined"
+                  disabled={subtitleBusy}
+                  label={subtitleTracks.some(t => t.source === 'managed') ? '自带字幕（移除外挂）' : '标记自带字幕'}
+                  onClick={() => void handleToggleHardcodedSubtitle(true)}
+                  sx={{ borderStyle: 'dashed', color: 'text.secondary', '&:hover': { color: 'primary.main', borderColor: 'primary.main' } }}
+                />
+              )}
             </Stack>
           </Box>
           {movie.numberRecognition && (

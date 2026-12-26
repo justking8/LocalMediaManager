@@ -550,15 +550,199 @@ public sealed class DataSafetyService(string databasePath, string configDatabase
         } catch { return false; }
     }
 
-    private Task<string> ResolveBackupRootAsync(CancellationToken token) => ResolveBackupRootAsync(databasePath, token);
+    internal sealed record BackupDirectoryCopySummary(int CopiedFiles, int SkippedExistingFiles, long CopiedBytes, long OldBackupBytes);
 
-    private static async Task<string> ResolveBackupRootAsync(string databasePath, CancellationToken token)
+    internal static string ResolveDefaultBackupRoot(string databasePath)
     {
         string defaultRoot = Path.Combine(Path.GetDirectoryName(databasePath) ?? AppContext.BaseDirectory, "backups");
-        string? runtimeRoot = Environment.GetEnvironmentVariable("LMM_BACKUP_ROOT");
-        if (!string.IsNullOrWhiteSpace(runtimeRoot))
-            return Path.GetFullPath(runtimeRoot.Trim());
-        if (!File.Exists(databasePath)) return defaultRoot;
+        string? runtimeRoot = Environment.GetEnvironmentVariable("LMM_BACKUP_ROOT")?.Trim();
+        if (!string.IsNullOrWhiteSpace(runtimeRoot)
+            && !string.Equals(runtimeRoot.TrimEnd('/', '\\'), "/backup-storage", StringComparison.OrdinalIgnoreCase))
+            return Path.GetFullPath(runtimeRoot);
+        return defaultRoot;
+    }
+
+    private static bool DirectoryContainsZipBackup(string directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory)) return false;
+        try
+        {
+            return new DirectoryInfo(directory)
+                .EnumerateFiles("*.zip", SearchOption.TopDirectoryOnly)
+                .Any(f => (f.Attributes & FileAttributes.ReparsePoint) == 0 && f.LinkTarget is null);
+        }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// Dynamically collect the real old backup directories to migrate .zip files from without
+    /// hardcoding user-specific paths:
+    /// 1) Check primary sources first (previously configured backupDirectory + active resolved root).
+    /// 2) If primary sources contain zero .zip archives (for example, an earlier version saved an
+    ///    empty custom directory while actual backups remained in the runtime/default backup root),
+    ///    also check fallback runtime/default backup roots so historical backups are migrated cleanly.
+    /// </summary>
+    internal static IReadOnlyList<string> CollectCandidateBackupSources(
+        string databasePath,
+        string? configuredPreviousRoot,
+        string? resolvedCurrentRoot,
+        string targetRoot)
+    {
+        string normalizedTarget = Path.GetFullPath(targetRoot.Trim())
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        var primary = new List<string>();
+        void AddCandidate(List<string> bucket, string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            try
+            {
+                string full = Path.GetFullPath(raw.Trim())
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (string.Equals(full, normalizedTarget, StringComparison.OrdinalIgnoreCase)) return;
+                if (!bucket.Contains(full, StringComparer.OrdinalIgnoreCase))
+                    bucket.Add(full);
+            }
+            catch { }
+        }
+
+        AddCandidate(primary, configuredPreviousRoot);
+        AddCandidate(primary, resolvedCurrentRoot);
+        if (primary.Count == 0)
+            AddCandidate(primary, ResolveDefaultBackupRoot(databasePath));
+
+        List<string> primaryWithZips = primary.Where(DirectoryContainsZipBackup).ToList();
+        if (primaryWithZips.Count > 0)
+            return primaryWithZips;
+
+        // Primary sources had no .zip files: inspect environment/default fallback backup folders
+        // (supports Windows/Portable/Docker/fnOS layouts without hardcoding any user path).
+        var fallbacks = new List<string>();
+        string? runtimeRoot = Environment.GetEnvironmentVariable("LMM_BACKUP_ROOT")?.Trim();
+        AddCandidate(fallbacks, runtimeRoot);
+        AddCandidate(fallbacks, ResolveDefaultBackupRoot(databasePath));
+        string dbDir = Path.GetDirectoryName(databasePath) ?? AppContext.BaseDirectory;
+        AddCandidate(fallbacks, Path.Combine(dbDir, "backups"));
+        string? dataParent = Path.GetDirectoryName(dbDir);
+        if (!string.IsNullOrWhiteSpace(dataParent))
+            AddCandidate(fallbacks, Path.Combine(dataParent, "backups"));
+        string? dataRootEnv = Environment.GetEnvironmentVariable("LMM_DATA_ROOT")?.Trim();
+        if (!string.IsNullOrWhiteSpace(dataRootEnv))
+        {
+            AddCandidate(fallbacks, Path.Combine(dataRootEnv, "backups"));
+            AddCandidate(fallbacks, Path.Combine(dataRootEnv, "data", "backups"));
+        }
+
+        List<string> fallbacksWithZips = fallbacks
+            .Where(d => !primary.Contains(d, StringComparer.OrdinalIgnoreCase) && DirectoryContainsZipBackup(d))
+            .ToList();
+        return fallbacksWithZips.Count > 0 ? fallbacksWithZips : primary;
+    }
+
+    internal static async Task<BackupDirectoryCopySummary> CopyExistingBackupsFromSourcesAsync(
+        IReadOnlyList<string> sourceRoots,
+        string targetRoot,
+        CancellationToken token = default)
+    {
+        if (sourceRoots.Count == 0 || string.IsNullOrWhiteSpace(targetRoot))
+            return new(0, 0, 0, 0);
+
+        int copiedFiles = 0;
+        int skippedExisting = 0;
+        long copiedBytes = 0;
+        long oldBackupBytes = 0;
+        foreach (string src in sourceRoots.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            BackupDirectoryCopySummary part = await CopyExistingBackupsAsync(src, targetRoot, token).ConfigureAwait(false);
+            copiedFiles += part.CopiedFiles;
+            skippedExisting += part.SkippedExistingFiles;
+            copiedBytes += part.CopiedBytes;
+            oldBackupBytes += part.OldBackupBytes;
+        }
+        return new(copiedFiles, skippedExisting, copiedBytes, oldBackupBytes);
+    }
+
+    internal static async Task<BackupDirectoryCopySummary> CopyExistingBackupsAsync(
+        string sourceRoot,
+        string targetRoot,
+        CancellationToken token = default)
+    {
+        if (string.IsNullOrWhiteSpace(sourceRoot) || string.IsNullOrWhiteSpace(targetRoot))
+            return new(0, 0, 0, 0);
+
+        string normalizedSource = Path.GetFullPath(sourceRoot.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string normalizedTarget = Path.GetFullPath(targetRoot.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (string.Equals(normalizedSource, normalizedTarget, StringComparison.OrdinalIgnoreCase))
+            return new(0, 0, 0, 0);
+        if (!Directory.Exists(normalizedSource))
+            return new(0, 0, 0, 0);
+
+        Directory.CreateDirectory(normalizedTarget);
+        var created = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int copiedFiles = 0;
+        int skippedExisting = 0;
+        long copiedBytes = 0;
+        try
+        {
+            List<FileInfo> archives = new DirectoryInfo(normalizedSource)
+                .EnumerateFiles("*.zip", SearchOption.TopDirectoryOnly)
+                .Where(f => (f.Attributes & FileAttributes.ReparsePoint) == 0 && f.LinkTarget is null)
+                .OrderBy(f => f.LastWriteTimeUtc)
+                .ToList();
+            long oldBackupBytes = archives.Sum(a => a.Length);
+            foreach (FileInfo archive in archives)
+            {
+                token.ThrowIfCancellationRequested();
+                string destPath = Path.Combine(normalizedTarget, archive.Name);
+                if (File.Exists(destPath))
+                {
+                    if (await MediaStorageMigrationService.FilesEqualStreamAsync(archive.FullName, destPath, null, token))
+                    {
+                        skippedExisting++;
+                        continue;
+                    }
+                    string stem = Path.GetFileNameWithoutExtension(archive.Name);
+                    string ext = Path.GetExtension(archive.Name);
+                    int suffix = 1;
+                    do
+                    {
+                        destPath = Path.Combine(normalizedTarget, $"{stem}-migrated-{suffix}{ext}");
+                        suffix++;
+                    }
+                    while (File.Exists(destPath));
+                }
+
+                bool copied = await MediaStorageMigrationService.CopyStreamVerifiedAsync(
+                    archive.FullName,
+                    destPath,
+                    created,
+                    delta => copiedBytes += delta,
+                    yieldHook: null,
+                    token);
+                if (copied) copiedFiles++;
+            }
+            return new(copiedFiles, skippedExisting, copiedBytes, oldBackupBytes);
+        }
+        catch
+        {
+            MediaStorageMigrationService.CleanupCreatedFiles(created);
+            throw;
+        }
+    }
+
+    private Task<string> ResolveBackupRootAsync(CancellationToken token) => ResolveBackupRootAsync(databasePath, token);
+
+    internal static async Task<string> ResolveBackupRootAsync(string databasePath, CancellationToken token)
+    {
+        string defaultRoot = Path.Combine(Path.GetDirectoryName(databasePath) ?? AppContext.BaseDirectory, "backups");
+        string? runtimeRoot = Environment.GetEnvironmentVariable("LMM_BACKUP_ROOT")?.Trim();
+        string fallbackRoot = !string.IsNullOrWhiteSpace(runtimeRoot)
+            && !string.Equals(runtimeRoot.TrimEnd('/', '\\'), "/backup-storage", StringComparison.OrdinalIgnoreCase)
+            ? Path.GetFullPath(runtimeRoot)
+            : defaultRoot;
+
+        if (!File.Exists(databasePath))
+            return !string.IsNullOrWhiteSpace(runtimeRoot) ? Path.GetFullPath(runtimeRoot) : defaultRoot;
         try
         {
             await using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
@@ -571,15 +755,27 @@ public sealed class DataSafetyService(string databasePath, string configDatabase
             command.CommandText = "SELECT ValueJson FROM AppSettings WHERE Key='dataBackup.backupDirectory'";
             string? raw = Convert.ToString(await command.ExecuteScalarAsync(token));
             string configured = JsonSerializer.Deserialize<string>(raw ?? "\"\"") ?? "";
-            if (string.IsNullOrWhiteSpace(configured)) return defaultRoot;
+            if (string.IsNullOrWhiteSpace(configured))
+                return fallbackRoot;
+
             string path = Path.GetFullPath(configured.Trim());
             if (File.Exists(path)) throw new InvalidDataException("已保存的备份目录指向文件，请先修正设置。");
+            if (Directory.Exists(path))
+                return path;
+            string? parent = Path.GetDirectoryName(path);
+            if (!string.IsNullOrWhiteSpace(parent) && Directory.Exists(parent)
+                && !path.Replace('\\', '/').StartsWith("/media-roots/", StringComparison.OrdinalIgnoreCase))
+                return path;
+            // In fnOS managed containers where /media-roots/* may be temporarily unmounted while /backup-storage is mounted,
+            // fall back cleanly to the mounted runtime root.
+            if (!string.IsNullOrWhiteSpace(runtimeRoot) && Directory.Exists(runtimeRoot))
+                return Path.GetFullPath(runtimeRoot);
             return path;
         }
         catch (InvalidDataException) { throw; }
         catch (Exception error) when (error is JsonException or SqliteException or IOException or UnauthorizedAccessException or ArgumentException)
         {
-            return defaultRoot;
+            return fallbackRoot;
         }
     }
 

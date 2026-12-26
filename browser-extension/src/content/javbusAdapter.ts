@@ -1,14 +1,20 @@
 /**
- * JavBus site adapter (official + arbitrary custom mirrors).
- * Displays clean "已入库" (with rating & optional 中字/无码/4K tags) and "已删" badges,
- * supports configurable subtle dim/grayscale or hide filters, detail-page status banner
- * with 1-click "记入已删记录", and a collapsible bottom-right control bar.
+ * Unified site content script powered by siteTagEngine (JavBus + LTX).
+ * Displays clean "已入库" (with optional wash-upgrade edition/resolution/subtitle micro-tags)
+ * and "已删除" badges, cinema dark scrim & hide filters, and detail-page "+ 记入已删除".
  */
 
-import { extractCodeFromHref, extractCodeFromText } from '../shared/codeExtractor'
-import { isJavBusDomain } from '../shared/siteConfig'
 import { CONFIG_STORAGE_KEY, isApiOnlyServerUrl } from '../shared/storage'
 import type { CodeCheckItem, CodeCheckResponse, ExtensionConfig } from '../shared/types'
+import {
+  buildOwnedEditionBadges,
+  detectSiteAdapter,
+  formatRatingBadgeText,
+  resolveCardDisplayStatus,
+  type CardDisplayStatus,
+  type DetailPageInfo,
+  type SiteAdapter,
+} from './siteTagEngine'
 
 interface CheckCodesReply {
   ok: boolean
@@ -27,9 +33,14 @@ const DETAIL_BANNER_ID = 'lmm-ext-detail-banner'
 const FLOATING_BAR_ID = 'lmm-ext-floating-bar'
 
 let currentConfig: ExtensionConfig | null = null
+let activeAdapter: SiteAdapter | null = null
 let active = false
 let observer: MutationObserver | null = null
 let scanTimer: number | null = null
+let scanPendingSince = 0
+let lastHref = ''
+const SCAN_DEBOUNCE_MS = 70
+const SCAN_MAX_WAIT_MS = 200
 const statusByCode = new Map<string, CodeCheckItem>()
 let lastStats = { owned: 0, deleted: 0, notOwned: 0, total: 0 }
 
@@ -80,55 +91,17 @@ function sendRuntime<T>(message: Record<string, unknown>): Promise<T> {
   })
 }
 
-function hasJavBusDomSignature(): boolean {
-  const title = (document.title || '').toLowerCase()
-  const hasWaterfall = Boolean(document.querySelector('#waterfall a.movie-box, a.movie-box .photo-frame'))
-  const hasDetail = Boolean(document.querySelector('.row.movie .info, .movie .info span[style*="color:#CC0000"]'))
-  if (!hasWaterfall && !hasDetail) return false
-  if (title.includes('javbus')) return true
-  const keywords = document.querySelector('meta[name="keywords"]')?.getAttribute('content') || ''
-  if (/javbus/i.test(keywords)) return true
-  return false
-}
-
-function shouldActivateOnPage(cfg: ExtensionConfig): boolean {
-  if (isJavBusDomain(window.location.hostname, cfg.javbusDomains)) return true
-  return hasJavBusDomSignature()
+function resolveAdapter(cfg: ExtensionConfig): SiteAdapter | null {
+  return detectSiteAdapter(cfg)
 }
 
 function applyRootDisplayAttrs(cfg: ExtensionConfig) {
   const root = document.documentElement
+  if (activeAdapter) root.setAttribute('data-lmm-site', activeAdapter.id)
   root.setAttribute('data-lmm-visual-mode', cfg.cardVisualMode)
   root.setAttribute('data-lmm-hide-owned', cfg.hideOwned ? '1' : '0')
   root.setAttribute('data-lmm-hide-deleted', cfg.hideDeleted ? '1' : '0')
   root.setAttribute('data-lmm-show-editions', cfg.showEditionBadges ? '1' : '0')
-}
-
-function extractCardCode(card: HTMLElement): string {
-  const anchor = card.matches('a.movie-box') ? card : card.querySelector<HTMLAnchorElement>('a.movie-box')
-  const dateTags = card.querySelectorAll('date')
-  if (dateTags.length > 0) {
-    const first = extractCodeFromText(dateTags[0].textContent)
-    if (first) return first
-  }
-  if (anchor?.getAttribute('href')) {
-    const fromHref = extractCodeFromHref(anchor.getAttribute('href'))
-    if (fromHref) return fromHref
-  }
-  const titleEl = card.querySelector('.photo-info span')
-  if (titleEl?.textContent) {
-    const fromTitle = extractCodeFromText(titleEl.textContent)
-    if (fromTitle) return fromTitle
-  }
-  return ''
-}
-
-function findMovieCards(): HTMLElement[] {
-  const waterfallItems = Array.from(document.querySelectorAll<HTMLElement>('#waterfall .item'))
-  if (waterfallItems.length > 0) {
-    return waterfallItems.filter(el => Boolean(el.querySelector('a.movie-box')))
-  }
-  return Array.from(document.querySelectorAll<HTMLElement>('a.movie-box'))
 }
 
 function formatDeletedTooltip(item: CodeCheckItem): string {
@@ -140,40 +113,73 @@ function formatDeletedTooltip(item: CodeCheckItem): string {
   return parts.join(' · ')
 }
 
-function formatOwnedTooltip(code: string, item: CodeCheckItem, apiOnly: boolean): string {
-  const parts: string[] = [apiOnly ? `已在 LMM 入库：${code}（当前连桌面端 API，请在桌面端查看）` : `在 LMM 中打开：${code}`]
+function formatOwnedTooltip(code: string, item: CodeCheckItem, apiOnly: boolean, displayStatus: CardDisplayStatus = 'owned'): string {
+  const lead = displayStatus === 'upgrade'
+    ? (apiOnly ? `LMM 库内当前为有码，本站有破解版可替换：${code}` : `LMM 库内当前为有码，本站有破解版可替换（点此在 LMM 查看：${code}）`)
+    : (apiOnly ? `已在 LMM 入库：${code}（当前连桌面端 API，请在桌面端查看）` : `在 LMM 中打开：${code}`)
+  const parts: string[] = [lead]
   if (item.rating && item.rating > 0) parts.push(`评分 ${item.rating}★`)
-  const flags = [item.hasSubtitle ? '中字' : '', item.isUncensored ? '无码' : '', item.is4k ? '4K' : ''].filter(Boolean)
-  if (flags.length > 0) parts.push(flags.join('/'))
+  const badges = buildOwnedEditionBadges(item).map(b => b.text)
+  if (badges.length > 0) parts.push(badges.join('/'))
   if (item.title) parts.push(item.title)
   return parts.join(' · ')
 }
 
-function renderCardOverlay(card: HTMLElement, code: string, item: CodeCheckItem) {
-  card.setAttribute(CARD_ATTR, code)
-  card.setAttribute(STATUS_ATTR, item.status)
+function createEditionBadgesEl(item: CodeCheckItem): HTMLElement | null {
+  const tokens = buildOwnedEditionBadges(item)
+  if (tokens.length === 0) return null
+  const wrap = document.createElement('span')
+  wrap.className = 'lmm-ext-editions'
+  for (const token of tokens) {
+    const tag = document.createElement('span')
+    tag.className = `lmm-ext-mini-tag lmm-ext-tag-${token.kind}`
+    tag.textContent = token.text
+    wrap.appendChild(tag)
+  }
+  return wrap
+}
 
-  const frame = card.querySelector<HTMLElement>('.photo-frame') || card
+function renderCardOverlay(adapter: SiteAdapter, card: HTMLElement, code: string, item: CodeCheckItem) {
+  const displayStatus = resolveCardDisplayStatus(adapter.id, item)
+  const frame = adapter.findCardFrame(card)
+  const existingBar = frame.querySelector('.lmm-ext-badge-bar')
+  if (
+    card.getAttribute(CARD_ATTR) === code
+    && card.getAttribute(STATUS_ATTR) === displayStatus
+    && frame.getAttribute('data-lmm-frame') === '1'
+    && (displayStatus === 'not_owned' ? !existingBar : Boolean(existingBar))
+  ) {
+    return
+  }
+
+  card.setAttribute(CARD_ATTR, code)
+  card.setAttribute(STATUS_ATTR, displayStatus)
+
+  frame.setAttribute('data-lmm-frame', '1')
+  frame.classList.add('lmm-ext-card-frame')
   if (getComputedStyle(frame).position === 'static') {
     frame.style.position = 'relative'
   }
 
-  frame.querySelector('.lmm-ext-badge-bar')?.remove()
-  if (item.status === 'not_owned') return
+  existingBar?.remove()
+  if (displayStatus === 'not_owned') return
 
   const bar = document.createElement('div')
   bar.className = 'lmm-ext-badge-bar'
   const apiOnly = isApiOnlyServerUrl(currentConfig?.serverUrl)
 
-  if (item.status === 'owned') {
+  if (displayStatus === 'owned' || displayStatus === 'upgrade') {
+    const editionsEl = createEditionBadgesEl(item)
+
+    const isUpgrade = displayStatus === 'upgrade'
     const badge = document.createElement(apiOnly ? 'span' : 'button')
     if (badge instanceof HTMLButtonElement) badge.type = 'button'
-    badge.className = 'lmm-ext-pill lmm-ext-pill-owned'
+    badge.className = isUpgrade ? 'lmm-ext-pill lmm-ext-pill-upgrade' : 'lmm-ext-pill lmm-ext-pill-owned'
     const dot = document.createElement('span')
-    dot.className = 'lmm-ext-dot lmm-ext-dot-owned'
+    dot.className = isUpgrade ? 'lmm-ext-dot lmm-ext-dot-upgrade' : 'lmm-ext-dot lmm-ext-dot-owned'
     badge.appendChild(dot)
-    badge.appendChild(document.createTextNode('已入库'))
-    badge.title = formatOwnedTooltip(code, item, apiOnly)
+    badge.appendChild(document.createTextNode(isUpgrade ? '可替换' : '已入库'))
+    badge.title = formatOwnedTooltip(code, item, apiOnly, displayStatus)
     if (!apiOnly) {
       badge.addEventListener('click', (event) => {
         event.preventDefault()
@@ -181,8 +187,26 @@ function renderCardOverlay(card: HTMLElement, code: string, item: CodeCheckItem)
         void sendRuntime({ type: 'OPEN_LMM_MOVIE', movieId: item.movieId, code })
       })
     }
-    bar.appendChild(badge)
-  } else if (item.status === 'deleted') {
+    if (adapter.id === 'ltx') {
+      // Bottom-left anchor on LTX: primary status pill hugs left corner, edition micro-tags follow to the right
+      bar.appendChild(badge)
+      if (editionsEl) bar.appendChild(editionsEl)
+    } else {
+      if (editionsEl) bar.appendChild(editionsEl)
+      bar.appendChild(badge)
+    }
+  } else if (displayStatus === 'deleted') {
+    const ratingText = formatRatingBadgeText(item.lastRating)
+    let ratingWrap: HTMLElement | null = null
+    if (ratingText) {
+      ratingWrap = document.createElement('span')
+      ratingWrap.className = 'lmm-ext-editions'
+      const tag = document.createElement('span')
+      tag.className = 'lmm-ext-mini-tag lmm-ext-tag-rating'
+      tag.textContent = ratingText
+      ratingWrap.appendChild(tag)
+    }
+
     const badge = document.createElement('span')
     badge.className = 'lmm-ext-pill lmm-ext-pill-deleted'
     const dot = document.createElement('span')
@@ -190,66 +214,66 @@ function renderCardOverlay(card: HTMLElement, code: string, item: CodeCheckItem)
     badge.appendChild(dot)
     badge.appendChild(document.createTextNode('已删除'))
     badge.title = formatDeletedTooltip(item)
-    bar.appendChild(badge)
+
+    if (adapter.id === 'ltx') {
+      bar.appendChild(badge)
+      if (ratingWrap) bar.appendChild(ratingWrap)
+    } else {
+      if (ratingWrap) bar.appendChild(ratingWrap)
+      bar.appendChild(badge)
+    }
   }
 
   frame.appendChild(bar)
 }
 
-interface DetailPageInfo {
-  code: string
-  title: string
-  actors: string
-  coverHost: HTMLElement
-  coverMediaEl: HTMLElement | null
-}
-
-function extractDetailPageInfo(): DetailPageInfo | null {
-  const infoBox = document.querySelector<HTMLElement>('.row.movie .info, .movie .info')
-  if (!infoBox) return null
-
-  let code = ''
-  const codeSpan = infoBox.querySelector<HTMLElement>('span[style*="CC0000" i], p:first-child span:nth-of-type(2)')
-  if (codeSpan?.textContent) {
-    code = extractCodeFromText(codeSpan.textContent)
-  }
-  if (!code) {
-    code = extractCodeFromHref(window.location.href)
-  }
-  if (!code) return null
-
-  const titleEl = document.querySelector<HTMLElement>('h3, .container h3')
-  const title = (titleEl?.textContent || '').replace(code, '').trim().slice(0, 120)
-  const actorEls = Array.from(infoBox.querySelectorAll<HTMLElement>('.genre a[href*="/star/"], .star-name a'))
-  const actors = [...new Set(actorEls.map(el => (el.textContent || '').trim()).filter(Boolean))].slice(0, 4).join('、')
-
-  const screencap = document.querySelector<HTMLElement>('.row.movie .screencap, .movie .screencap')
-  const bigImage = document.querySelector<HTMLElement>('.row.movie .bigImage, .movie .bigImage')
-  const coverImg = document.querySelector<HTMLElement>('.row.movie .screencap img, .movie .screencap img, .row.movie .bigImage img')
-  const coverHost = screencap ?? bigImage?.parentElement ?? infoBox
-  const coverMediaEl = coverImg ?? bigImage
-
-  return { code, title, actors, coverHost, coverMediaEl }
-}
-
 let detailResizeHandler: (() => void) | null = null
 
+function measureLtxDetailBottomRightObstruction(host: HTMLElement, banner: HTMLElement, hRect: DOMRect, mRect: DOMRect): number {
+  let maxRightOccupied = 0
+  const searchRoot = host.parentElement && host.parentElement !== document.body ? host.parentElement : host
+  for (const el of Array.from(searchRoot.querySelectorAll<HTMLElement>('.score, .ssr-score, .score-pill, [class*="score" i], [class*="rating" i], span, div, button'))) {
+    if (el === banner || banner.contains(el) || el.contains(banner) || el === host) continue
+    if (el.tagName === 'IMG' || el.tagName === 'A') continue
+    const style = getComputedStyle(el)
+    if (style.position !== 'absolute' && style.position !== 'fixed') continue
+    const r = el.getBoundingClientRect()
+    if (r.width < 24 || r.width > 220 || r.height < 14 || r.height > 48) continue
+    const nearBottom = Math.abs(mRect.bottom - r.bottom) <= 28
+    const nearRight = Math.abs(mRect.right - r.right) <= 28
+    if (!nearBottom || !nearRight) continue
+    const occupiedFromHostRight = Math.round(hRect.right - r.left) + 8
+    if (occupiedFromHostRight > maxRightOccupied) maxRightOccupied = occupiedFromHostRight
+  }
+  return maxRightOccupied
+}
+
 function alignDetailOverlay(banner: HTMLElement, host: HTMLElement, mediaEl: HTMLElement | null) {
+  const isLtx = activeAdapter?.id === 'ltx'
+  banner.style.left = 'auto'
   if (!mediaEl || mediaEl === host) {
-    banner.style.right = '8px'
+    banner.style.right = isLtx ? '104px' : '8px'
     banner.style.bottom = '8px'
     return
   }
   const hRect = host.getBoundingClientRect()
   const mRect = mediaEl.getBoundingClientRect()
   if (mRect.width <= 0 || mRect.height <= 0) {
-    banner.style.right = '8px'
+    banner.style.right = isLtx ? '104px' : '8px'
     banner.style.bottom = '8px'
     return
   }
-  const rightInset = Math.max(8, Math.round(hRect.right - mRect.right) + 8)
+  const baseRightInset = Math.max(8, Math.round(hRect.right - mRect.right) + 8)
   const bottomInset = Math.max(8, Math.round(hRect.bottom - mRect.bottom) + 8)
-  banner.style.right = `${rightInset}px`
+  if (isLtx) {
+    const occupied = measureLtxDetailBottomRightObstruction(host, banner, hRect, mRect)
+    const rightInset = occupied > baseRightInset ? occupied : baseRightInset
+    banner.style.right = `${rightInset}px`
+    banner.style.maxWidth = `calc(100% - ${rightInset + 8}px)`
+  } else {
+    banner.style.right = `${baseRightInset}px`
+    banner.style.maxWidth = 'calc(100% - 16px)'
+  }
   banner.style.bottom = `${bottomInset}px`
 }
 
@@ -265,24 +289,26 @@ function renderDetailBanner(detail: DetailPageInfo, item: CodeCheckItem, noteExp
     host.style.position = 'relative'
   }
 
+  const detailDisplayStatus = resolveCardDisplayStatus(activeAdapter?.id ?? 'javbus', item)
   const banner = document.createElement('div')
   banner.id = DETAIL_BANNER_ID
-  banner.className = `lmm-ext-s3-overlay lmm-ext-detail-${item.status}`
+  banner.className = `lmm-ext-s3-overlay lmm-ext-detail-${detailDisplayStatus}`
   banner.addEventListener('click', (e) => e.stopPropagation())
 
-  if (item.status === 'owned') {
+  if (detailDisplayStatus === 'owned' || detailDisplayStatus === 'upgrade') {
+    const isUpgrade = detailDisplayStatus === 'upgrade'
     const apiOnly = isApiOnlyServerUrl(currentConfig?.serverUrl)
     const pill = document.createElement(apiOnly ? 'span' : 'button')
     if (pill instanceof HTMLButtonElement) pill.type = 'button'
     pill.className = 'lmm-ext-s3-pill'
-    pill.title = formatOwnedTooltip(detail.code, item, apiOnly)
+    pill.title = formatOwnedTooltip(detail.code, item, apiOnly, detailDisplayStatus)
 
     const dot = document.createElement('span')
-    dot.className = 'lmm-ext-dot lmm-ext-dot-owned'
+    dot.className = isUpgrade ? 'lmm-ext-dot lmm-ext-dot-upgrade' : 'lmm-ext-dot lmm-ext-dot-owned'
     pill.appendChild(dot)
-    pill.appendChild(document.createTextNode('已入库'))
+    pill.appendChild(document.createTextNode(isUpgrade ? '可替换' : '已入库'))
 
-    const flags = [item.hasSubtitle ? '中字' : '', item.isUncensored ? '无码' : '', item.is4k ? '4K' : ''].filter(Boolean)
+    const flags = buildOwnedEditionBadges(item).map(b => b.text)
     const meta = document.createElement('span')
     meta.className = 'lmm-ext-s3-meta'
     if (apiOnly) {
@@ -420,6 +446,9 @@ function renderDetailBanner(detail: DetailPageInfo, item: CodeCheckItem, noteExp
   host.appendChild(banner)
   const syncPos = () => alignDetailOverlay(banner, host, detail.coverMediaEl)
   syncPos()
+  if (activeAdapter?.id === 'ltx') {
+    window.setTimeout(syncPos, 280)
+  }
   if (detail.coverMediaEl instanceof HTMLImageElement && !detail.coverMediaEl.complete) {
     detail.coverMediaEl.addEventListener('load', syncPos, { once: true })
   }
@@ -432,7 +461,7 @@ function renderFloatingBar(errorMessage?: string) {
     document.getElementById(FLOATING_BAR_ID)?.remove()
     return
   }
-  const cards = findMovieCards()
+  const cards = activeAdapter ? activeAdapter.findCards() : []
   if (cards.length === 0 && !errorMessage) {
     document.getElementById(FLOATING_BAR_ID)?.remove()
     return
@@ -522,16 +551,17 @@ async function updateDisplayPatch(patch: Partial<ExtensionConfig>) {
 }
 
 async function scanPage(bypassCache = false) {
-  if (!currentConfig || !active) return
+  if (!currentConfig || !active || !activeAdapter) return
+  const adapter = activeAdapter
   applyRootDisplayAttrs(currentConfig)
 
-  const cards = findMovieCards()
-  const detail = extractDetailPageInfo()
+  const cards = adapter.findCards()
+  const detail = adapter.extractDetailPage()
 
   const cardPairs: Array<{ el: HTMLElement; code: string }> = []
   const codes = new Set<string>()
   for (const card of cards) {
-    const code = extractCardCode(card)
+    const code = adapter.extractCardCode(card)
     if (!code) continue
     cardPairs.push({ el: card, code })
     codes.add(code)
@@ -545,10 +575,43 @@ async function scanPage(bypassCache = false) {
     return
   }
 
+  const paintAll = () => {
+    let owned = 0
+    let deleted = 0
+    let notOwned = 0
+    for (const { el, code } of cardPairs) {
+      const item = statusByCode.get(code.toUpperCase())
+      if (!item) continue
+      renderCardOverlay(adapter, el, code, item)
+      if (item.status === 'owned') owned++
+      else if (item.status === 'deleted') deleted++
+      else notOwned++
+    }
+    lastStats = { owned, deleted, notOwned, total: cardPairs.length }
+    if (detail) {
+      const detailItem = statusByCode.get(detail.code.toUpperCase())
+      if (detailItem) renderDetailBanner(detail, detailItem)
+    }
+  }
+
+  // Paint any already-cached cards synchronously (0ms) so Vue hydration / re-renders never flash untagged
+  if (!bypassCache && statusByCode.size > 0) {
+    paintAll()
+  }
+
+  const codesToQuery = bypassCache
+    ? [...codes]
+    : [...codes].filter(c => !statusByCode.has(c.toUpperCase()))
+
+  if (codesToQuery.length === 0) {
+    renderFloatingBar()
+    return
+  }
+
   try {
     const reply = await sendRuntime<CheckCodesReply>({
       type: 'CHECK_CODES',
-      codes: [...codes],
+      codes: codesToQuery,
       bypassCache,
     })
     if (!reply?.ok || !reply.result) {
@@ -559,32 +622,15 @@ async function scanPage(bypassCache = false) {
       statusByCode.set(item.inputCode.toUpperCase(), item)
       if (item.normalizedCode) statusByCode.set(item.normalizedCode.toUpperCase(), item)
     }
-
-    let owned = 0
-    let deleted = 0
-    let notOwned = 0
-    for (const { el, code } of cardPairs) {
-      const item = statusByCode.get(code.toUpperCase()) ?? {
-        inputCode: code,
-        normalizedCode: code,
-        status: 'not_owned' as const,
+    // Fill any unreturned inputs with explicit not_owned so subsequent mutations won't re-query them
+    for (const code of codesToQuery) {
+      const key = code.toUpperCase()
+      if (!statusByCode.has(key)) {
+        statusByCode.set(key, { inputCode: code, normalizedCode: code, status: 'not_owned' })
       }
-      renderCardOverlay(el, code, item)
-      if (item.status === 'owned') owned++
-      else if (item.status === 'deleted') deleted++
-      else notOwned++
-    }
-    lastStats = { owned, deleted, notOwned, total: cardPairs.length }
-
-    if (detail) {
-      const detailItem = statusByCode.get(detail.code.toUpperCase()) ?? {
-        inputCode: detail.code,
-        normalizedCode: detail.code,
-        status: 'not_owned' as const,
-      }
-      renderDetailBanner(detail, detailItem)
     }
 
+    paintAll()
     renderFloatingBar()
   } catch (err) {
     renderFloatingBar(err instanceof Error ? err.message : '连接异常')
@@ -592,30 +638,60 @@ async function scanPage(bypassCache = false) {
 }
 
 function scheduleScan() {
+  const now = Date.now()
+  if (scanPendingSince === 0) scanPendingSince = now
+  const elapsed = now - scanPendingSince
+  const delay = elapsed >= SCAN_MAX_WAIT_MS ? 0 : Math.min(SCAN_DEBOUNCE_MS, SCAN_MAX_WAIT_MS - elapsed)
   if (scanTimer !== null) window.clearTimeout(scanTimer)
   scanTimer = window.setTimeout(() => {
     scanTimer = null
+    scanPendingSince = 0
     void scanPage(false)
-  }, 260)
+  }, delay)
 }
 
 function startObserver() {
   if (observer) return
+  lastHref = window.location.href
+  window.addEventListener('popstate', () => {
+    lastHref = window.location.href
+    scheduleScan()
+  })
   observer = new MutationObserver((mutations) => {
+    if (window.location.href !== lastHref) {
+      lastHref = window.location.href
+      scheduleScan()
+      return
+    }
+    const adapter = activeAdapter
+    if (!adapter) return
     for (const m of mutations) {
+      if (m.type === 'attributes') {
+        const target = m.target
+        if (target instanceof HTMLElement && adapter.isRelevantMutationNode(target)) {
+          scheduleScan()
+          return
+        }
+        continue
+      }
       for (const node of Array.from(m.addedNodes)) {
         if (!(node instanceof HTMLElement)) continue
         if (node.id === FLOATING_BAR_ID || node.id === DETAIL_BANNER_ID || node.classList.contains('lmm-ext-badge-bar')) {
           continue
         }
-        if (node.matches?.('.item, a.movie-box') || node.querySelector?.('a.movie-box')) {
+        if (adapter.isRelevantMutationNode(node)) {
           scheduleScan()
           return
         }
       }
     }
   })
-  observer.observe(document.body, { childList: true, subtree: true })
+  observer.observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['href', 'data-code'],
+  })
 }
 
 async function init(forceRescan = false) {
@@ -623,7 +699,9 @@ async function init(forceRescan = false) {
     const reply = await sendRuntime<GetConfigReply>({ type: 'GET_CONFIG' })
     if (!reply?.ok || !reply.config) return
     currentConfig = reply.config
-    if (!shouldActivateOnPage(currentConfig)) return
+    const matched = resolveAdapter(currentConfig)
+    if (!matched) return
+    activeAdapter = matched
     active = true
     applyRootDisplayAttrs(currentConfig)
     startObserver()
@@ -639,13 +717,15 @@ chrome.storage?.onChanged?.addListener((changes, area) => {
   if (!next) return
   const serverChanged = currentConfig?.serverUrl !== next.serverUrl || currentConfig?.token !== next.token
   currentConfig = next
-  if (!active && shouldActivateOnPage(next)) {
+  if (!active) {
+    const matched = resolveAdapter(next)
+    if (!matched) return
+    activeAdapter = matched
     active = true
     startObserver()
     void scanPage(true)
     return
   }
-  if (!active) return
   applyRootDisplayAttrs(next)
   renderFloatingBar()
   if (serverChanged) {

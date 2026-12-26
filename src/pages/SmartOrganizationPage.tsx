@@ -6,6 +6,8 @@ import DeleteSweepRoundedIcon from '@mui/icons-material/DeleteSweepRounded'
 import DescriptionRoundedIcon from '@mui/icons-material/DescriptionRounded'
 import ExpandMoreRoundedIcon from '@mui/icons-material/ExpandMoreRounded'
 import FolderOffRoundedIcon from '@mui/icons-material/FolderOffRounded'
+import FolderRoundedIcon from '@mui/icons-material/FolderRounded'
+import SubtitlesRoundedIcon from '@mui/icons-material/SubtitlesRounded'
 import SyncRoundedIcon from '@mui/icons-material/SyncRounded'
 import TravelExploreRoundedIcon from '@mui/icons-material/TravelExploreRounded'
 import { Alert, Box, Button, Card, CardActionArea, CardContent, Checkbox, Chip, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, LinearProgress, Menu, MenuItem, Pagination, Paper, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Tooltip, Typography } from '@mui/material'
@@ -31,6 +33,7 @@ type OrganizationViewCategoryKey = SmartOrganizationCategoryKey | 'orphans'
 type OrganizationViewCategory = { key: OrganizationViewCategoryKey; label: string; count: number; stale?: boolean }
 type MetadataSubFilter = 'all' | 'unscraped' | 'partial' | 'un-web-enriched' | 'ignored'
 type ImageSubFilter = 'all' | 'cover-fanart' | 'preview' | 'screenshot' | 'local-shot' | 'un-web-enriched' | 'no-number' | 'ignored'
+type SubtitleSubFilter = 'all' | 'ignored'
 
 const isLocalScreenshotIssue = (item: SmartOrganizationIssue) => item.category === 'images' && item.title === '缺少截图或封面'
 const hasMissingImageField = (item: SmartOrganizationIssue, label: string) => Boolean(item.missingFields?.includes(label))
@@ -42,6 +45,7 @@ const icons: Record<SmartOrganizationCategoryKey, ReactNode> = {
   'missing-media': <FolderOffRoundedIcon fontSize="small"/>,
   metadata: <DescriptionRoundedIcon fontSize="small"/>,
   images: <BrokenImageRoundedIcon fontSize="small"/>,
+  subtitles: <SubtitlesRoundedIcon fontSize="small"/>,
   tasks: <BlockRoundedIcon fontSize="small"/>,
 }
 const orphanIcon = <DeleteSweepRoundedIcon fontSize="small"/>
@@ -54,7 +58,7 @@ export default function SmartOrganizationPage() {
   const routeCategory = params.get('category')
   const category: OrganizationViewCategoryKey | undefined = routeCategory === 'orphans'
     ? 'orphans'
-    : routeCategory === 'missing-media' || routeCategory === 'metadata' || routeCategory === 'images' || routeCategory === 'duplicates'
+    : routeCategory === 'missing-media' || routeCategory === 'metadata' || routeCategory === 'images' || routeCategory === 'subtitles' || routeCategory === 'duplicates'
       ? routeCategory
       : undefined
   const backendCategory: SmartOrganizationCategoryKey | undefined = category === 'orphans' ? undefined : category
@@ -63,8 +67,12 @@ export default function SmartOrganizationPage() {
   const [missingCleanupOpen, setMissingCleanupOpen] = useState(false)
   const [selected, setSelected] = useState<number[]>([])
   const [selectedMeta, setSelectedMeta] = useState<number[]>([])
+  const [selectedSub, setSelectedSub] = useState<number[]>([])
   const [metadataSubFilter, setMetadataSubFilter] = useState<MetadataSubFilter>('all')
   const [imageSubFilter, setImageSubFilter] = useState<ImageSubFilter>('all')
+  const [subtitleSubFilter, setSubtitleSubFilter] = useState<SubtitleSubFilter>('all')
+  const [subtitleActionBusy, setSubtitleActionBusy] = useState<'scan' | 'online' | 'hardcoded' | 'ignore'>()
+  const [subtitleSingleBusyId, setSubtitleSingleBusyId] = useState<number>()
   const [submitting, setSubmitting] = useState(false)
   const [syncingMovieId, setSyncingMovieId] = useState<number>()
   const [batchSyncing, setBatchSyncing] = useState(false)
@@ -94,12 +102,19 @@ export default function SmartOrganizationPage() {
     setSelected([])
   }, [])
 
+  const switchSubtitleSubFilter = useCallback((next: SubtitleSubFilter) => {
+    setSubtitleSubFilter(next)
+    setSelectedSub([])
+  }, [])
+
   useEffect(() => {
     setInlineRepairOpen(false)
     setSelected([])
     setSelectedMeta([])
+    setSelectedSub([])
     setMetadataSubFilter('all')
     setImageSubFilter('all')
+    setSubtitleSubFilter('all')
     setToolsAnchor(null)
   }, [category])
 
@@ -495,9 +510,99 @@ export default function SmartOrganizationPage() {
     }
   }
 
+  const scanLocalSubtitles = async () => {
+    if (subtitleActionBusy) return
+    setSubtitleActionBusy('scan')
+    try {
+      const res = await bridge.scanLocalSubtitles()
+      showToast({ message: res.message, severity: res.failed > 0 ? 'warning' : 'success' })
+      await load(true)
+    } catch (reason) {
+      showToast({ message: (reason as Error).message, severity: 'error' })
+    } finally {
+      setSubtitleActionBusy(undefined)
+    }
+  }
+
+  const batchOnlineSubtitles = async (movieIds?: number[], singleId?: number) => {
+    const ids = movieIds && movieIds.length > 0 ? Array.from(new Set(movieIds.filter(id => id > 0))) : undefined
+    if (singleId) setSubtitleSingleBusyId(singleId)
+    else setSubtitleActionBusy('online')
+    try {
+      const res = await bridge.startBatchSubtitles(ids ? { movieIds: ids } : undefined)
+      if (ids) setSelectedSub(current => current.filter(id => !ids.includes(id)))
+      showToast({
+        message: res.message,
+        severity: res.totalCount > 0 ? 'success' : 'info',
+        ...(res.totalCount > 0 ? { actionLabel: '任务中心', onAction: () => navigate('/tasks') } : {}),
+      })
+    } catch (reason) {
+      showToast({ message: (reason as Error).message, severity: 'error' })
+    } finally {
+      setSubtitleSingleBusyId(undefined)
+      setSubtitleActionBusy(undefined)
+    }
+  }
+
+  const markSubtitlesHardcoded = async (movieIds: number[], singleId?: number) => {
+    const uniqueIds = Array.from(new Set(movieIds.filter(id => id > 0)))
+    if (uniqueIds.length === 0) return
+    if (singleId) setSubtitleSingleBusyId(singleId)
+    else setSubtitleActionBusy('hardcoded')
+    try {
+      const res = await bridge.markHardcodedSubtitles(uniqueIds, true, true)
+      setSelectedSub(current => current.filter(id => !uniqueIds.includes(id)))
+      showToast({ message: res.message, severity: 'success' })
+      await load(true)
+    } catch (reason) {
+      showToast({ message: (reason as Error).message, severity: 'error' })
+    } finally {
+      setSubtitleSingleBusyId(undefined)
+      setSubtitleActionBusy(undefined)
+    }
+  }
+
+  const ignoreSubtitleMovies = async (movieIds: number[], singleId?: number) => {
+    const uniqueIds = Array.from(new Set(movieIds.filter(id => id > 0)))
+    if (uniqueIds.length === 0) return
+    if (singleId) setSubtitleSingleBusyId(singleId)
+    else setSubtitleActionBusy('ignore')
+    try {
+      const res = await bridge.ignoreSubtitleIssues(uniqueIds)
+      setSelectedSub(current => current.filter(id => !uniqueIds.includes(id)))
+      showToast({ message: res.message, severity: 'success' })
+      await load(true)
+    } catch (reason) {
+      showToast({ message: (reason as Error).message, severity: 'error' })
+    } finally {
+      setSubtitleSingleBusyId(undefined)
+      setSubtitleActionBusy(undefined)
+    }
+  }
+
+  const unignoreSubtitleMovies = async (movieIds: number[], singleId?: number) => {
+    const uniqueIds = Array.from(new Set(movieIds.filter(id => id > 0)))
+    if (uniqueIds.length === 0) return
+    if (singleId) setSubtitleSingleBusyId(singleId)
+    else setSubtitleActionBusy('ignore')
+    try {
+      const res = await bridge.unignoreSubtitleIssues(uniqueIds)
+      setSelectedSub(current => current.filter(id => !uniqueIds.includes(id)))
+      showToast({ message: res.message, severity: 'success' })
+      await load(true)
+    } catch (reason) {
+      showToast({ message: (reason as Error).message, severity: 'error' })
+    } finally {
+      setSubtitleSingleBusyId(undefined)
+      setSubtitleActionBusy(undefined)
+    }
+  }
+
   const rawIssues = data?.issues.filter(item => item.category !== 'tasks') ?? []
   const ignoredMetaIssues = data?.ignoredMetadataIssues ?? []
   const ignoredImageIssues = data?.ignoredImageIssues ?? []
+  const ignoredSubtitleIssues = data?.ignoredSubtitleIssues ?? []
+  const subtitleIssues = useMemo(() => rawIssues.filter(item => item.category === 'subtitles'), [rawIssues])
   const metadataUnscrapedCount = useMemo(() => rawIssues.filter(item => item.category === 'metadata' && item.title === '未同步').length, [rawIssues])
   const metadataPartialCount = useMemo(() => rawIssues.filter(item => item.category === 'metadata' && item.title !== '未同步').length, [rawIssues])
   const metadataUnWebEnrichedCount = useMemo(() => rawIssues.filter(item => item.category === 'metadata' && !item.webEnrichStatus).length, [rawIssues])
@@ -516,6 +621,9 @@ export default function SmartOrganizationPage() {
     if (category === 'images' && imageSubFilter === 'ignored') {
       return ignoredImageIssues
     }
+    if (category === 'subtitles' && subtitleSubFilter === 'ignored') {
+      return ignoredSubtitleIssues
+    }
     return rawIssues.filter(item => {
       if (category === 'metadata') {
         if (metadataSubFilter === 'unscraped' && item.title !== '未同步') return false
@@ -531,7 +639,7 @@ export default function SmartOrganizationPage() {
       }
       return true
     })
-  }, [category, ignoredImageIssues, ignoredMetaIssues, imageSubFilter, metadataSubFilter, rawIssues])
+  }, [category, ignoredImageIssues, ignoredMetaIssues, ignoredSubtitleIssues, imageSubFilter, metadataSubFilter, rawIssues, subtitleSubFilter])
 
   const selectableImageIds = useMemo(
     () => filteredIssues.filter(item => item.category === 'images' && item.movieId).map(item => item.movieId!),
@@ -539,6 +647,10 @@ export default function SmartOrganizationPage() {
   )
   const selectableMetaIds = useMemo(
     () => filteredIssues.filter(item => item.category === 'metadata' && item.movieId).map(item => item.movieId!),
+    [filteredIssues],
+  )
+  const selectableSubIds = useMemo(
+    () => filteredIssues.filter(item => item.category === 'subtitles' && item.movieId).map(item => item.movieId!),
     [filteredIssues],
   )
 
@@ -560,7 +672,7 @@ export default function SmartOrganizationPage() {
             aria-label="数据问题分类"
             sx={{
               display: 'grid',
-              gridTemplateColumns: { xs: 'repeat(2,minmax(0,1fr))', sm: 'repeat(3,minmax(0,1fr))', md: 'repeat(5,minmax(0,1fr))' },
+              gridTemplateColumns: { xs: 'repeat(2,minmax(0,1fr))', sm: 'repeat(3,minmax(0,1fr))', md: `repeat(${Math.max(5, visibleCategories.length)},minmax(0,1fr))` },
               gap: 1,
             }}
           >
@@ -583,18 +695,15 @@ export default function SmartOrganizationPage() {
                 <Stack direction={{ xs: 'column', md: 'row' }} spacing={1} sx={{ alignItems: { md: 'center' }, justifyContent: 'space-between' }}>
                   <Stack direction="row" spacing={0.75} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap', minWidth: 0 }}>
                     <Typography variant="subtitle2" sx={{ fontWeight: 800 }}>
-                      {data.categories.find(item => item.key === category)?.label}
+                      {data.categories.find(item => item.key === category)?.label ?? (category === 'subtitles' ? '缺少字幕' : '')}
                     </Typography>
                     <HelpTip title={
                       category === 'missing-media'
                         ? '可安全批量移除失效数据库记录（清理前自动备份，保留已评分/已收藏提示与关联审计）。'
-                        : '「资料不完整」仅统计标准库中缺少非图片核心资料且未忽略的影片；「图片异常」按启用规则检查封面、背景图、剧照与视频截图，缺少截图时点深度补全会自动发起本地 FFmpeg 截图。'
+                        : category === 'subtitles'
+                          ? '统计标准库中无外挂字幕且未标记自带字幕的有番号影片。本地外挂字幕永远优先，建议先扫描本地已有字幕再按需在线补全；画面自带字幕但文件名无 -C 的影片可直接点「自带字幕」防止重复补全叠字。'
+                          : '「资料不完整」仅统计标准库中缺少非图片核心资料且未忽略的影片；「图片异常」按启用规则检查封面、背景图、剧照与视频截图，缺少截图时点深度补全会自动发起本地 FFmpeg 截图。'
                     }/>
-                    {health && health.status !== 'Failed' && (
-                      <Typography variant="caption" color="text.secondary">
-                        · {health.status === 'Running' ? `检查中 (${health.completedChecks}/${health.totalChecks})` : (health.finishedAtUtc ? `更新于 ${new Date(health.finishedAtUtc).toLocaleTimeString()}` : '尚未完成')}
-                      </Typography>
-                    )}
                     {category === 'metadata' && (
                       <>
                         <Chip clickable size="small" color={metadataSubFilter === 'all' ? 'primary' : 'default'} variant={metadataSubFilter === 'all' ? 'filled' : 'outlined'} label={`全部 (${metadataUnscrapedCount + metadataPartialCount})`} onClick={() => switchMetadataSubFilter('all')}/>
@@ -640,6 +749,20 @@ export default function SmartOrganizationPage() {
                         />
                       </>
                     )}
+                    {category === 'subtitles' && (
+                      <>
+                        <Chip clickable size="small" color={subtitleSubFilter === 'all' ? 'primary' : 'default'} variant={subtitleSubFilter === 'all' ? 'filled' : 'outlined'} label={`全部 (${subtitleIssues.length})`} onClick={() => switchSubtitleSubFilter('all')}/>
+                        <Chip
+                          clickable
+                          size="small"
+                          color={subtitleSubFilter === 'ignored' ? 'primary' : 'default'}
+                          variant={subtitleSubFilter === 'ignored' ? 'filled' : 'outlined'}
+                          label={`已忽略 (${ignoredSubtitleIssues.length})`}
+                          onClick={() => switchSubtitleSubFilter('ignored')}
+                          sx={subtitleSubFilter === 'ignored' ? undefined : { borderStyle: 'dashed', color: 'text.secondary' }}
+                        />
+                      </>
+                    )}
                   </Stack>
 
                   <Stack direction="row" spacing={0.75} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center', justifyContent: { xs: 'flex-start', md: 'flex-end' } }}>
@@ -663,7 +786,7 @@ export default function SmartOrganizationPage() {
                         </>
                       ) : (
                         <Button variant="outlined" size="small" disabled={selectedMeta.length === 0 || batchIgnoring} onClick={() => void unignoreMovies(selectedMeta)}>
-                          {batchIgnoring ? '恢复中…' : `取消忽略 (${selectedMeta.length})`}
+                          {batchIgnoring ? '恢复中…' : `恢复检查 (${selectedMeta.length})`}
                         </Button>
                       )
                     )}
@@ -682,19 +805,43 @@ export default function SmartOrganizationPage() {
                         </>
                       ) : (
                         <Button variant="outlined" size="small" disabled={selected.length === 0 || batchIgnoring} onClick={() => void unignoreMovies(selected)}>
-                          {batchIgnoring ? '恢复中…' : `取消忽略 (${selected.length})`}
+                          {batchIgnoring ? '恢复中…' : `恢复检查 (${selected.length})`}
                         </Button>
                       )
                     )}
-                    <Button
-                      variant="outlined"
-                      size="small"
-                      startIcon={<BuildRoundedIcon fontSize="small"/>}
-                      endIcon={<ExpandMoreRoundedIcon fontSize="small"/>}
-                      onClick={(e) => setToolsAnchor(e.currentTarget)}
-                    >
-                      工具
-                    </Button>
+                    {category === 'subtitles' && (
+                      subtitleSubFilter !== 'ignored' ? (
+                        <>
+                          <Button variant="outlined" size="small" startIcon={<FolderRoundedIcon/>} disabled={Boolean(subtitleActionBusy)} onClick={() => void scanLocalSubtitles()}>
+                            {subtitleActionBusy === 'scan' ? '扫描中…' : '扫描本地已有字幕'}
+                          </Button>
+                          <Button variant="contained" size="small" startIcon={<SubtitlesRoundedIcon/>} disabled={Boolean(subtitleActionBusy) || (selectedSub.length === 0 && subtitleIssues.length === 0)} onClick={() => void batchOnlineSubtitles(selectedSub.length > 0 ? selectedSub : undefined)}>
+                            {subtitleActionBusy === 'online' ? '提交中…' : selectedSub.length > 0 ? `补全所选字幕 (${selectedSub.length})` : `全部在线补全 (${subtitleIssues.length})`}
+                          </Button>
+                          <Button variant="outlined" size="small" disabled={selectedSub.length === 0 || Boolean(subtitleActionBusy)} onClick={() => void markSubtitlesHardcoded(selectedSub)}>
+                            {subtitleActionBusy === 'hardcoded' ? '标记中…' : `自带字幕 (${selectedSub.length})`}
+                          </Button>
+                          <Button variant="outlined" color="inherit" size="small" disabled={selectedSub.length === 0 || Boolean(subtitleActionBusy)} onClick={() => void ignoreSubtitleMovies(selectedSub)} sx={{ color: 'text.secondary', borderColor: 'divider' }}>
+                            {subtitleActionBusy === 'ignore' ? '忽略中…' : `忽略 (${selectedSub.length})`}
+                          </Button>
+                        </>
+                      ) : (
+                        <Button variant="outlined" size="small" disabled={selectedSub.length === 0 || Boolean(subtitleActionBusy)} onClick={() => void unignoreSubtitleMovies(selectedSub)}>
+                          {subtitleActionBusy === 'ignore' ? '恢复中…' : `恢复检查 (${selectedSub.length})`}
+                        </Button>
+                      )
+                    )}
+                    {category !== 'subtitles' && (
+                      <Button
+                        variant="outlined"
+                        size="small"
+                        startIcon={<BuildRoundedIcon fontSize="small"/>}
+                        endIcon={<ExpandMoreRoundedIcon fontSize="small"/>}
+                        onClick={(e) => setToolsAnchor(e.currentTarget)}
+                      >
+                        工具
+                      </Button>
+                    )}
                   </Stack>
                 </Stack>
               </Stack>
@@ -730,7 +877,14 @@ export default function SmartOrganizationPage() {
 
           {inlineRepairOpen && category === 'images' && <InlineMetadataRepairPanel onClose={() => setInlineRepairOpen(false)}/>}
 
-          {category === 'orphans' ? (
+          {category === 'subtitles' && data.subtitleCheckEnabled === false ? (
+            <Alert
+              severity="info"
+              action={<Button size="small" color="inherit" onClick={() => navigate('/?openHealthRules=1')}>前往检查项开启</Button>}
+            >
+              当前已在「缺少信息检查项」中关闭「中文字幕」检查，因此首页与问题处理页均不显示缺少字幕提示。
+            </Alert>
+          ) : category === 'orphans' ? (
             <Suspense fallback={embeddedFallback}><OrphanResourcePanel /></Suspense>
           ) : category === 'duplicates' ? (
             <Suspense fallback={embeddedFallback}><DuplicateOrganizerView embedded initialMultiFileCount={data?.duplicateBreakdown?.multiFileGroups} onCountsChange={setDuplicateCountsOverride} /></Suspense>
@@ -748,17 +902,24 @@ export default function SmartOrganizationPage() {
               selectableMetaIds={selectableMetaIds}
               onSelectMetadata={id => setSelectedMeta(current => current.includes(id) ? current.filter(value => value !== id) : [...current, id])}
               onToggleAllMeta={() => setSelectedMeta(current => current.length === selectableMetaIds.length ? [] : selectableMetaIds)}
+              selectedSubtitles={selectedSub}
+              selectableSubIds={selectableSubIds}
+              onSelectSubtitle={id => setSelectedSub(current => current.includes(id) ? current.filter(value => value !== id) : [...current, id])}
+              onToggleAllSub={() => setSelectedSub(current => current.length === selectableSubIds.length ? [] : selectableSubIds)}
+              onFetchSubtitleMovie={(id) => void batchOnlineSubtitles([id], id)}
+              onMarkHardcodedMovie={(id) => void markSubtitlesHardcoded([id], id)}
+              subtitleSingleBusyId={subtitleSingleBusyId}
               onSyncMovie={(id) => void syncSingleMovie(id)}
               syncingMovieId={syncingMovieId}
               onWebEnrichMovie={(id) => void webEnrichSingleMovie(id, category === 'images' ? 'images' : 'metadata')}
               enrichingMovieId={enrichingMovieId}
               recentEnrichFills={recentEnrichFills}
-              isIgnoredView={(category === 'metadata' && metadataSubFilter === 'ignored') || (category === 'images' && imageSubFilter === 'ignored')}
+              isIgnoredView={(category === 'metadata' && metadataSubFilter === 'ignored') || (category === 'images' && imageSubFilter === 'ignored') || (category === 'subtitles' && subtitleSubFilter === 'ignored')}
               ignoringMovieId={ignoringMovieId}
-              onIgnoreMovie={(id) => void ignoreMovies([id], id)}
-              onUnignoreMovie={(id) => void unignoreMovies([id], id)}
+              onIgnoreMovie={(id) => category === 'subtitles' ? void ignoreSubtitleMovies([id], id) : void ignoreMovies([id], id)}
+              onUnignoreMovie={(id) => category === 'subtitles' ? void unignoreSubtitleMovies([id], id) : void unignoreMovies([id], id)}
               onRepair={id => void repair([id])}
-              busy={submitting || batchIgnoring || batchEnriching || batchSyncing}
+              busy={submitting || batchIgnoring || batchEnriching || batchSyncing || Boolean(subtitleActionBusy)}
             />
           )}
         </Stack>
@@ -1002,6 +1163,13 @@ function IssueTable({
   selectableMetaIds,
   onSelectMetadata,
   onToggleAllMeta,
+  selectedSubtitles = [],
+  selectableSubIds = [],
+  onSelectSubtitle,
+  onToggleAllSub,
+  onFetchSubtitleMovie,
+  onMarkHardcodedMovie,
+  subtitleSingleBusyId,
   onSyncMovie,
   syncingMovieId,
   onWebEnrichMovie,
@@ -1026,6 +1194,13 @@ function IssueTable({
   selectableMetaIds: number[]
   onSelectMetadata: (id: number) => void
   onToggleAllMeta: () => void
+  selectedSubtitles?: number[]
+  selectableSubIds?: number[]
+  onSelectSubtitle?: (id: number) => void
+  onToggleAllSub?: () => void
+  onFetchSubtitleMovie?: (id: number) => void
+  onMarkHardcodedMovie?: (id: number) => void
+  subtitleSingleBusyId?: number
   onSyncMovie: (id: number) => void
   syncingMovieId?: number
   onWebEnrichMovie?: (id: number) => void
@@ -1043,24 +1218,29 @@ function IssueTable({
   const pageSize = 50
   const selectedImageSet = useMemo(() => new Set(selectedImages), [selectedImages])
   const selectedMetadataSet = useMemo(() => new Set(selectedMetadata), [selectedMetadata])
+  const selectedSubtitleSet = useMemo(() => new Set(selectedSubtitles), [selectedSubtitles])
   const totalPages = Math.max(1, Math.ceil(issues.length / pageSize))
   useEffect(() => { if (page > totalPages) setPage(1) }, [page, totalPages])
 
   if (!issues.length) {
     return isIgnoredView
-      ? <EmptyState title="暂无已忽略影片" description="在问题列表中点击“忽略”后，对应影片会收在这里并可随时恢复。"/>
+      ? <EmptyState title="暂无已忽略影片" description="手动点击「忽略」或多次无结果自动排除的影片会收在这里，随时可点「恢复检查」。"/>
       : <EmptyState title="未发现需要处理的问题" description="当前检测范围内没有异常项。"/>
   }
 
   const visible = issues.slice((page - 1) * pageSize, page * pageSize)
-  const showCheckboxCol = category === 'metadata' || category === 'images'
-  const showMissingChipsCol = category === 'metadata' || category === 'images'
+  const showCheckboxCol = category === 'metadata' || category === 'images' || category === 'subtitles'
+  const showMissingChipsCol = category === 'metadata' || category === 'images' || category === 'subtitles'
   const allHeaderChecked = category === 'metadata'
     ? selectableMetaIds.length > 0 && selectedMetadata.length === selectableMetaIds.length
-    : selectableImageIds.length > 0 && selectedImages.length === selectableImageIds.length
+    : category === 'subtitles'
+      ? selectableSubIds.length > 0 && selectedSubtitles.length === selectableSubIds.length
+      : selectableImageIds.length > 0 && selectedImages.length === selectableImageIds.length
   const someHeaderChecked = category === 'metadata'
     ? selectedMetadata.length > 0 && selectedMetadata.length < selectableMetaIds.length
-    : selectedImages.length > 0 && selectedImages.length < selectableImageIds.length
+    : category === 'subtitles'
+      ? selectedSubtitles.length > 0 && selectedSubtitles.length < selectableSubIds.length
+      : selectedImages.length > 0 && selectedImages.length < selectableImageIds.length
 
   return (
     <Stack spacing={1}>
@@ -1072,40 +1252,44 @@ function IssueTable({
                 <TableCell padding="checkbox" sx={{ width: 40 }}>
                   <Checkbox
                     size="small"
-                    disabled={busy || (category === 'metadata' ? selectableMetaIds.length === 0 : selectableImageIds.length === 0)}
+                    disabled={busy || (category === 'metadata' ? selectableMetaIds.length === 0 : category === 'subtitles' ? selectableSubIds.length === 0 : selectableImageIds.length === 0)}
                     checked={allHeaderChecked}
                     indeterminate={someHeaderChecked}
-                    onChange={category === 'metadata' ? onToggleAllMeta : onToggleAllImages}
+                    onChange={category === 'metadata' ? onToggleAllMeta : category === 'subtitles' ? onToggleAllSub : onToggleAllImages}
                     slotProps={{ input: { 'aria-label': '全选当前列表' } }}
                   />
                 </TableCell>
               )}
               <TableCell sx={{ minWidth: 150, width: '16%', fontWeight: 700 }}>番号 / 影片</TableCell>
-              <TableCell sx={{ minWidth: 112, width: '12%', fontWeight: 700 }}>状态</TableCell>
-              {showMissingChipsCol && <TableCell sx={{ minWidth: 185, width: '24%', fontWeight: 700, display: { xs: 'none', md: 'table-cell' } }}>缺失项</TableCell>}
+              <TableCell sx={{ minWidth: 132, width: '14%', fontWeight: 700 }}>状态</TableCell>
+              {showMissingChipsCol && <TableCell sx={{ minWidth: 165, width: '22%', fontWeight: 700, display: { xs: 'none', md: 'table-cell' } }}>{category === 'subtitles' ? '所属媒体库' : '缺失项'}</TableCell>}
               <TableCell sx={{ minWidth: 180, fontWeight: 700, display: { xs: 'none', sm: 'table-cell' } }}>详情</TableCell>
-              <TableCell align="right" sx={{ whiteSpace: 'nowrap', fontWeight: 700, minWidth: showMissingChipsCol ? 236 : 128 }}>操作</TableCell>
+              <TableCell align="right" sx={{ whiteSpace: 'nowrap', fontWeight: 700, minWidth: showMissingChipsCol ? 256 : 128 }}>操作</TableCell>
             </TableRow>
           </TableHead>
           <TableBody>
             {visible.map((item, index) => {
               const canSelectImage = item.category === 'images' && Boolean(item.movieId)
               const canSelectMetadata = item.category === 'metadata' && Boolean(item.movieId)
+              const canSelectSubtitle = item.category === 'subtitles' && Boolean(item.movieId)
               const checked = canSelectMetadata
                 ? selectedMetadataSet.has(item.movieId!)
-                : canSelectImage
-                  ? selectedImageSet.has(item.movieId!)
-                  : false
+                : canSelectSubtitle
+                  ? selectedSubtitleSet.has(item.movieId!)
+                  : canSelectImage
+                    ? selectedImageSet.has(item.movieId!)
+                    : false
               const codeDisplay = item.movieCode || (item.movieId ? `ID ${item.movieId}` : '未识别番号')
+              const isAutoExcluded = isIgnoredView && item.ignoreReason === 'auto-no-result'
               return (
                 <TableRow key={`${item.category}-${item.movieId ?? ''}-${item.taskId ?? ''}-${(page - 1) * pageSize + index}`} hover>
                   {showCheckboxCol && (
                     <TableCell padding="checkbox">
-                      {(canSelectImage || canSelectMetadata) && (
+                      {(canSelectImage || canSelectMetadata || canSelectSubtitle) && (
                         <Checkbox
                           size="small"
                           checked={checked}
-                          onChange={() => canSelectMetadata ? onSelectMetadata(item.movieId!) : onSelectImage(item.movieId!)}
+                          onChange={() => canSelectMetadata ? onSelectMetadata(item.movieId!) : canSelectSubtitle ? onSelectSubtitle?.(item.movieId!) : onSelectImage(item.movieId!)}
                           slotProps={{ input: { 'aria-label': `选择 ${codeDisplay}` } }}
                         />
                       )}
@@ -1121,7 +1305,18 @@ function IssueTable({
                   </TableCell>
                   <TableCell>
                     <Stack direction="row" spacing={0.5} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
-                      <Chip size="small" color={isIgnoredView ? 'default' : item.severity === 'error' ? 'error' : 'warning'} variant={isIgnoredView ? 'outlined' : 'filled'} label={item.title}/>
+                      {isAutoExcluded ? (
+                        <Tooltip title="多次同步无结果或零新增自动排除；点击「恢复检查」会自动清零无结果计数并重新纳入检查。">
+                          <Chip size="small" color="info" variant="outlined" label="自动排除（多次无结果）"/>
+                        </Tooltip>
+                      ) : (
+                        <Chip
+                          size="small"
+                          color={isIgnoredView ? 'default' : item.severity === 'error' ? 'error' : 'warning'}
+                          variant={isIgnoredView ? 'outlined' : 'filled'}
+                          label={isIgnoredView ? '手动忽略' : item.title}
+                        />
+                      )}
                       {(item.category === 'metadata' || item.category === 'images') && item.webEnrichStatus && (
                         <Tooltip
                           title={
@@ -1221,9 +1416,28 @@ function IssueTable({
                           )}
                         </>
                       )}
-                      {(canSelectMetadata || canSelectImage) && isIgnoredView && onUnignoreMovie && (
-                        <Button size="small" variant="outlined" disabled={busy || ignoringMovieId === item.movieId} onClick={() => onUnignoreMovie(item.movieId!)}>
-                          取消忽略
+                      {canSelectSubtitle && !isIgnoredView && (
+                        <>
+                          {onFetchSubtitleMovie && (
+                            <Button size="small" variant="outlined" disabled={busy || subtitleSingleBusyId === item.movieId} onClick={() => onFetchSubtitleMovie(item.movieId!)}>
+                              {subtitleSingleBusyId === item.movieId ? '处理中…' : '补全字幕'}
+                            </Button>
+                          )}
+                          {onMarkHardcodedMovie && (
+                            <Button size="small" variant="outlined" color="success" disabled={busy || subtitleSingleBusyId === item.movieId} onClick={() => onMarkHardcodedMovie(item.movieId!)}>
+                              自带字幕
+                            </Button>
+                          )}
+                          {onIgnoreMovie && (
+                            <Button size="small" color="inherit" disabled={busy || subtitleSingleBusyId === item.movieId} onClick={() => onIgnoreMovie(item.movieId!)} sx={{ color: 'text.secondary', minWidth: 0 }}>
+                              忽略
+                            </Button>
+                          )}
+                        </>
+                      )}
+                      {(canSelectMetadata || canSelectImage || canSelectSubtitle) && isIgnoredView && onUnignoreMovie && (
+                        <Button size="small" variant="outlined" disabled={busy || ignoringMovieId === item.movieId || subtitleSingleBusyId === item.movieId} onClick={() => onUnignoreMovie(item.movieId!)}>
+                          恢复检查
                         </Button>
                       )}
                       {item.movieId && <Button size="small" onClick={() => onMovie(item.movieId!)} sx={{ minWidth: 0 }}>详情</Button>}

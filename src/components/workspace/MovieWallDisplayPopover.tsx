@@ -68,11 +68,12 @@ function ChoiceRow<T extends string>({ label, description, value, options, onCha
   </Stack>
 }
 
-export function MovieWallDisplayPopover({ open, anchorEl, value, closeRef, onClose, onChange }: {
+export function MovieWallDisplayPopover({ open, anchorEl, value, closeRef, playShrinkCueOnClose = false, onClose, onChange }: {
   open: boolean
   anchorEl: HTMLElement | null
   value: MovieWallDisplaySettings
   closeRef?: MutableRefObject<(() => void) | null>
+  playShrinkCueOnClose?: boolean
   onClose: () => void
   onChange: (value: MovieWallDisplaySettings) => void
 }) {
@@ -110,6 +111,10 @@ export function MovieWallDisplayPopover({ open, anchorEl, value, closeRef, onClo
 
   const closeWithShrink = useCallback(() => {
     if (!open || shrinking) return
+    if (!playShrinkCueOnClose) {
+      onClose()
+      return
+    }
     const target = anchorEl ?? (document.querySelector('[data-guide-target="wall-display"]') as HTMLElement | null)
     if (!target) {
       onClose()
@@ -135,7 +140,7 @@ export function MovieWallDisplayPopover({ open, anchorEl, value, closeRef, onClo
       onClose()
       triggerTargetLandingCue(target, theme.palette.primary.main, '平时点这里即可调整')
     }, SHRINK_ANIMATION_MS)
-  }, [anchorEl, onClose, open, shrinking, theme.palette.primary.main])
+  }, [anchorEl, onClose, open, playShrinkCueOnClose, shrinking, theme.palette.primary.main])
 
   useEffect(() => {
     if (!closeRef) return

@@ -324,7 +324,9 @@ public static class MetadataHealthReader
             hideRepeatedNoResult = await MetadataHealthRules.ReadHideRepeatedNoResultAsync(db, cancellationToken);
             HashSet<long> manualIgnored = await MetadataHealthRules.ReadManualIgnoredMovieIdsAsync(db, cancellationToken);
             HashSet<long> autoSuppressed = await MetadataHealthRules.ReadAutoSuppressedMovieIdsAsync(db, cancellationToken);
-            autoSuppressedCount = autoSuppressed.Count;
+            HashSet<long> autoSuppressedSubtitles = MetadataHealthRules.IsSubtitleCheckEnabled(enabledFields)
+                ? await MetadataHealthRules.ReadAutoSuppressedSubtitleMovieIdsAsync(db, cancellationToken)
+                : [];
             ignoredMovieIds = new HashSet<long>(manualIgnored);
             if (hideRepeatedNoResult) ignoredMovieIds.UnionWith(autoSuppressed);
 
@@ -338,6 +340,12 @@ public static class MetadataHealthReader
                 && await TableExistsAsync(db, "MovieDirectors", cancellationToken);
             bool hasNfoDocuments = await TableExistsAsync(db, "NfoDocuments", cancellationToken);
             states = await ReadMovieStatesAsync(db, hasDirectors, hasNfoDocuments, hasFolderColumn, cancellationToken);
+            var activeStandardIds = new HashSet<long>(states.Select(s => s.Id));
+            var activeAutoSuppressed = new HashSet<long>(autoSuppressed.Where(activeStandardIds.Contains));
+            foreach (long subId in autoSuppressedSubtitles) {
+                if (activeStandardIds.Contains(subId)) activeAutoSuppressed.Add(subId);
+            }
+            autoSuppressedCount = activeAutoSuppressed.Count;
             nfoRecords = await ReadNfoPathsAsync(db, hasNfoDocuments, hasFolderColumn, cancellationToken);
             Report("分析字段覆盖");
 
@@ -473,7 +481,7 @@ public static class MetadataHealthReader
         timer.Stop();
         return new(standard, complete, Math.Max(0, standard - complete), standard == 0 ? 100 : complete * 100d / standard,
             fields, timer.ElapsedMilliseconds, DateTimeOffset.UtcNow.ToString("O"), new(all, standard, local, unassigned), coverage,
-            MetadataHealthRules.LabelsFor(enabledFields), enabledFields, hideRepeatedNoResult, autoSuppressedCount);
+            MetadataHealthRules.CoreLabelsFor(enabledFields), enabledFields, hideRepeatedNoResult, autoSuppressedCount);
     }
 
     private static async Task<List<MovieHealthState>> ReadMovieStatesAsync(

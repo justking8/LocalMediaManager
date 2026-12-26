@@ -5,18 +5,21 @@ import OpenInNewRoundedIcon from '@mui/icons-material/OpenInNewRounded'
 import FeedbackOutlinedIcon from '@mui/icons-material/FeedbackOutlined'
 import MenuBookRoundedIcon from '@mui/icons-material/MenuBookRounded'
 import { Alert, Badge, BottomNavigation, BottomNavigationAction, Box, Button, Chip, Dialog, DialogActions, DialogContent, DialogTitle, Divider, Drawer, IconButton, InputAdornment, List, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, OutlinedInput, Paper, Stack, Typography, useMediaQuery } from '@mui/material'
-import { alpha } from '@mui/material/styles'
+import { alpha, useTheme } from '@mui/material/styles'
 import { FormEvent, ReactNode, useEffect, useRef, useState } from 'react'
 import { Outlet, useLocation, useNavigate } from 'react-router'
 import { BackToTopFab } from '@/components/BackToTopFab'
 import { BrandMark } from '@/components/BrandMark'
 import { FloatingCinemaPlayer, type PlayerWindowRect } from '@/components/FloatingCinemaPlayer'
 import { GuideSpotlightOverlay } from '@/components/GuideSpotlightOverlay'
+import { BackupDirectoryMigrationDoneDialog } from '@/components/BackupDirectoryMigrationDoneDialog'
+import { MediaStorageMigrationDoneDialog } from '@/components/MediaStorageMigrationDoneDialog'
 import { NavActorsIcon, NavAiIcon, NavFavoritesIcon, NavHistoryIcon, NavHomeIcon, NavLibrariesIcon, NavMoreIcon, NavMoviesIcon, NavSettingsIcon, NavTagsIcon, NavTasksIcon } from '@/components/NavIcons'
 import { buildInfo } from '@/buildInfo'
 import { bridge, LMM_DATA_CHANGED_EVENT } from '@/services/bridge'
-import { clearActivePlayback, playMovie, resolvePlaybackUrl, type WebPlaybackLaunchDetail } from '@/services/desktopPlayback'
+import { clearActivePlayback, extractPlaybackStreamTicket, playMovie, resolvePlaybackUrl, type WebPlaybackLaunchDetail } from '@/services/desktopPlayback'
 import { launchExternalWebPlayer, type ExternalWebPlayerKind } from '@/services/externalPlayerLinks'
+import { buildDirectStreamUrl, mountArtPlayerCore, type ArtPlayerCoreHandle } from '@/services/artPlayerCore'
 import { attachMediaSource } from '@/services/hlsPlayer'
 import { tryOpenInFnosNativePlayer } from '@/services/fnosHostPlayback'
 import { DEFAULT_RELEASES_URL, dismissUpdateDialogForVersion, getCachedUpdateCheckResult, LMM_UPDATE_CHECK_EVENT, openExternalUrl, openFeedbackPage, runStartupUpdateCheckOnce, shouldShowUpdateDialog, snoozeUpdateDialogForSession } from '@/services/updateCheck'
@@ -31,6 +34,7 @@ import { ensureVisiblePathMappings } from '@/services/visiblePath'
 import { warmupFnosHostBridge } from '@/services/pathPicker'
 import { GlobalToastHost, showToast } from '@/services/toast'
 import { accessLock, ACCESS_LOCK_CHANGED_EVENT } from '@/services/accessLock'
+import { computeShrinkDelta, GUIDE_ONBOARDING_SEEN_KEY, hasSeenLandingCue, markLandingCueSeen, prefersReducedMotion, SHRINK_ANIMATION_MS, triggerTargetLandingCue } from '@/utils/shrinkLandingCue'
 
 const defaultPlaybackSettings: PlaybackSettings = { playerPath: '', useSystemDefault: true, rememberPosition: true, rememberSize: true, defaultMode: 'floating', seekForwardSeconds: 30, seekBackwardSeconds: 5, rememberProgress: true, playbackRate: 1, autoPlayNext: false, rememberVolume: true, defaultMuted: false, volume: 1, windowX: 0, windowY: 0, windowWidth: 960, windowHeight: 540 }
 function clampPlayerRect(rect: PlayerWindowRect) { const minWidth=Math.min(360,Math.max(240,window.innerWidth-16));const minHeight=Math.min(240,Math.max(180,window.innerHeight-16));const width=Math.min(Math.max(rect.width,minWidth),Math.max(minWidth,window.innerWidth-16));const height=Math.min(Math.max(rect.height,minHeight),Math.max(minHeight,window.innerHeight-16));return {x:Math.min(Math.max(8,rect.x),Math.max(8,window.innerWidth-width-8)),y:Math.min(Math.max(8,rect.y),Math.max(8,window.innerHeight-height-8)),width,height} }
@@ -40,13 +44,71 @@ const primary:NavItem[]=[['首页','/',<NavHomeIcon/>],['影片墙','/media',<Na
 const visibleUtility:NavItem[]=[['AI 智能助手','/ai-providers',<NavAiIcon/>],['任务中心','/tasks',<NavTasksIcon/>],['设置','/settings',<NavSettingsIcon/>]]
 
 export default function AppShell(){
+  const theme = useTheme()
   const isMobile=useMediaQuery('(max-width:899.95px), (pointer: coarse) and (max-height:540px), (orientation: landscape) and (max-height:500px) and (max-width:1024px)');const isMobileLandscape=useMediaQuery('(orientation: landscape) and (max-height:540px) and (max-width:1024px)');const[mobileDrawerOpen,setMobileDrawerOpen]=useState(false)
   const navigate=useNavigate();const{pathname,search:locationSearch}=useLocation();const routeKey=pathname+locationSearch;const[search,setSearch]=useState('');const[bridgeOnline,setBridgeOnline]=useState<boolean>();const[health,setHealth]=useState<BridgeHealth>()
   const [activeTaskCount, setActiveTaskCount] = useState(0)
+  const guideButtonRef = useRef<HTMLButtonElement | null>(null)
+  const guideHintCardRef = useRef<HTMLDivElement | null>(null)
+  const guideHintTimerRef = useRef<number | null>(null)
+  const [guideHintOpen, setGuideHintOpen] = useState(false)
+  const [guideHintShrinking, setGuideHintShrinking] = useState(false)
+  const [guideHintDelta, setGuideHintDelta] = useState<{ dx: number; dy: number } | null>(null)
+
+  useEffect(() => {
+    if (isMobile || pathname.startsWith('/guide') || hasSeenLandingCue(GUIDE_ONBOARDING_SEEN_KEY)) return
+    const timer = window.setTimeout(() => {
+      if (!hasSeenLandingCue(GUIDE_ONBOARDING_SEEN_KEY)) setGuideHintOpen(true)
+    }, 900)
+    return () => window.clearTimeout(timer)
+  }, [isMobile, pathname])
+
+  useEffect(() => {
+    if (pathname.startsWith('/guide') && !hasSeenLandingCue(GUIDE_ONBOARDING_SEEN_KEY)) {
+      markLandingCueSeen(GUIDE_ONBOARDING_SEEN_KEY)
+      setGuideHintOpen(false)
+    }
+  }, [pathname])
+
+  useEffect(() => () => {
+    if (guideHintTimerRef.current !== null) window.clearTimeout(guideHintTimerRef.current)
+  }, [])
+
+  const dismissGuideHint = () => {
+    if (guideHintShrinking) return
+    markLandingCueSeen(GUIDE_ONBOARDING_SEEN_KEY)
+    const target = guideButtonRef.current ?? (document.querySelector('[data-guide-target="sidebar-guide-btn"]') as HTMLElement | null)
+    if (!target) {
+      setGuideHintOpen(false)
+      return
+    }
+    if (prefersReducedMotion()) {
+      setGuideHintOpen(false)
+      triggerTargetLandingCue(target, theme.palette.primary.main, '功能指南随时点这里')
+      return
+    }
+    const delta = computeShrinkDelta(guideHintCardRef.current, target)
+    if (!delta) {
+      setGuideHintOpen(false)
+      triggerTargetLandingCue(target, theme.palette.primary.main, '功能指南随时点这里')
+      return
+    }
+    setGuideHintDelta(delta)
+    setGuideHintShrinking(true)
+    guideHintTimerRef.current = window.setTimeout(() => {
+      guideHintTimerRef.current = null
+      setGuideHintShrinking(false)
+      setGuideHintDelta(null)
+      setGuideHintOpen(false)
+      triggerTargetLandingCue(target, theme.palette.primary.main, '功能指南随时点这里')
+    }, SHRINK_ANIMATION_MS)
+  }
   const [updateNotice, setUpdateNotice] = useState<UpdateCheckResult | undefined>(() => getCachedUpdateCheckResult())
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false)
   const desktopUpdate = useDesktopOneClickUpdate(updateNotice)
   const [webPlayback, setWebPlayback] = useState<WebPlaybackLaunchDetail>()
+  const webPlaybackRef = useRef<WebPlaybackLaunchDetail | undefined>(undefined)
+  webPlaybackRef.current = webPlayback
   const [mobileExternalMenuAnchor, setMobileExternalMenuAnchor] = useState<HTMLElement | null>(null)
   const [mobileCompatMode, setMobileCompatMode] = useState(false)
   const [mobileCompatDeinterlace, setMobileCompatDeinterlace] = useState(false)
@@ -286,6 +348,8 @@ export default function AppShell(){
           return
         }
         try{
+          const activeTicket = extractPlaybackStreamTicket(webPlaybackRef.current)
+          if (activeTicket) bridge.stopPlaybackHls(activeTicket)
           await runAutoBackupIfDue()
           await closeDesktopApp()
         }catch{
@@ -318,6 +382,11 @@ export default function AppShell(){
     const onSettings=(event:Event)=>applySettings((event as CustomEvent<PlaybackSettings>).detail)
     const onPlayback=(event:Event)=>{
       const detail=(event as CustomEvent<WebPlaybackLaunchDetail>).detail
+      const prevTicket = extractPlaybackStreamTicket(webPlaybackRef.current)
+      const nextTicket = extractPlaybackStreamTicket(detail)
+      if (prevTicket && prevTicket !== nextTicket) {
+        bridge.stopPlaybackHls(prevTicket)
+      }
       const hasExplicitStart = typeof detail.startSeconds === 'number' && Number.isFinite(detail.startSeconds) && detail.startSeconds >= 0
       const initialPosition = hasExplicitStart ? detail.startSeconds! : (detail.isMultiFile ? 0 : (detail.lastPositionSeconds ?? 0))
       playbackPosition.current=initialPosition;lastPositionSave.current=0;setResumePosition(initialPosition);setPlayerError('');mobileFullscreenAttemptedRef.current=false;mobileAutoFallbackRef.current=false;mobilePendingRestoreRef.current=null;setMobileExternalMenuAnchor(null);setMobileCompatMode(false);setMobileCompatDeinterlace(false);setMobileReloadNonce(0)
@@ -350,7 +419,7 @@ export default function AppShell(){
   const recordWebPlayback=()=>{if(!webPlayback||webPlaybackRecorded)return;setWebPlaybackRecorded(true);void bridge.recordPlayback(webPlayback.movieId,{mediaFileId:webPlayback.mediaFileId,startedAt:new Date().toISOString(),endedAt:new Date().toISOString(),playerName:clientCapabilities().isDesktop?'desktop-builtin-video':'html5-web-video'})}
   const savePositionSeconds=(seconds:number)=>{if(!webPlayback||webPlayback.isMultiFile||!playbackSettingsRef.current.rememberProgress||!Number.isFinite(seconds))return;playbackPosition.current=Math.floor(seconds);void bridge.savePlaybackPosition(webPlayback.movieId,playbackPosition.current).catch(()=>undefined)}
   const saveCurrentPosition=()=>{const video=videoRef.current;if(video&&Number.isFinite(video.currentTime)){savePositionSeconds(video.currentTime);return}if(playbackPosition.current>0)savePositionSeconds(playbackPosition.current)}
-  const closePlayback=(ended=false)=>{if(ended){if(webPlayback&&!webPlayback.isMultiFile&&playbackSettingsRef.current.rememberProgress){playbackPosition.current=0;void bridge.savePlaybackPosition(webPlayback.movieId,0).catch(()=>undefined)}}else{saveCurrentPosition()}if(videoRef.current){videoRef.current.pause();videoRef.current.removeAttribute('src');videoRef.current.load()}if(document.fullscreenElement)void document.exitFullscreen().catch(()=>undefined);clearActivePlayback();setMobileExternalMenuAnchor(null);setWebPlayback(undefined)}
+  const closePlayback=(ended=false)=>{const activeTicket = extractPlaybackStreamTicket(webPlaybackRef.current);if(activeTicket)bridge.stopPlaybackHls(activeTicket);if(ended){if(webPlayback&&!webPlayback.isMultiFile&&playbackSettingsRef.current.rememberProgress){playbackPosition.current=0;void bridge.savePlaybackPosition(webPlayback.movieId,0).catch(()=>undefined)}}else{saveCurrentPosition()}if(videoRef.current){videoRef.current.pause();videoRef.current.removeAttribute('src');videoRef.current.load()}if(document.fullscreenElement)void document.exitFullscreen().catch(()=>undefined);clearActivePlayback();setMobileExternalMenuAnchor(null);setWebPlayback(undefined)}
   const playQueueOffset=(offset:number)=>{
     if(!webPlayback?.queue?.length)return
     const nextIdx=(webPlayback.queueIndex??0)+offset
@@ -387,7 +456,7 @@ export default function AppShell(){
     }
     closePlayback(true)
   }
-  useEffect(()=>{if(!webPlayback)return;const onPageHide=()=>saveCurrentPosition();window.addEventListener('pagehide',onPageHide);return()=>window.removeEventListener('pagehide',onPageHide)},[webPlayback])
+  useEffect(()=>{if(!webPlayback)return;const onPageHide=()=>{saveCurrentPosition();const ticket=extractPlaybackStreamTicket(webPlaybackRef.current);if(ticket)bridge.stopPlaybackHls(ticket)};window.addEventListener('pagehide',onPageHide);return()=>window.removeEventListener('pagehide',onPageHide)},[webPlayback])
   useEffect(()=>{if(webPlayback&&!playerPinned&&routeKey!==pathRef.current)closePlayback();pathRef.current=routeKey},[routeKey,playerPinned,webPlayback])
   const savePlaybackPreference=(next: PlaybackSettings)=>{playbackSettingsRef.current=next;setPlaybackSettings(next);void bridge.savePlaybackSettings(next).catch((reason: Error)=>setPlayerError(`播放器设置保存失败：${reason.message}`))}
   const onVideoVolumeChange=()=>{const video=videoRef.current;if(!video||!playbackSettingsRef.current.rememberVolume)return;const volume=video.volume;if(saveVolumeTimer.current!==undefined)window.clearTimeout(saveVolumeTimer.current);saveVolumeTimer.current=window.setTimeout(()=>{const next={...playbackSettingsRef.current,volume};if(next.volume!==playbackSettingsRef.current.volume)savePlaybackPreference(next)},350)}
@@ -440,11 +509,18 @@ export default function AppShell(){
       </Box>
       <Box sx={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:0.75,mt:0.85}}>
         <Button
+          ref={guideButtonRef}
+          data-guide-target="sidebar-guide-btn"
           size="small"
           variant={pathname.startsWith('/guide') ? 'contained' : 'outlined'}
           color={pathname.startsWith('/guide') ? 'primary' : 'inherit'}
           onMouseEnter={() => preloadRoute('/guide')}
-          onClick={() => { setMobileDrawerOpen(false); navigate('/guide') }}
+          onClick={() => {
+            markLandingCueSeen(GUIDE_ONBOARDING_SEEN_KEY)
+            setGuideHintOpen(false)
+            setMobileDrawerOpen(false)
+            navigate('/guide')
+          }}
           sx={{ minWidth: 0, px: 0.75, py: 0.35, fontSize: '0.73rem', lineHeight: 1.35, borderRadius: 1.5, borderColor: pathname.startsWith('/guide') ? undefined : 'divider', color: pathname.startsWith('/guide') ? undefined : 'text.secondary', '&:hover': pathname.startsWith('/guide') ? undefined : { color: 'primary.main', borderColor: 'primary.main' } }}
           startIcon={<MenuBookRoundedIcon sx={{ fontSize: '14px !important' }}/>}
         >
@@ -507,10 +583,12 @@ export default function AppShell(){
     if (code === 4) return '当前浏览器不支持此视频格式（例如部分 MKV/AVI/ISO 文件），请点击右上角「外部打开」调用外部播放器或复制直链。'
     return '视频播放中断。请点击重试或使用「外部打开」切换到系统/外部播放器。'
   }
-  const inlineAttrs = isMobile ? {} : ({ playsInline: true, 'webkit-playsinline': 'true', 'x5-playsinline': 'true' } as Record<string, unknown>)
+  const mobileArtStageRef = useRef<HTMLDivElement | null>(null)
+  const mobileArtHandleRef = useRef<ArtPlayerCoreHandle | null>(null)
+  const activeMobileDirectStream = Boolean(webPlayback && !mobileCompatMode && webPlayback.playbackMode === 'direct-stream')
   const activeMobileHls = Boolean(webPlayback && (
     (mobileCompatMode && webPlayback.transcodeHlsUrl)
-    || (!mobileCompatMode && webPlayback.hlsUrl && webPlayback.playbackMode && webPlayback.playbackMode !== 'direct')
+    || (!mobileCompatMode && webPlayback.hlsUrl && webPlayback.playbackMode && webPlayback.playbackMode !== 'direct' && webPlayback.playbackMode !== 'direct-stream')
   ))
   const activeMobileSrc = webPlayback
     ? (mobileCompatMode
@@ -519,29 +597,36 @@ export default function AppShell(){
           ? `${webPlayback.transcodeHlsUrl}${webPlayback.transcodeHlsUrl.includes('?') ? '&' : '?'}deinterlace=1`
           : webPlayback.transcodeHlsUrl)
         : `${webPlayback.url}${webPlayback.url.includes('?') ? '&' : '?'}compat=1`)
-      : (webPlayback.hlsUrl && webPlayback.playbackMode && webPlayback.playbackMode !== 'direct'
-        ? webPlayback.hlsUrl
-        : webPlayback.url))
+      : (activeMobileDirectStream
+        ? buildDirectStreamUrl(webPlayback.url, !webPlayback.isMultiFile && playbackSettings.rememberProgress && resumePosition > 0.5 ? resumePosition : 0)
+        : (webPlayback.hlsUrl && webPlayback.playbackMode && webPlayback.playbackMode !== 'direct'
+          ? webPlayback.hlsUrl
+          : webPlayback.url)))
     : ''
   const playerErrorActions = webPlayback ? (
     <Box sx={{ display: 'flex', gap: .5, flexWrap: 'wrap' }}>
-      <Button color="inherit" size="small" onClick={()=>{setPlayerError('');if(activeMobileHls){mobilePendingRestoreRef.current=videoRef.current?.currentTime||playbackPosition.current;setMobileReloadNonce(n=>n+1)}else if(videoRef.current){videoRef.current.load();void videoRef.current.play().catch(()=>undefined)}}}>重试</Button>
+      <Button color="inherit" size="small" onClick={()=>{setPlayerError('');if(activeMobileHls||activeMobileDirectStream){mobilePendingRestoreRef.current=videoRef.current?.currentTime||playbackPosition.current;setMobileReloadNonce(n=>n+1)}else if(videoRef.current){videoRef.current.load();void videoRef.current.play().catch(()=>undefined)}}}>重试</Button>
       <Button color="inherit" size="small" onClick={()=>launchExternalWebPlayer('native',webPlayback.url)}>新窗口</Button>
       <Button color="inherit" size="small" onClick={()=>{void copyTextToClipboard(webPlayback.url)}}>复制链接</Button>
     </Box>
   ) : undefined
   useEffect(()=>{
-    const video=videoRef.current
-    if(!isMobile||!webPlayback||!playbackSettingsLoaded||!video||!activeMobileSrc)return
+    const stage=mobileArtStageRef.current
+    if(!isMobile||!webPlayback||!playbackSettingsLoaded||!stage||!activeMobileSrc)return
     const startPos=mobilePendingRestoreRef.current!==null
       ? mobilePendingRestoreRef.current
       : (!webPlayback.isMultiFile&&playbackSettingsRef.current.rememberProgress&&resumePosition>0?resumePosition:undefined)
     mobilePendingRestoreRef.current=null
-    const detach=attachMediaSource(video,{
+    void attachMediaSource
+    const handle=mountArtPlayerCore({
+      container:stage,
       src:activeMobileSrc,
       isHls:activeMobileHls,
       startPosition:activeMobileHls?startPos:undefined,
-      onReady:()=>{
+      subtitleFontSize:playbackSettingsRef.current.subtitleFontSize ?? 40,
+      showArtControls:true,
+      preload:mobileCompatMode||activeMobileDirectStream?'auto':'metadata',
+      onReady:(video)=>{
         video.playbackRate=playbackSettingsRef.current.playbackRate
         video.volume=playbackSettingsRef.current.rememberVolume?playbackSettingsRef.current.volume:1
         video.muted=playbackSettingsRef.current.defaultMuted
@@ -550,7 +635,7 @@ export default function AppShell(){
       onFatalError:(message)=>{
         if(!mobileCompatMode&&activeMobileHls&&webPlayback.playbackMode!=='hls-transcode'&&!mobileAutoFallbackRef.current&&webPlayback.transcodeHlsUrl){
           mobileAutoFallbackRef.current=true
-          mobilePendingRestoreRef.current=video.currentTime||playbackPosition.current
+          mobilePendingRestoreRef.current=videoRef.current?.currentTime||playbackPosition.current
           setPlayerError('')
           setMobileCompatDeinterlace(false)
           setMobileCompatMode(true)
@@ -558,16 +643,66 @@ export default function AppShell(){
         }
         setPlayerError(message)
       },
+      onPlay:()=>recordWebPlayback(),
+      onPause:()=>saveCurrentPosition(),
+      onCanPlay:(video)=>{if((mobileCompatMode||activeMobileDirectStream)&&video.paused)void video.play().catch(()=>undefined)},
+      onVolumeChange:()=>onVideoVolumeChange(),
+      onError:(video)=>{setPlayerError(formatVideoError(video))},
+      onEnded:()=>handleWebPlaybackEnded(),
+      onTimeUpdate:(video)=>{playbackPosition.current=Math.floor(video.currentTime);if(Date.now()-lastPositionSave.current>10000){lastPositionSave.current=Date.now();saveCurrentPosition()}},
+      onLoadedMetadata:(video)=>{
+        video.playbackRate=playbackSettingsRef.current.playbackRate
+        video.volume=playbackSettingsRef.current.rememberVolume?playbackSettingsRef.current.volume:1
+        video.muted=playbackSettingsRef.current.defaultMuted
+        if(!activeMobileHls&&!mobileCompatMode&&!activeMobileDirectStream&&!webPlayback.isMultiFile&&playbackSettingsRef.current.rememberProgress&&resumePosition>0&&video.duration>0)
+          video.currentTime=Math.min(resumePosition,Math.max(0,video.duration-1))
+        if(isMobile&&!mobileFullscreenAttemptedRef.current){
+          mobileFullscreenAttemptedRef.current=true
+          window.setTimeout(()=>enterMobileFullscreen(),50)
+        }
+      },
     })
-    return()=>detach()
-  },[isMobile,webPlayback?.url,playbackSettingsLoaded,activeMobileSrc,activeMobileHls,resumePosition,mobileCompatMode,mobileReloadNonce])
+    mobileArtHandleRef.current=handle
+    videoRef.current=handle.video
+    return()=>{
+      handle.destroy()
+      if(mobileArtHandleRef.current===handle) mobileArtHandleRef.current=null
+      if(videoRef.current===handle.video) videoRef.current=null
+    }
+  },[isMobile,webPlayback?.url,playbackSettingsLoaded,activeMobileSrc,activeMobileHls,activeMobileDirectStream,resumePosition,mobileCompatMode,mobileReloadNonce])
+  useEffect(()=>{
+    const video=videoRef.current
+    if(!isMobile||!video)return
+    for(const existing of Array.from(video.querySelectorAll('track[data-lmm-track="1"]'))) existing.remove()
+    mobileSubtitles.forEach((track, idx) => {
+      const subSrc = resolvePlaybackUrl(track.url)
+      if (!subSrc) return
+      const el = document.createElement('track')
+      el.setAttribute('data-lmm-track', '1')
+      el.kind = 'subtitles'
+      el.label = track.label
+      el.srclang = track.language
+      el.src = subSrc
+      el.default = idx === 0
+      video.appendChild(el)
+    })
+  },[isMobile,mobileSubtitles,activeMobileSrc,mobileReloadNonce])
   const videoElement = webPlayback && playbackSettingsLoaded ? (
-    <video ref={videoRef} key={webPlayback.url} preload={mobileCompatMode ? 'auto' : 'metadata'} controls autoPlay {...inlineAttrs} onPlay={recordWebPlayback} onPause={saveCurrentPosition} onCanPlay={event=>{if(mobileCompatMode&&event.currentTarget.paused)void event.currentTarget.play().catch(()=>undefined)}} onVolumeChange={onVideoVolumeChange} onError={event=>{setPlayerError(formatVideoError(event.currentTarget))}} onEnded={handleWebPlaybackEnded} onTimeUpdate={()=>{const video=videoRef.current;if(!video)return;playbackPosition.current=Math.floor(video.currentTime);if(Date.now()-lastPositionSave.current>10000){lastPositionSave.current=Date.now();saveCurrentPosition()}}} onLoadedMetadata={event=>{const video=event.currentTarget;video.playbackRate=playbackSettings.playbackRate;video.volume=playbackSettings.rememberVolume?playbackSettings.volume:1;video.muted=playbackSettings.defaultMuted;if(!activeMobileHls&&!mobileCompatMode&&!webPlayback.isMultiFile&&playbackSettings.rememberProgress&&resumePosition>0&&video.duration>0)video.currentTime=Math.min(resumePosition,Math.max(0,video.duration-1));if(isMobile&&!mobileFullscreenAttemptedRef.current){mobileFullscreenAttemptedRef.current=true;window.setTimeout(()=>enterMobileFullscreen(),50)}}} style={{width:'100%',minHeight:0,flex:1,background:'#000',objectFit:'contain'}}>
-      {mobileSubtitles.map((track, idx) => {
-        const subSrc = resolvePlaybackUrl(track.url)
-        return subSrc ? <track key={`${track.index}:${subSrc}`} kind="subtitles" label={track.label} srcLang={track.language} src={subSrc} default={idx === 0} /> : null
-      })}
-    </video>
+    <Box
+      ref={mobileArtStageRef}
+      data-player-engine="artplayer"
+      sx={{
+        width:'100%',
+        minHeight:0,
+        flex:1,
+        bgcolor:'#000',
+        position:'relative',
+        zIndex:1,
+        isolation:'isolate',
+        '& .art-video-player': { width:'100% !important', height:'100% !important', background:'#000 !important' },
+        '& .art-video': { width:'100% !important', height:'100% !important', objectFit:'contain', background:'#000' },
+      }}
+    />
   ) : null
 
   const closeUpdateDialogLater = () => {
@@ -610,6 +745,8 @@ export default function AppShell(){
       ? {flex:1,minHeight:0,overflowY:'auto',overflowX:'hidden',WebkitOverflowScrolling:'touch',minWidth:0,bgcolor:pathname.startsWith('/settings')?'background.paper':undefined}
       : {overflowY:'auto',scrollbarGutter:'stable',minWidth:0,bgcolor:pathname.startsWith('/settings')?'background.paper':undefined,backgroundImage:(theme)=>pathname.startsWith('/settings')?'none':`radial-gradient(ellipse 80% 45% at 50% -10%, ${alpha(theme.palette.primary.main,theme.palette.mode==='dark'?0.08:0.05)}, transparent)`}}>
       <GlobalToastHost/>
+    <MediaStorageMigrationDoneDialog bridgeOnline={bridgeOnline === true}/>
+    <BackupDirectoryMigrationDoneDialog bridgeOnline={bridgeOnline === true}/>
       <Box sx={isMobile
         ? {pl:'max(8px, env(safe-area-inset-left))',pr:'max(8px, env(safe-area-inset-right))',pt:isMobileLandscape?'calc(6px + env(safe-area-inset-top))':'calc(8px + env(safe-area-inset-top))',pb:isMobileLandscape?'calc(48px + env(safe-area-inset-bottom))':'calc(58px + env(safe-area-inset-bottom))',minWidth:0}
         : {p:{xs:1.75,lg:2.25,xl:3},minWidth:0}}>
@@ -727,7 +864,9 @@ export default function AppShell(){
           <Typography variant="caption" sx={{ color: 'text.secondary' }}>
             {desktopUpdate.supported
               ? '点击「一键更新」将走当前网络代理下载官方安装包、核对 SHA-256，通过后自动启动安装程序并退出软件。'
-              : '当前仅跳转到官方发布页面，不会在后台静默下载或强制覆盖安装。'}
+              : clientCapabilities().isPortableDesktop
+                ? '当前为绿色免安装便携版：点击「前往下载」获取新版便携版 .zip，解压覆盖程序文件即可（保留 portable-data 目录，不写入系统开始菜单与注册表）。'
+                : '当前仅跳转到官方发布页面，不会在后台静默下载或强制覆盖安装。'}
           </Typography>
         </Stack>
       </DialogContent>
@@ -745,6 +884,68 @@ export default function AppShell(){
         )}
       </DialogActions>
     </Dialog>
+    {guideHintOpen && !isMobile && (
+      <Paper
+        ref={guideHintCardRef}
+        elevation={10}
+        role="status"
+        aria-label="功能指南首次引导"
+        sx={{
+          position: 'fixed',
+          left: 236,
+          bottom: 20,
+          zIndex: (t) => t.zIndex.modal,
+          width: 316,
+          p: 1.65,
+          borderRadius: guideHintShrinking ? '28px' : 2.5,
+          border: '1px solid',
+          borderColor: alpha(theme.palette.primary.main, 0.45),
+          bgcolor: theme.palette.mode === 'dark' ? 'rgba(24,27,34,.96)' : 'rgba(255,255,255,.98)',
+          backdropFilter: 'blur(12px)',
+          boxShadow: guideHintShrinking
+            ? `0 8px 28px ${alpha(theme.palette.primary.main, 0.36)}`
+            : `0 16px 42px rgba(0,0,0,${theme.palette.mode === 'dark' ? '0.45' : '0.16'})`,
+          willChange: 'transform, opacity',
+          ...(guideHintShrinking && guideHintDelta ? {
+            transform: `translate3d(${guideHintDelta.dx.toFixed(1)}px, ${guideHintDelta.dy.toFixed(1)}px, 0) scale(0.08)`,
+            opacity: 0.08,
+            transition: `transform ${SHRINK_ANIMATION_MS}ms cubic-bezier(0.4, 0, 0.2, 1), opacity ${SHRINK_ANIMATION_MS}ms cubic-bezier(0.4, 0, 0.2, 1), border-radius ${SHRINK_ANIMATION_MS}ms cubic-bezier(0.4, 0, 0.2, 1)`,
+            pointerEvents: 'none',
+          } : undefined),
+        }}
+      >
+        <Stack spacing={1}>
+          <Stack direction="row" spacing={1} sx={{ alignItems: 'center', justifyContent: 'space-between' }}>
+            <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center' }}>
+              <MenuBookRoundedIcon color="primary" sx={{ fontSize: 19 }}/>
+              <Typography variant="subtitle2" sx={{ fontWeight: 850 }}>内置「功能指南」随时可用</Typography>
+            </Stack>
+            <IconButton size="small" aria-label="关闭功能指南引导" onClick={dismissGuideHint} sx={{ p: 0.25, color: 'text.secondary' }}>
+              <CloseRoundedIcon sx={{ fontSize: 16 }}/>
+            </IconButton>
+          </Stack>
+          <Typography variant="caption" sx={{ color: 'text.secondary', lineHeight: 1.55 }}>
+            离线图文手册、全按钮速查与跨页聚光灯操作指引都在左下角「指南」里，第一次上手或找功能随时点开。
+          </Typography>
+          <Stack direction="row" spacing={1} sx={{ justifyContent: 'flex-end', pt: 0.25 }}>
+            <Button size="small" color="inherit" onClick={dismissGuideHint} sx={{ color: 'text.secondary' }}>
+              知道了
+            </Button>
+            <Button
+              size="small"
+              variant="contained"
+              onClick={() => {
+                markLandingCueSeen(GUIDE_ONBOARDING_SEEN_KEY)
+                setGuideHintOpen(false)
+                navigate('/guide')
+              }}
+            >
+              立即看看
+            </Button>
+          </Stack>
+        </Stack>
+      </Paper>
+    )}
     <GuideSpotlightOverlay/>
   </Box>
 }

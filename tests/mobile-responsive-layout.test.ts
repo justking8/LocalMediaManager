@@ -12,7 +12,8 @@ test('mobile LAN layout configures safe viewport, drawer, bottom nav, landscape 
   assert.match(shell, /\(pointer:\s*coarse\) and \(max-height:540px\)/)
   assert.match(shell, /<Drawer\b/)
   assert.match(shell, /<BottomNavigation\b/)
-  assert.match(shell, /isMobile \? \{\} : \(\{ playsInline: true/)
+  assert.match(shell, /mountArtPlayerCore/)
+  assert.match(shell, /showArtControls:true/)
   assert.match(shell, /enterMobileFullscreen/)
   assert.match(shell, /safe-area-inset-bottom/)
   assert.match(shell, /safe-area-inset-left/)
@@ -52,7 +53,7 @@ test('mobile UI polish prevents horizontal overflow, removes redundant top bar, 
   const actorDetail = readFileSync(resolve(root, 'src/pages/ActorDetailPage.tsx'), 'utf8')
 
   assert.match(shell, /max-height:540px\) and \(max-width:1024px\)/)
-  assert.match(shell, /preload=\{mobileCompatMode \? 'auto' : 'metadata'\}/)
+  assert.match(shell, /preload:mobileCompatMode\|\|activeMobileDirectStream\?'auto':'metadata'/)
   assert.doesNotMatch(shell, /aria-label="打开菜单"/)
   assert.match(detail, /display:\s*\{\s*xs:\s*'none',\s*md:\s*'block'\s*\}/)
   assert.doesNotMatch(detail, /资料状态与文件管理/)

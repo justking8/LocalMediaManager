@@ -24,34 +24,42 @@ public sealed class OnnxPersonDetectionService : IPersonDetectionService, IDispo
 {
     private const int InputSize = 300;
     private const float MinimumConfidence = 0.35f;
-    private readonly InferenceSession? session;
+    private readonly string modelPath;
+    private readonly Lazy<(InferenceSession? Session, string? UnavailableReason)> sessionState;
     private readonly AiInferenceQueue? inferenceQueue;
-    private readonly string? unavailableReason;
 
     public OnnxPersonDetectionService(string modelPath, AiInferenceQueue? inferenceQueue = null)
     {
+        this.modelPath = modelPath;
         this.inferenceQueue = inferenceQueue;
+        // Lazy-load the native ONNX Runtime and SSD model on first actual detection/probe call
+        // rather than blocking server startup (~3.5s saved on every desktop/NAS launch).
+        sessionState = new Lazy<(InferenceSession?, string?)>(LoadSession, LazyThreadSafetyMode.ExecutionAndPublication);
+    }
+
+    private (InferenceSession? Session, string? UnavailableReason) LoadSession()
+    {
         try
         {
             if (!File.Exists(modelPath))
-            {
-                unavailableReason = $"人物检测模型不存在：{modelPath}";
-                return;
-            }
-            session = new InferenceSession(modelPath, new Microsoft.ML.OnnxRuntime.SessionOptions { IntraOpNumThreads = 1, InterOpNumThreads = 1 });
+                return (null, $"人物检测模型不存在：{modelPath}");
+            var loaded = new InferenceSession(modelPath, new Microsoft.ML.OnnxRuntime.SessionOptions { IntraOpNumThreads = 1, InterOpNumThreads = 1 });
+            return (loaded, null);
         }
         catch (Exception error)
         {
-            unavailableReason = $"人物检测模型初始化失败：{error.Message}";
+            return (null, $"人物检测模型初始化失败：{error.Message}");
         }
     }
 
-    public bool IsAvailable => session is not null;
-    public string? UnavailableReason => unavailableReason;
+    public bool IsAvailable => sessionState.Value.Session is not null;
+    public string? UnavailableReason => sessionState.Value.UnavailableReason;
 
     public async Task<PersonDetectionResult> DetectAsync(string imagePath, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
-        if (session is null) return Unavailable(unavailableReason ?? "人物检测不可用。");
+        if (!File.Exists(modelPath)) return Unavailable($"人物检测模型不存在：{modelPath}");
+        if (sessionState.IsValueCreated && sessionState.Value.Session is null)
+            return Unavailable(sessionState.Value.UnavailableReason ?? "人物检测不可用。");
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(timeout);
         CancellationToken effectiveToken = timeoutCts.Token;
@@ -85,6 +93,8 @@ public sealed class OnnxPersonDetectionService : IPersonDetectionService, IDispo
 
     private PersonDetectionResult Detect(string imagePath)
     {
+        (InferenceSession? session, string? reason) = sessionState.Value;
+        if (session is null) return Unavailable(reason ?? "人物检测不可用。");
         using SKBitmap? source = SKBitmap.Decode(imagePath);
         if (source is null) throw new InvalidDataException("候选截图无法解码。");
         using var resized = source.Resize(new SKImageInfo(InputSize, InputSize, SKColorType.Rgb888x, SKAlphaType.Opaque), SKSamplingOptions.Default)
@@ -106,7 +116,7 @@ public sealed class OnnxPersonDetectionService : IPersonDetectionService, IDispo
             }
         }
 
-        string inputName = session!.InputMetadata.Keys.Single();
+        string inputName = session.InputMetadata.Keys.Single();
         using IDisposableReadOnlyCollection<DisposableNamedOnnxValue> outputs = session.Run(
             new[] { NamedOnnxValue.CreateFromTensor(inputName, tensor) });
         float[] boxes = Output(outputs, "detection_boxes").AsTensor<float>().ToArray();
@@ -142,5 +152,9 @@ public sealed class OnnxPersonDetectionService : IPersonDetectionService, IDispo
         outputs.First(value => value.Name.Contains(name, StringComparison.OrdinalIgnoreCase));
 
     private static PersonDetectionResult Unavailable(string reason) => new(false, false, 0, 0, 0, 1, reason);
-    public void Dispose() => session?.Dispose();
+    public void Dispose()
+    {
+        if (sessionState.IsValueCreated)
+            sessionState.Value.Session?.Dispose();
+    }
 }

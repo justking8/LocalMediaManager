@@ -268,12 +268,15 @@ export function GuideSpotlightOverlay() {
         currentRelay.currentStepIndex += 1
         currentRelay.expiresAt = Date.now() + RELAY_TTL_MS
         const hasMore = currentRelay.queue.length > 0
+        const nextIsSamePage = hasMore && Boolean(currentRelay.queue[0].samePage)
         if (!hasMore) clearGuideRelay()
         activateStep(next.target, next.title, next.tip, location.pathname, {
           stepIndex: currentRelay.currentStepIndex,
           totalSteps: currentRelay.totalSteps,
           hasNextStep: hasMore,
+          nextIsSamePage,
         })
+        setRelayWatchTick((v) => v + 1)
       }
     }, 320)
 

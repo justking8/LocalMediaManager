@@ -1,5 +1,9 @@
 import type { SupportedCookieSiteKey } from './types'
 
+export const BUILTIN_LTX_DOMAINS: readonly string[] = [
+  'ltxlib.dpdns.org',
+]
+
 export const BUILTIN_JAVBUS_DOMAINS: readonly string[] = [
   'www.javbus.com',
   'javbus.com',
@@ -65,6 +69,15 @@ function hostMatchesRule(hostname: string, rule: string): boolean {
   const bareRule = r.startsWith('www.') ? r.slice(4) : r
   const bareHost = h.startsWith('www.') ? h.slice(4) : h
   return bareHost === bareRule || h.endsWith(`.${bareRule}`)
+}
+
+export function isLtxDomain(hostname: string): boolean {
+  const host = extractHostname(hostname)
+  if (!host) return false
+  for (const domain of BUILTIN_LTX_DOMAINS) {
+    if (hostMatchesRule(host, domain)) return true
+  }
+  return false
 }
 
 export function isJavBusDomain(hostname: string, customDomains: readonly string[] = []): boolean {

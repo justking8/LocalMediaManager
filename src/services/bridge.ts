@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import { isDesktopClient, setClientServerMode, webServerOrigin } from '@/services/clientPlatform'
+import { isDesktopClient, setClientServerMode, setDesktopPortableMode, webServerOrigin } from '@/services/clientPlatform'
 import { selectLocalSaveLocation, writeLocalDownload } from '@/services/desktopFileDialogs'
 import { normalizeBridgeErrorMessage, readSuccessfulJson } from '@/services/bridgeResponse'
 import { httpStatusFallbackMessage, isNetworkFailure, translateBridgeError } from '@/utils/bridgeErrorTranslator'
@@ -50,7 +50,7 @@ import type {
   StorageLayoutMigrationPreview,
   StorageLayoutOnboardingStatus,
 } from '@/types/settings'
-import type { AmaneCookieSyncResult, AmaneCookieTestCommand, AmaneCookieTestResult, AmaneRemoteCookieStatus, AmaneSettings, AmaneToolStatus, AmaneWebSessionResult, AutomationCleanupItem, AutomationPlan, AutomationPlanRun, AutomationScheduleUpdate, BackupCreateCommand, BackupResult, BackupValidation, ClientPlaybackSettings, CustomAutomationPlan, CustomAutomationPlanRequest, DataSafetyOverview, DesktopUpdateDownloadCommand, DesktopUpdateDownloadStatus, DiagnosticsOverview, FfmpegPluginSettings, FfmpegToolStatus, FnosMediaPathSelection, FnosPathDisplayMappings, FnosScraperDeployCommand, FnosScraperDeployStatus, FnosScraperLogs, FnosScraperSettingsSyncResult, HealthCheckSnapshot, JavBusMirrorBatchTestResult, LogCleanupPreview, LogCleanupResult, MetaTubeSettings, MediaDirectoryListing, MirrorHealthItem, PerformanceDiagnosticsStart, PerformanceDiagnosticsStatus, PersonDetectionStatus, ProviderConnectionResult, ProviderDiagnosticResult, RenameSettings, RestorePlan, RuntimeStorageInfo, ScraperVersionsOverview, SystemDiagnostic, UnifiedSettings, UnifiedSettingsSaveResult, UpdateCheckResult } from '@/types/settings'
+import type { AmaneCookieSyncResult, AmaneCookieTestCommand, AmaneCookieTestResult, AmaneRemoteCookieStatus, AmaneSettings, AmaneToolStatus, AmaneWebSessionResult, AutomationCleanupItem, AutomationPlan, AutomationPlanRun, AutomationScheduleUpdate, BackupCreateCommand, BackupDirectoryMigrationStatus, BackupResult, BackupValidation, ClientPlaybackSettings, CustomAutomationPlan, CustomAutomationPlanRequest, DataSafetyOverview, DesktopUpdateDownloadCommand, DesktopUpdateDownloadStatus, DiagnosticsOverview, FfmpegPluginSettings, FfmpegToolStatus, FnosMediaPathSelection, FnosPathDisplayMappings, FnosScraperDeployCommand, FnosScraperDeployStatus, FnosScraperLogs, FnosScraperSettingsSyncResult, HealthCheckSnapshot, JavBusMirrorBatchTestResult, LogCleanupPreview, LogCleanupResult, MediaStorageRootMigrationStatus, MetaTubeSettings, MediaDirectoryListing, MirrorHealthItem, PerformanceDiagnosticsStart, PerformanceDiagnosticsStatus, PersonDetectionStatus, ProviderConnectionResult, ProviderDiagnosticResult, RenameSettings, RestorePlan, RuntimeStorageInfo, ScraperVersionsOverview, SystemDiagnostic, UnifiedSettings, UnifiedSettingsSaveResult, UpdateCheckResult } from '@/types/settings'
 import type { ProviderDashboardItem, ProviderPlaygroundResult } from '@/types/providerEngine'
 import type { RemoteConnection, RemoteConnectionCommand, RemoteConnectionTestResult, RemoteDirectoryPage } from '@/types/remoteStorage'
 import type { AccessLockResult, AccessLockStatus } from '@/types/accessLock'
@@ -59,7 +59,7 @@ import { recordFrontendError } from '@/services/frontendErrorBuffer'
 
 const DEFAULT_SERVER_ORIGIN = 'http://127.0.0.1:47831'
 let configuredServerOrigin: string | undefined
-export interface ClientRuntimeSettings { serverMode: 'Local' | 'Remote'; serverUrl: string }
+export interface ClientRuntimeSettings { serverMode: 'Local' | 'Remote'; serverUrl: string; portableMode?: boolean }
 let clientRuntime: ClientRuntimeSettings | undefined
 
 export async function initializeClientRuntime() {
@@ -69,8 +69,9 @@ export async function initializeClientRuntime() {
       && typeof window !== 'undefined'
       && window.location.hostname === '127.0.0.1'
       && window.location.port === '1423'
-    clientRuntime = { serverMode: localPreview ? 'Local' : 'Remote', serverUrl: configuredServerOrigin }
+    clientRuntime = { serverMode: localPreview ? 'Local' : 'Remote', serverUrl: configuredServerOrigin, portableMode: false }
     setClientServerMode(clientRuntime.serverMode)
+    setDesktopPortableMode(false)
     return clientRuntime
   }
   try {
@@ -79,9 +80,10 @@ export async function initializeClientRuntime() {
     configuredServerOrigin = value.serverMode === 'Remote' ? value.serverUrl.trim().replace(/\/$/, '') : DEFAULT_SERVER_ORIGIN
   } catch {
     configuredServerOrigin = import.meta.env.VITE_LMM_SERVER_ORIGIN?.trim().replace(/\/$/, '') || DEFAULT_SERVER_ORIGIN
-    clientRuntime = { serverMode: 'Local', serverUrl: DEFAULT_SERVER_ORIGIN }
+    clientRuntime = { serverMode: 'Local', serverUrl: DEFAULT_SERVER_ORIGIN, portableMode: false }
   }
   setClientServerMode(clientRuntime.serverMode)
+  setDesktopPortableMode(Boolean(clientRuntime.portableMode))
   return clientRuntime
 }
 
@@ -100,8 +102,10 @@ async function saveClientRuntime(settings: ClientRuntimeSettings) {
   const saved = isDesktopClient() ? await invoke<ClientRuntimeSettings>('save_client_runtime', { settings: next }) : next
   clientRuntime = saved
   setClientServerMode(saved.serverMode)
+  setDesktopPortableMode(Boolean(saved.portableMode))
   configuredServerOrigin = saved.serverMode === 'Remote' ? saved.serverUrl : DEFAULT_SERVER_ORIGIN
   tokenPromise = undefined
+  cachedSessionToken = ''
   invalidateBridgeCache()
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent('lmm:runtime-changed', { detail: saved }))
@@ -119,6 +123,8 @@ export function serverOrigin() {
 export function currentClientRuntime() { return clientRuntime }
 
 export const LMM_DATA_CHANGED_EVENT = 'lmm:data-changed'
+export const LMM_MEDIA_ROOT_MIGRATION_EVENT = 'lmm:media-root-migration-updated'
+export const LMM_BACKUP_DIR_MIGRATION_EVENT = 'lmm:backup-dir-migration-updated'
 export { isSingleMovieUserStatePath, isUserStateOrPlaybackPath }
 
 const bridgeRequestTimeoutMs = 15_000
@@ -191,13 +197,26 @@ function sharedGet<T>(key: string, loader: () => Promise<T>): Promise<T> {
 }
 
 let tokenPromise: Promise<string> | undefined
+let cachedSessionToken = ''
 const sessionToken = (refresh = false) => {
-  if (refresh) tokenPromise = undefined
+  if (refresh) {
+    tokenPromise = undefined
+    cachedSessionToken = ''
+  }
   if (clientRuntime?.serverMode === 'Remote') return Promise.resolve('')
-  if (!isDesktopClient()) return Promise.resolve(import.meta.env.VITE_LMM_BRIDGE_TOKEN || '')
+  if (!isDesktopClient()) {
+    cachedSessionToken = import.meta.env.VITE_LMM_BRIDGE_TOKEN || ''
+    return Promise.resolve(cachedSessionToken)
+  }
   return tokenPromise ??= invoke<string>('bridge_session_token')
-    .then(token => token || import.meta.env.VITE_LMM_BRIDGE_TOKEN || '')
-    .catch(() => import.meta.env.VITE_LMM_BRIDGE_TOKEN || '')
+    .then(token => {
+      cachedSessionToken = token || import.meta.env.VITE_LMM_BRIDGE_TOKEN || ''
+      return cachedSessionToken
+    })
+    .catch(() => {
+      cachedSessionToken = import.meta.env.VITE_LMM_BRIDGE_TOKEN || ''
+      return cachedSessionToken
+    })
 }
 
 function parseBridgeError(body: string, status: number) {
@@ -909,6 +928,10 @@ export const bridge = {
   smartOrganization: (category?: SmartOrganizationCategoryKey, limit = 200, signal?: AbortSignal, refresh = false) => readSmartOrganization(category, limit, signal, refresh),
   ignoreMetadataIssues: (movieIds: number[]) => request<import('@/types/media').MetadataHealthIgnoreResult>('/api/smart-organization/metadata/ignore', { method: 'POST', body: JSON.stringify({ movieIds }) }),
   unignoreMetadataIssues: (movieIds: number[]) => request<import('@/types/media').MetadataHealthIgnoreResult>('/api/smart-organization/metadata/unignore', { method: 'POST', body: JSON.stringify({ movieIds }) }),
+  ignoreSubtitleIssues: (movieIds: number[]) => request<import('@/types/media').MetadataHealthIgnoreResult>('/api/smart-organization/subtitles/ignore', { method: 'POST', body: JSON.stringify({ movieIds }) }),
+  unignoreSubtitleIssues: (movieIds: number[]) => request<import('@/types/media').MetadataHealthIgnoreResult>('/api/smart-organization/subtitles/unignore', { method: 'POST', body: JSON.stringify({ movieIds }) }),
+  markHardcodedSubtitles: (movieIds: number[], hardcoded = true, deleteManagedSubtitles = false) =>
+    request<import('@/types/media').HardcodedSubtitleMarkResult>('/api/subtitles/mark-hardcoded', { method: 'POST', body: JSON.stringify({ movieIds, hardcoded, deleteManagedSubtitles }) }),
   previewBatchNumberRepair: (libraryId?: number, includeScraped = false) => request<import('@/types/media').BatchNumberRepairPreview>('/api/maintenance/number-repair/preview', { method: 'POST', body: JSON.stringify({ libraryId: libraryId || null, includeScraped }) }),
   executeBatchNumberRepair: (confirmationToken: string, movieIds?: number[], applySuffixTags = true) => request<import('@/types/media').BatchNumberRepairExecuteResult>('/api/maintenance/number-repair/execute', { method: 'POST', body: JSON.stringify({ confirmationToken, movieIds: movieIds ?? null, applySuffixTags }) }),
   backfillFilenameSuffixTags: (libraryId?: number) => request<import('@/types/media').FilenameSuffixBackfillResult>('/api/tags/apply-filename-suffixes', { method: 'POST', body: JSON.stringify({ libraryId: libraryId || null }) }, true, 5 * 60_000),
@@ -917,11 +940,12 @@ export const bridge = {
   controlQueuedImageRepairs: (taskIds: number[], action: 'pause' | 'resume' | 'cancel') => request<{ count: number; message: string }>('/api/smart-organization/images/repair-control', { method: 'POST', body: JSON.stringify({ taskIds, action }) }, true, bridgeRequestTimeoutMs, undefined, false),
   backfillSmartScreenshots: (movieIds?: number[], maxCount = 50) => request<import('@/types/media').SmartScreenshotBackfillResult>('/api/smart-organization/images/backfill-screenshots', { method: 'POST', body: JSON.stringify({ movieIds: movieIds?.length ? movieIds : null, maxCount }) }, true, 60_000),
   probeMedia: (id: number) => request<unknown>(`/api/media/${id}/probe`, { method: 'POST' }, true, 120_000, undefined, false),
-  accessLockStatus: () => request<AccessLockStatus>('/api/access-lock/status', undefined, true, 8_000, undefined, false, 3),
+  accessLockStatus: (transientRetries = 2) => request<AccessLockStatus>('/api/access-lock/status', undefined, true, 8_000, undefined, false, transientRetries),
   accessLockUnlock: (password: string, remember: boolean) => request<AccessLockResult>('/api/access-lock/unlock', { method: 'POST', body: JSON.stringify({ password, remember }) }, true, 15_000, undefined, false),
   accessLockReset: (securityAnswer: string, newPassword: string, confirmPassword: string) => request<AccessLockResult>('/api/access-lock/reset', { method: 'POST', body: JSON.stringify({ securityAnswer, newPassword, confirmPassword }) }, true, 15_000, undefined, false),
-  accessLockConfigure: (password: string, confirmPassword: string, securityQuestion: string, securityAnswer: string, currentPassword?: string) => request<AccessLockResult>('/api/access-lock/configure', { method: 'POST', body: JSON.stringify({ password, confirmPassword, securityQuestion, securityAnswer, currentPassword }) }, true, 15_000, undefined, false),
+  accessLockConfigure: (password: string, confirmPassword: string, securityQuestion: string, securityAnswer: string, currentPassword?: string, mode?: 'both' | 'password' | 'security') => request<AccessLockResult>('/api/access-lock/configure', { method: 'POST', body: JSON.stringify({ password, confirmPassword, securityQuestion, securityAnswer, currentPassword, ...(mode ? { mode } : {}) }) }, true, 15_000, undefined, false),
   accessLockDisable: (currentPassword?: string) => request<AccessLockResult>('/api/access-lock/disable', { method: 'POST', body: JSON.stringify({ currentPassword }) }, true, 15_000, undefined, false),
+  accessLockSetIdleAutoLock: (enabled: boolean) => request<AccessLockResult>('/api/access-lock/idle-auto-lock', { method: 'POST', body: JSON.stringify({ enabled }) }, true, 8_000, undefined, false),
   accessLockLock: () => request<AccessLockResult>('/api/access-lock/lock', { method: 'POST' }, true, 8_000, undefined, false),
   remoteConnections: () => request<RemoteConnection[]>('/api/remote-connections'),
   createRemoteConnection: (command: RemoteConnectionCommand) => request<RemoteConnection>('/api/remote-connections', { method: 'POST', body: JSON.stringify(command) }),
@@ -940,21 +964,23 @@ export const bridge = {
     token: string
     expiresAt: string
     url: string
-    playbackMode?: 'direct' | 'hls-mp4-ctts' | 'hls-remux' | 'hls-transcode'
+    playbackMode?: 'direct' | 'direct-stream' | 'hls-mp4-ctts' | 'hls-remux' | 'hls-transcode'
     hlsUrl?: string
     transcodeHlsUrl?: string
     durationSeconds?: number
     repairReason?: string
+    videoHeight?: number | null
   }>(`/api/videos/${dataId}/stream-ticket`),
   streamTicketFile: (dataId: number, mediaFileId: number) => request<{
     token: string
     expiresAt: string
     url: string
-    playbackMode?: 'direct' | 'hls-mp4-ctts' | 'hls-remux' | 'hls-transcode'
+    playbackMode?: 'direct' | 'direct-stream' | 'hls-mp4-ctts' | 'hls-remux' | 'hls-transcode'
     hlsUrl?: string
     transcodeHlsUrl?: string
     durationSeconds?: number
     repairReason?: string
+    videoHeight?: number | null
   }>(`/api/videos/${dataId}/media-files/${mediaFileId}/stream-ticket`),
   streamTicketState: (token: string, resourceId: number) => request<{ requested: boolean }>('/api/videos/stream-ticket-state',
     { method: 'POST', body: JSON.stringify({ token, resourceId }) }, true, 5000, undefined, false, 0),
@@ -1248,6 +1274,39 @@ export const bridge = {
   previewActorRepair: () => request<ActorRepairPreview>('/api/actors/repair-preview'),
   applyActorRepair: (confirmationToken: string) => request<MutationResult>('/api/actors/repair', { method: 'POST', body: JSON.stringify({ confirmationToken }) }),
   rollbackOperation: (auditId: number) => request<MutationResult>(`/api/operations/${auditId}/rollback`, { method: 'POST' }),
+  hardwareAccelStatus: () => request<{ available: boolean; backend: string; devicePath?: string | null; mode: string; summary: string }>('/api/settings/playback/hardware-accel', undefined, true, 15_000, undefined, false),
+  mediaStorageMigrationStatus: () => request<MediaStorageRootMigrationStatus>('/api/settings/media-storage/migration/status', undefined, true, 15_000, undefined, false),
+  acknowledgeMediaStorageMigration: () => request<MediaStorageRootMigrationStatus>('/api/settings/media-storage/migration/acknowledge', { method: 'POST' }, true, 15_000, undefined, false),
+  backupDirectoryMigrationStatus: () => request<BackupDirectoryMigrationStatus>('/api/settings/backup-directory/migration/status', undefined, true, 15_000, undefined, false),
+  acknowledgeBackupDirectoryMigration: () => request<BackupDirectoryMigrationStatus>('/api/settings/backup-directory/migration/acknowledge', { method: 'POST' }, true, 15_000, undefined, false),
+  stopPlaybackHls: (ticket?: string) => {
+    const body = JSON.stringify({ ticket: ticket?.trim() || null })
+    const dispatch = (session?: string) => {
+      try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+        const accessToken = currentAccessToken()
+        if (accessToken) headers['X-LMM-Access-Token'] = accessToken
+        if (session) headers['X-LMM-Session'] = session
+        void fetch(`${serverOrigin()}/api/playback/hls/stop`, {
+          method: 'POST',
+          headers,
+          body,
+          keepalive: true,
+        }).catch(() => undefined)
+      } catch {
+        // Best-effort cleanup on close/pagehide
+      }
+    }
+    if (clientRuntime?.serverMode === 'Remote' || !isDesktopClient()) {
+      dispatch(cachedSessionToken || import.meta.env.VITE_LMM_BRIDGE_TOKEN || '')
+      return
+    }
+    if (cachedSessionToken) {
+      dispatch(cachedSessionToken)
+      return
+    }
+    void sessionToken().then(token => dispatch(token)).catch(() => undefined)
+  },
 }
 
 configurePerformanceEventSink((events: PerformanceEvent[]) => request<PerformanceDiagnosticsStatus>('/api/performance-diagnostics/events', {

@@ -107,8 +107,10 @@ test('AppShell, SmartImage, MediaCard, and detail headers apply Scheme 2 polish 
   assert.match(desktopPlayback, /useCustomExternalPlayer/)
 
   const cinemaPlayer = read('src/components/FloatingCinemaPlayer.tsx')
+  const artCore = read('src/services/artPlayerCore.ts')
   assert.match(cinemaPlayer, /export function clampFreeRect/)
-  assert.match(cinemaPlayer, /crossOrigin="anonymous"/)
+  assert.match(cinemaPlayer, /mountArtPlayerCore/)
+  assert.match(artCore, /crossOrigin:\s*'anonymous'/)
   assert.match(cinemaPlayer, /uploadMovieImage\(playback\.movieId,\s*'Screenshot'/)
   assert.match(cinemaPlayer, /lmm:movie-images-updated/)
   assert.match(cinemaPlayer, /aria-label="截图"/)
@@ -197,7 +199,7 @@ test('AppShell, SmartImage, MediaCard, and detail headers apply Scheme 2 polish 
   assert.match(cinemaPlayer, /cinema-hover-preview/)
   assert.match(cinemaPlayer, /videoSubtitles/)
   assert.match(cinemaPlayer, /SubtitlesRoundedIcon/)
-  assert.match(cinemaPlayer, /preload=\{isCompatOrTranscode \? 'auto' : 'metadata'\}/)
+  assert.match(cinemaPlayer, /preload:\s*isCompatOrTranscode\s*\|\|\s*isDirectStream\s*\?\s*'auto'\s*:\s*'metadata'/)
   assert.match(cinemaPlayer, /正在加载视频/)
   assert.doesNotMatch(cinemaPlayer, /opacity:\s*paused\s*\?\s*1\s*:\s*0/)
 

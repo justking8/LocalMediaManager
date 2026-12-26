@@ -69,7 +69,21 @@ public sealed record UnifiedSettingsDto(
     Crawl4AiSettingsDto? Crawl4Ai = null,
     AiProviderSettingsDto? AiProvider = null);
 
-public sealed record UnifiedSettingsSaveResult(UnifiedSettingsDto Settings, IReadOnlyList<string> ChangedFields, string Message);
+public sealed record BackupDirectoryMigrationDto(
+    string SourceDirectory,
+    string TargetDirectory,
+    int CopiedFiles,
+    int SkippedExistingFiles,
+    long CopiedBytes,
+    long OldBackupBytes);
+
+public sealed record UnifiedSettingsSaveResult(
+    UnifiedSettingsDto Settings,
+    IReadOnlyList<string> ChangedFields,
+    string Message,
+    long? RootMigrationTaskId = null,
+    BackupDirectoryMigrationDto? BackupDirectoryMigration = null,
+    long? BackupMigrationTaskId = null);
 
 public sealed class SettingsSaveCoordinator(
     string databasePath,
@@ -79,7 +93,9 @@ public sealed class SettingsSaveCoordinator(
     NfoService nfo,
     PlaybackSettingsService playback,
     string? configuredImageRoot = null,
-    AmaneConfigSyncService? amaneConfigSync = null)
+    AmaneConfigSyncService? amaneConfigSync = null,
+    MediaStorageRootMigrationTaskService? rootMigrationTasks = null,
+    BackupDirectoryMigrationTaskService? backupMigrationTasks = null)
 {
     private static readonly Regex TemplateTokenRegex = new("\\{([^}]+)\\}", RegexOptions.Compiled);
     private readonly SemaphoreSlim legacyMigrationGate = new(1, 1);
@@ -202,10 +218,27 @@ public sealed class SettingsSaveCoordinator(
             }, [], "设置没有变化。");
 
         bool mediaStorageRootChanged = !string.Equals(before.MediaStorage.RootPath, clean.MediaStorage.RootPath, StringComparison.OrdinalIgnoreCase);
+        bool deferRootMigrationToBackground = mediaStorageRootChanged && rootMigrationTasks is not null;
+        if (mediaStorageRootChanged && rootMigrationTasks is not null && await rootMigrationTasks.HasActiveMigrationAsync(token))
+        {
+            throw new InvalidOperationException("当前已有媒体资源根目录迁移任务正在运行，请等待完成或先在「任务中心」取消后再更换目录。");
+        }
+        bool backupDirChanged = !string.Equals(
+            before.DataBackup.BackupDirectory,
+            clean.DataBackup.BackupDirectory,
+            StringComparison.OrdinalIgnoreCase);
+        bool deferBackupMigrationToBackground = backupDirChanged && backupMigrationTasks is not null;
+        if (deferBackupMigrationToBackground && await backupMigrationTasks!.HasActiveMigrationAsync(token))
+        {
+            throw new InvalidOperationException("当前已有备份目录迁移任务正在运行，请等待完成或先在「任务中心」取消后再更换目录。");
+        }
+        string? resolvedBackupRootBeforeSave = backupDirChanged
+            ? await DataSafetyService.ResolveBackupRootAsync(databasePath, token)
+            : null;
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite, token);
         await using SqliteTransaction transaction = (SqliteTransaction)await connection.BeginTransactionAsync(token);
         MediaStorageMigrationService.MigrationSummary? migrationSummary = null;
-        if (mediaStorageRootChanged)
+        if (mediaStorageRootChanged && !deferRootMigrationToBackground)
         {
             var oldRoots = new List<string>();
             if (!string.IsNullOrWhiteSpace(configuredImageRoot)) oldRoots.Add(configuredImageRoot);
@@ -267,7 +300,8 @@ public sealed class SettingsSaveCoordinator(
         await StoreAsync(connection, transaction, "dataBackup.enabled", clean.DataBackup.Enabled, "boolean", token);
         await StoreAsync(connection, transaction, "dataBackup.frequencyDays", clean.DataBackup.FrequencyDays, "integer", token);
         await StoreAsync(connection, transaction, "dataBackup.retentionCount", clean.DataBackup.RetentionCount, "integer", token);
-        await StoreAsync(connection, transaction, "dataBackup.backupDirectory", clean.DataBackup.BackupDirectory, "string", token);
+        string persistedBackupDirectory = deferBackupMigrationToBackground ? before.DataBackup.BackupDirectory : clean.DataBackup.BackupDirectory;
+        await StoreAsync(connection, transaction, "dataBackup.backupDirectory", persistedBackupDirectory, "string", token);
         await StoreAsync(connection, transaction, "scan.minFileSizeMb", clean.Scan.MinFileSizeMb, "number", token);
         await StoreAsync(connection, transaction, "scan.autoDownloadSubtitlesAfterScan", clean.Scan.AutoDownloadSubtitlesAfterScan, "boolean", token);
         await StoreAsync(connection, transaction, "scan.subtitleDownloadLanguage", clean.Scan.SubtitleDownloadLanguage, "string", token);
@@ -278,7 +312,8 @@ public sealed class SettingsSaveCoordinator(
         await StoreAsync(connection, transaction, "system.globalShortcutsEnabled", clean.System.GlobalShortcutsEnabled, "boolean", token);
         await StoreAsync(connection, transaction, "system.autoCheckUpdates", clean.System.AutoCheckUpdates, "boolean", token);
         await StoreAsync(connection, transaction, "system.recordDeletedMovieHistory", clean.System.RecordDeletedMovieHistory, "boolean", token);
-        await StoreAsync(connection, transaction, "mediaStorage.rootPath", clean.MediaStorage.RootPath, "string", token);
+        string persistedMediaRoot = deferRootMigrationToBackground ? before.MediaStorage.RootPath : clean.MediaStorage.RootPath;
+        await StoreAsync(connection, transaction, "mediaStorage.rootPath", persistedMediaRoot, "string", token);
         await StoreAsync(connection, transaction, "mediaStorage.directory.posters", clean.MediaStorage.PostersDirectory, "string", token);
         await StoreAsync(connection, transaction, "mediaStorage.directory.thumbnails", clean.MediaStorage.ThumbnailsDirectory, "string", token);
         await StoreAsync(connection, transaction, "mediaStorage.directory.fanart", clean.MediaStorage.FanartDirectory, "string", token);
@@ -304,16 +339,108 @@ public sealed class SettingsSaveCoordinator(
             LibraryCacheVersion.BumpMetadata(databasePath);
             SmartOrganizationReader.Invalidate(databasePath);
         }
-        if (mediaStorageRootChanged)
+        if (mediaStorageRootChanged && !deferRootMigrationToBackground)
             MediaStorageLegacyCleanupService.DeleteLegacyDirectories(clean.MediaStorage.RootPath);
-        if (mediaStorageRootChanged || changed.Contains("dataBackup", StringComparer.Ordinal))
+        if ((mediaStorageRootChanged && !deferRootMigrationToBackground)
+            || (changed.Contains("dataBackup", StringComparer.Ordinal) && !deferBackupMigrationToBackground))
             SignalFnOSStorageReconcile();
+        long? rootMigrationTaskId = null;
+        if (deferRootMigrationToBackground && rootMigrationTasks is not null)
+        {
+            var oldRoots = new List<string>();
+            if (!string.IsNullOrWhiteSpace(configuredImageRoot)) oldRoots.Add(configuredImageRoot);
+            if (!string.IsNullOrWhiteSpace(before.MediaStorage.RootPath)) oldRoots.Add(before.MediaStorage.RootPath);
+            string targetDbRoot = ResolvePostMigrationDbRoot(clean.MediaStorage.RootPath);
+            rootMigrationTaskId = await rootMigrationTasks.EnqueueAsync(
+                oldRoots,
+                before.MediaStorage.RootPath,
+                clean.MediaStorage.RootPath,
+                targetDbRoot,
+                IsFnOSManagedEnvironment(),
+                token);
+            clean = clean with { MediaStorage = clean.MediaStorage with { RootPath = before.MediaStorage.RootPath } };
+        }
+        DataSafetyService.BackupDirectoryCopySummary? backupCopySummary = null;
+        BackupDirectoryMigrationDto? backupDirectoryMigration = null;
+        long? backupMigrationTaskId = null;
+        if (backupDirChanged)
+        {
+            string newBackupRoot = !string.IsNullOrWhiteSpace(clean.DataBackup.BackupDirectory)
+                ? clean.DataBackup.BackupDirectory
+                : DataSafetyService.ResolveDefaultBackupRoot(databasePath);
+            IReadOnlyList<string> candidateSources = DataSafetyService.CollectCandidateBackupSources(
+                databasePath,
+                before.DataBackup.BackupDirectory,
+                resolvedBackupRootBeforeSave,
+                newBackupRoot);
+            string displaySourceRoot = candidateSources.Count > 0
+                ? string.Join("；", candidateSources)
+                : (!string.IsNullOrWhiteSpace(before.DataBackup.BackupDirectory)
+                    ? before.DataBackup.BackupDirectory
+                    : (resolvedBackupRootBeforeSave ?? DataSafetyService.ResolveDefaultBackupRoot(databasePath)));
+
+            if (deferBackupMigrationToBackground && backupMigrationTasks is not null)
+            {
+                backupMigrationTaskId = await backupMigrationTasks.EnqueueAsync(
+                    candidateSources,
+                    displaySourceRoot,
+                    newBackupRoot,
+                    clean.DataBackup.BackupDirectory,
+                    token);
+                clean = clean with { DataBackup = clean.DataBackup with { BackupDirectory = before.DataBackup.BackupDirectory } };
+            }
+            else
+            {
+                backupCopySummary = await DataSafetyService.CopyExistingBackupsFromSourcesAsync(candidateSources, newBackupRoot, token);
+                if (backupCopySummary.OldBackupBytes > 0
+                    && (backupCopySummary.CopiedFiles > 0 || backupCopySummary.SkippedExistingFiles > 0))
+                {
+                    backupDirectoryMigration = new BackupDirectoryMigrationDto(
+                        displaySourceRoot,
+                        newBackupRoot,
+                        backupCopySummary.CopiedFiles,
+                        backupCopySummary.SkippedExistingFiles,
+                        backupCopySummary.CopiedBytes,
+                        backupCopySummary.OldBackupBytes);
+                }
+            }
+        }
         string message = "设置已保存。";
-        if (migrationSummary is { CopiedFiles: > 0 } or { UpdatedRows: > 0 })
+        if (rootMigrationTaskId is > 0 && backupMigrationTaskId is > 0)
+        {
+            message = "设置已保存；已启动媒体资源目录与备份目录后台迁移任务，完成后将自动切换并弹窗提示。";
+        }
+        else if (rootMigrationTaskId is > 0)
+        {
+            message = "设置已保存；已启动媒体资源根目录后台迁移任务（低扰动流式校验复制），完成后将自动切换路径并弹窗提示。";
+        }
+        else if (backupMigrationTaskId is > 0)
+        {
+            message = "设置已保存；已启动备份目录后台迁移任务（流式 SHA-256 校验复制），完成后将自动切换目录并弹窗提示。";
+        }
+        else if (migrationSummary is { CopiedFiles: > 0 } or { UpdatedRows: > 0 })
         {
             string skipNote = migrationSummary.SkippedMissingFiles > 0 ? $"（跳过 {migrationSummary.SkippedMissingFiles} 条已失效记录）" : string.Empty;
             string fnosNote = IsFnOSManagedEnvironment() ? "，正在同步 NAS 挂载目录。" : "。";
             message = $"设置已保存；已自动迁移 {migrationSummary.CopiedFiles} 个媒体资源文件、更新 {migrationSummary.UpdatedRows} 条记录{skipNote}{fnosNote}";
+        }
+        else if (backupDirChanged)
+        {
+            if (backupCopySummary is { CopiedFiles: > 0 })
+            {
+                string sizeText = backupCopySummary.CopiedBytes >= 1024 * 1024
+                    ? $"{backupCopySummary.CopiedBytes / (1024.0 * 1024.0):0.1} MB"
+                    : $"{Math.Max(1, backupCopySummary.CopiedBytes / 1024.0):0.0} KB";
+                message = $"设置已保存；已将 {backupCopySummary.CopiedFiles} 个已有备份（{sizeText}）校验复制到新备份目录（旧目录原文件未删除），后续备份将直接写入新目录。";
+            }
+            else if (backupCopySummary is { SkippedExistingFiles: > 0 })
+            {
+                message = $"设置已保存；新备份目录已包含全部 {backupCopySummary.SkippedExistingFiles} 个已有备份，后续备份将直接写入新目录。";
+            }
+            else
+            {
+                message = "设置已保存；备份目录已更新，后续备份将直接写入新目录。";
+            }
         }
         if (amaneConfigSync is not null) {
             var sitesToSync = new List<string>();
@@ -344,8 +471,10 @@ public sealed class SettingsSaveCoordinator(
             Amane = cleanAmane with { SiteCookiesUpdateRequested = false },
             Crawl4Ai = resolvedCrawl4Ai with { ApiKeyUpdateRequested = false },
             AiProvider = resolvedAiProvider with { ApiKeyUpdateRequested = false },
-        }, changed, message);
+        }, changed, message, rootMigrationTaskId, backupDirectoryMigration, backupMigrationTaskId);
     }
+
+    internal static void TriggerFnOSStorageReconcile() => SignalFnOSStorageReconcile();
 
     /// <summary>
     /// Persists an auto-discovered local proxy port into metadata.network.proxyUrl inside a

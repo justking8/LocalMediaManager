@@ -126,7 +126,10 @@ internal sealed class OpenListStorageProvider(
         string? raw = data.TryGetProperty("raw_url", out JsonElement rawElement) ? rawElement.GetString() : null;
         if (string.IsNullOrWhiteSpace(raw) && data.TryGetProperty("url", out JsonElement urlElement)) raw = urlElement.GetString();
         if (string.IsNullOrWhiteSpace(raw)) throw new InvalidOperationException("OpenList 未返回可播放直链。");
-        Uri resolved = Uri.TryCreate(raw, UriKind.Absolute, out Uri? absolute) ? absolute : new Uri(new Uri(context.BaseUrl.TrimEnd('/') + "/"), raw.TrimStart('/'));
+        Uri resolved = Uri.TryCreate(raw, UriKind.Absolute, out Uri? absolute)
+            && absolute.Scheme is "http" or "https"
+            ? absolute
+            : new Uri(new Uri(context.BaseUrl.TrimEnd('/') + "/"), raw.TrimStart('/'));
         return new(resolved.ToString(), ParseOpenListPlaybackHeaders(data, context), DateTimeOffset.UtcNow.AddMinutes(10));
     }
 
@@ -513,13 +516,24 @@ internal sealed class WebDavStorageProvider(
         XDocument document = XDocument.Parse(xml);
         XNamespace d = "DAV:";
         Uri baseUri = new(context.BaseUrl.TrimEnd('/') + "/");
-        string basePath = baseUri.AbsolutePath.TrimEnd('/');
-        string requestFull = new Uri(baseUri, (requestPath ?? "").TrimStart('/')).AbsolutePath.TrimEnd('/');
+        string basePath = SafeUnescapeUriPath(baseUri.AbsolutePath).TrimEnd('/');
+        string normalizedReq = (requestPath ?? "").Trim().Trim('/');
+        string requestFull = (string.IsNullOrEmpty(normalizedReq)
+            ? (string.IsNullOrEmpty(basePath) ? "/" : basePath)
+            : $"{basePath}/{normalizedReq}").TrimEnd('/');
         foreach (XElement response in document.Descendants(d + "response")) {
-            string? href = response.Element(d + "href")?.Value;
+            string? href = response.Element(d + "href")?.Value?.Trim();
             if (string.IsNullOrWhiteSpace(href)) continue;
-            string decoded = Uri.UnescapeDataString(href);
-            string full = Uri.TryCreate(decoded, UriKind.Absolute, out Uri? absolute) ? absolute.AbsolutePath : decoded;
+            // RFC 4918 <D:href> may be either a root-relative path (/dav/a%20b.mp4)
+            // or a full http(s):// URL. Extract AbsolutePath ONLY for true http(s)
+            // URLs BEFORE unescaping, so Linux does not misclassify "/dav/..." as a
+            // file:// URI (re-escaping spaces/CJK back to %20) and filenames with
+            // %23 (#) or %3F (?) are never truncated.
+            string rawPath = Uri.TryCreate(href, UriKind.Absolute, out Uri? absolute)
+                && absolute.Scheme is "http" or "https"
+                ? absolute.AbsolutePath
+                : href;
+            string full = SafeUnescapeUriPath(rawPath);
             string relative = full.TrimEnd('/');
             if (relative.Equals(requestFull, StringComparison.OrdinalIgnoreCase)) continue;
             string entryPath = relative;
@@ -537,6 +551,12 @@ internal sealed class WebDavStorageProvider(
             result.Add(new(name, NormalizePath(entryPath), isDir, size, modified));
         }
         return result;
+    }
+
+    private static string SafeUnescapeUriPath(string path)
+    {
+        try { return Uri.UnescapeDataString(path); }
+        catch (UriFormatException) { return path; }
     }
 
     private static async Task<HttpResponseMessage> SendPropfindAsync(HttpClient client, RemoteStorageContext context, string path, int depth, CancellationToken token)

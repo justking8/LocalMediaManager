@@ -6,7 +6,10 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicIsize, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -29,6 +32,275 @@ mod playback_relay;
 struct BridgeProcess(Mutex<Option<Child>>);
 struct BridgeSessionToken(Mutex<String>);
 struct BridgeLifecycle(Mutex<()>);
+#[derive(Default)]
+struct StartupWindowRevealState {
+    revealed: bool,
+    pending_maximize: bool,
+}
+struct StartupWindowReveal(Mutex<StartupWindowRevealState>);
+static APP_EXITING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+mod win_splash {
+    use super::{AtomicBool, AtomicIsize, Ordering};
+    use std::{mem::size_of, ptr, thread};
+    use windows_sys::Win32::{
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::Gdi::{
+            BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreatePen, CreateRoundRectRgn,
+            CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject,
+            PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
+            UpdateWindow, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_SINGLELINE,
+            DT_VCENTER, FF_SWISS, FW_BOLD, FW_NORMAL, NULL_BRUSH, OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS, TRANSPARENT,
+        },
+        System::LibraryLoader::GetModuleHandleW,
+        UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+            GetSystemMetrics, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+            ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, SM_CXSCREEN,
+            SM_CYSCREEN, SW_SHOWNOACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT,
+            WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        },
+    };
+
+    static SPLASH_HWND: AtomicIsize = AtomicIsize::new(0);
+    static SPLASH_CLOSED: AtomicBool = AtomicBool::new(false);
+
+    fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+        (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe extern "system" fn splash_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_ERASEBKGND => 1,
+            WM_PAINT => unsafe {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let rc = ps.rcPaint;
+                let w = rc.right - rc.left;
+                let h = rc.bottom - rc.top;
+
+                // Deep slate card background (#0F172A)
+                let bg = CreateSolidBrush(rgb(15, 23, 42));
+                FillRect(hdc, &rc, bg);
+                DeleteObject(bg as _);
+
+                // Top brand accent strip (#2563EB)
+                let strip_rc = RECT { left: 0, top: 0, right: w, bottom: 4 };
+                let accent = CreateSolidBrush(rgb(37, 99, 235));
+                FillRect(hdc, &strip_rc, accent);
+                DeleteObject(accent as _);
+
+                // Subtle 1px outer border (#1E293B)
+                let border_pen = CreatePen(PS_SOLID, 1, rgb(30, 41, 59));
+                let old_pen = SelectObject(hdc, border_pen as _);
+                let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                RoundRect(hdc, 0, 0, w, h, 18, 18);
+                SelectObject(hdc, old_brush);
+                SelectObject(hdc, old_pen);
+                DeleteObject(border_pen as _);
+
+                // Brand badge tile on the left (#2563EB)
+                let badge_brush = CreateSolidBrush(rgb(37, 99, 235));
+                let badge_pen = CreatePen(PS_SOLID, 1, rgb(59, 130, 246));
+                let prev_b = SelectObject(hdc, badge_brush as _);
+                let prev_p = SelectObject(hdc, badge_pen as _);
+                RoundRect(hdc, 28, 42, 76, 90, 14, 14);
+                SelectObject(hdc, prev_b);
+                SelectObject(hdc, prev_p);
+                DeleteObject(badge_brush as _);
+                DeleteObject(badge_pen as _);
+
+                SetBkMode(hdc, TRANSPARENT as i32);
+                let font_face = wide("Microsoft YaHei UI");
+
+                // "LM" inside badge
+                let badge_font = CreateFontW(
+                    20, 0, 0, 0, FW_BOLD as i32, 0, 0, 0,
+                    DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32,
+                    CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
+                    (DEFAULT_PITCH | FF_SWISS) as u32, font_face.as_ptr(),
+                );
+                let old_f = SelectObject(hdc, badge_font as _);
+                SetTextColor(hdc, rgb(255, 255, 255));
+                let mut badge_rc = RECT { left: 28, top: 42, right: 76, bottom: 90 };
+                let badge_txt = wide("LM");
+                DrawTextW(hdc, badge_txt.as_ptr(), -1, &mut badge_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(hdc, old_f);
+                DeleteObject(badge_font as _);
+
+                // Main title
+                let title_font = CreateFontW(
+                    22, 0, 0, 0, FW_BOLD as i32, 0, 0, 0,
+                    DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32,
+                    CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
+                    (DEFAULT_PITCH | FF_SWISS) as u32, font_face.as_ptr(),
+                );
+                let old_f = SelectObject(hdc, title_font as _);
+                SetTextColor(hdc, rgb(248, 250, 252));
+                let mut title_rc = RECT { left: 92, top: 38, right: w - 24, bottom: 68 };
+                let title_txt = wide("Local Media Manager");
+                DrawTextW(hdc, title_txt.as_ptr(), -1, &mut title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(hdc, old_f);
+                DeleteObject(title_font as _);
+
+                // Subtitle
+                let sub_font = CreateFontW(
+                    15, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0,
+                    DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32,
+                    CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
+                    (DEFAULT_PITCH | FF_SWISS) as u32, font_face.as_ptr(),
+                );
+                let old_f = SelectObject(hdc, sub_font as _);
+                SetTextColor(hdc, rgb(148, 163, 184));
+                let mut sub_rc = RECT { left: 92, top: 68, right: w - 24, bottom: 94 };
+                let sub_txt = wide("正在初始化运行环境与本地服务，请稍候…");
+                DrawTextW(hdc, sub_txt.as_ptr(), -1, &mut sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+                // Subtle footer version
+                SetTextColor(hdc, rgb(100, 116, 139));
+                let mut ver_rc = RECT { left: 28, top: h - 32, right: w - 24, bottom: h - 12 };
+                let ver_txt = wide(concat!("v", env!("CARGO_PKG_VERSION"), " · 本地优先多媒体管理"));
+                DrawTextW(hdc, ver_txt.as_ptr(), -1, &mut ver_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(hdc, old_f);
+                DeleteObject(sub_font as _);
+
+                EndPaint(hwnd, &ps);
+                0
+            },
+            WM_CLOSE => unsafe {
+                DestroyWindow(hwnd);
+                0
+            },
+            WM_DESTROY => unsafe {
+                PostQuitMessage(0);
+                0
+            },
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    pub fn show() {
+        if SPLASH_CLOSED.load(Ordering::SeqCst) {
+            return;
+        }
+        thread::spawn(|| unsafe {
+            if SPLASH_CLOSED.load(Ordering::SeqCst) {
+                return;
+            }
+            let hinstance = GetModuleHandleW(ptr::null());
+            let class_name = wide("LmmNativeSplashWindowClass");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(splash_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: ptr::null_mut(),
+                hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+                hbrBackground: ptr::null_mut(),
+                lpszMenuName: ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+            };
+            let _ = RegisterClassW(&wc);
+
+            let width = 410;
+            let height = 148;
+            let screen_w = GetSystemMetrics(SM_CXSCREEN).max(width);
+            let screen_h = GetSystemMetrics(SM_CYSCREEN).max(height);
+            let x = (screen_w - width) / 2;
+            let y = (screen_h - height) / 2;
+
+            let title = wide("Local Media Manager");
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP | WS_VISIBLE,
+                x, y, width, height,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                hinstance,
+                ptr::null(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+            let rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, 18, 18);
+            if !rgn.is_null() {
+                SetWindowRgn(hwnd, rgn, 1);
+            }
+            SPLASH_HWND.store(hwnd as isize, Ordering::SeqCst);
+            if SPLASH_CLOSED.load(Ordering::SeqCst) {
+                let _ = DestroyWindow(hwnd);
+                SPLASH_HWND.store(0, Ordering::SeqCst);
+                return;
+            }
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            UpdateWindow(hwnd);
+
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            SPLASH_HWND.store(0, Ordering::SeqCst);
+            let _ = size_of::<MSG>();
+        });
+    }
+
+    pub fn close() {
+        SPLASH_CLOSED.store(true, Ordering::SeqCst);
+        let raw = SPLASH_HWND.swap(0, Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                PostMessageW(raw as HWND, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win_splash {
+    pub fn show() {}
+    pub fn close() {}
+}
+
+fn reveal_main_window_and_close_splash(app: &AppHandle) {
+    win_splash::close();
+    let should_maximize = app
+        .try_state::<StartupWindowReveal>()
+        .map(|state| {
+            let mut guard = state.0.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.revealed {
+                return None;
+            }
+            guard.revealed = true;
+            Some(guard.pending_maximize)
+        })
+        .unwrap_or(Some(false));
+
+    let Some(maximize_after_show) = should_maximize else {
+        return;
+    };
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        if maximize_after_show {
+            let _ = window.maximize();
+        }
+        let _ = window.set_focus();
+    }
+}
 
 struct BridgeJobObject {
     #[cfg(windows)]
@@ -148,6 +420,15 @@ fn normalize_dialog_path_key(path: &Path) -> String {
 struct ClientRuntimeSettings {
     server_mode: String,
     server_url: String,
+    #[serde(default)]
+    portable_mode: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedClientRuntimeSettings<'a> {
+    server_mode: &'a str,
+    server_url: &'a str,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -426,7 +707,11 @@ fn restore_and_track_main_window(app: &tauri::App, test_mode: bool) {
             }
         }
         if clamped.maximized && !test_mode {
-            let _ = window.maximize();
+            if let Some(reveal) = app.try_state::<StartupWindowReveal>() {
+                reveal.0.lock().unwrap_or_else(|p| p.into_inner()).pending_maximize = true;
+            } else {
+                let _ = window.maximize();
+            }
         }
         Some(clamped)
     } else if let Some(&(_, _, work_w, work_h)) = monitors.first() {
@@ -526,14 +811,127 @@ impl Default for ClientPlaybackSettings {
 
 impl Default for ClientRuntimeSettings {
     fn default() -> Self {
-        Self { server_mode: "Local".into(), server_url: "http://127.0.0.1:47831".into() }
+        Self {
+            server_mode: "Local".into(),
+            server_url: "http://127.0.0.1:47831".into(),
+            portable_mode: is_portable_mode(),
+        }
     }
 }
 
+const PORTABLE_DATA_DIR_NAME: &str = "portable-data";
+
+fn detect_portable_root_from_exe(exe_path: Option<&Path>, env_portable: bool) -> Option<PathBuf> {
+    let exe_dir = exe_path?.parent()?;
+    if env_portable
+        || exe_dir.join("portable.flag").is_file()
+        || exe_dir.join("portable.txt").is_file()
+    {
+        return Some(exe_dir.to_path_buf());
+    }
+    None
+}
+
+fn portable_root() -> Option<PathBuf> {
+    let exe_path = std::env::current_exe().ok();
+    let env_portable = std::env::var("LMM_PORTABLE_MODE").ok().as_deref() == Some("1");
+    detect_portable_root_from_exe(exe_path.as_deref(), env_portable)
+}
+
+fn is_portable_mode() -> bool {
+    portable_root().is_some()
+}
+
+fn portable_data_base() -> Option<PathBuf> {
+    portable_root().map(|dir| dir.join(PORTABLE_DATA_DIR_NAME))
+}
+
+fn portable_webview_data_dir() -> Option<PathBuf> {
+    portable_data_base().map(|base| base.join("webview2"))
+}
+
+fn portable_cache_dir() -> Option<PathBuf> {
+    portable_data_base().map(|base| base.join("cache"))
+}
+
+fn is_protected_windows_directory_with_roots(path: &Path, protected_roots: &[&str]) -> bool {
+    let normalized = normalize_dialog_path_key(path);
+    protected_roots.iter().any(|root| {
+        let root_norm = normalize_dialog_path_key(Path::new(root));
+        if root_norm.is_empty() {
+            return false;
+        }
+        normalized == root_norm
+            || normalized
+                .strip_prefix(&root_norm)
+                .is_some_and(|rest| rest.starts_with('\\'))
+    })
+}
+
+fn is_protected_windows_directory(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut owned = Vec::<String>::new();
+        for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "SystemRoot"] {
+            if let Ok(val) = std::env::var(key) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    owned.push(trimmed.to_string());
+                }
+            }
+        }
+        owned.push("C:\\Program Files".to_string());
+        owned.push("C:\\Program Files (x86)".to_string());
+        owned.push("C:\\Windows".to_string());
+        let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+        is_protected_windows_directory_with_roots(path, &refs)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn validate_portable_root_writable(portable_dir: &Path) -> Result<PathBuf, String> {
+    if is_protected_windows_directory(portable_dir) {
+        return Err(format!(
+            "便携版位于受系统保护的目录（{}），无法就地保存便携数据。\n\n请将整个便携版文件夹移动或解压到非系统保护目录（例如 D:\\工具\\LocalMediaManager 或移动硬盘）后再启动。",
+            portable_dir.display()
+        ));
+    }
+    let data_dir = portable_dir.join(PORTABLE_DATA_DIR_NAME);
+    fs::create_dir_all(&data_dir).map_err(|error| {
+        format!(
+            "便携版目录不可写（{}）：{error}\n\n请将整个便携版文件夹移动或解压到可写目录后再启动。",
+            portable_dir.display()
+        )
+    })?;
+    let probe = data_dir.join(format!(".lmm-portable-probe-{}.tmp", Uuid::new_v4().simple()));
+    fs::write(&probe, b"ok").map_err(|error| {
+        format!(
+            "便携版目录缺少写入权限（{}）：{error}\n\n请将整个便携版文件夹移动到可写磁盘或移动硬盘后再启动。",
+            portable_dir.display()
+        )
+    })?;
+    let _ = fs::remove_file(&probe);
+    Ok(data_dir)
+}
+
 fn runtime_root(app: &AppHandle) -> PathBuf {
-    std::env::var_os("LMM_RUNTIME_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("runtime")).join("runtime"))
+    if let Some(value) = std::env::var_os("LMM_RUNTIME_ROOT") {
+        let path = PathBuf::from(value);
+        if !path.as_os_str().is_empty() {
+            return path;
+        }
+    }
+    if let Some(base) = portable_data_base() {
+        return base.join("runtime");
+    }
+    app.path()
+        .app_config_dir()
+        .unwrap_or_else(|_| PathBuf::from("runtime"))
+        .join("runtime")
 }
 
 fn summarize_server_url(value: &str) -> String {
@@ -552,15 +950,19 @@ fn summarize_server_url(value: &str) -> String {
 }
 
 fn read_runtime(app: &AppHandle) -> ClientRuntimeSettings {
+    let portable = is_portable_mode();
     if let Some(env_url) = std::env::var("LMM_REMOTE_SERVER_URL").ok().map(|v| v.trim().trim_end_matches('/').to_string()).filter(|v| !v.is_empty()) {
         return ClientRuntimeSettings {
             server_mode: "Remote".into(),
             server_url: env_url,
+            portable_mode: portable,
         };
     }
     let path = runtime_root(app).join("client-runtime.json");
     let Ok(bytes) = fs::read(&path) else { return ClientRuntimeSettings::default() };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    let mut parsed: ClientRuntimeSettings = serde_json::from_slice(&bytes).unwrap_or_default();
+    parsed.portable_mode = portable;
+    parsed
 }
 
 fn remote_secrets_path(app: &AppHandle) -> PathBuf {
@@ -586,7 +988,11 @@ fn persist_runtime(app: &AppHandle, value: &ClientRuntimeSettings) -> Result<(),
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let path = root.join("client-runtime.json");
     let tmp = root.join("client-runtime.json.tmp");
-    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    let persisted = PersistedClientRuntimeSettings {
+        server_mode: &value.server_mode,
+        server_url: &value.server_url,
+    };
+    let bytes = serde_json::to_vec_pretty(&persisted).map_err(|e| e.to_string())?;
     fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
@@ -600,6 +1006,7 @@ fn normalized_runtime(settings: ClientRuntimeSettings) -> Result<ClientRuntimeSe
     Ok(ClientRuntimeSettings {
         server_mode: mode.into(),
         server_url: if mode == "Local" { "http://127.0.0.1:47831".into() } else { url },
+        portable_mode: is_portable_mode(),
     })
 }
 
@@ -610,6 +1017,9 @@ fn data_root(app: &AppHandle) -> Result<PathBuf, String> {
             return Ok(value);
         }
     }
+    if let Some(base) = portable_data_base() {
+        return Ok(base);
+    }
     app.path()
         .app_local_data_dir()
         .map(|path| path.join("数据"))
@@ -617,7 +1027,7 @@ fn data_root(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn ensure_data_root(root: &Path) -> Result<(), String> {
-    for child in ["data", "config", "logs", "MediaStorage"] {
+    for child in ["data", "config", "logs", "MediaStorage", "cache"] {
         fs::create_dir_all(root.join(child))
             .map_err(|error| format!("无法创建本地数据目录 {}：{error}", root.join(child).display()))?;
     }
@@ -625,12 +1035,19 @@ fn ensure_data_root(root: &Path) -> Result<(), String> {
 }
 
 fn log_root(app: &AppHandle) -> PathBuf {
-    std::env::var_os("LMM_LOG_ROOT").map(PathBuf::from).unwrap_or_else(|| {
-        app.path()
-            .app_local_data_dir()
-            .map(|path| path.join("logs"))
-            .unwrap_or_else(|_| PathBuf::from("logs"))
-    })
+    if let Some(value) = std::env::var_os("LMM_LOG_ROOT") {
+        let path = PathBuf::from(value);
+        if !path.as_os_str().is_empty() {
+            return path;
+        }
+    }
+    if let Some(base) = portable_data_base() {
+        return base.join("logs");
+    }
+    app.path()
+        .app_local_data_dir()
+        .map(|path| path.join("logs"))
+        .unwrap_or_else(|_| PathBuf::from("logs"))
 }
 
 fn migration_args_for_data_root(root: &Path) -> &'static [&'static str] {
@@ -677,6 +1094,16 @@ fn run_local_migration(app: &AppHandle, root: &Path) -> Result<(), String> {
     command.env("LMM_NEXT_DATA_ROOT", root);
     command.env("LMM_DATA_ROOT", root);
     command.env("LMM_LEGACY_ROOT", root);
+    if is_portable_mode() {
+        let media_storage = root.join("MediaStorage");
+        let cache_dir = root.join("cache");
+        let _ = fs::create_dir_all(&media_storage);
+        let _ = fs::create_dir_all(&cache_dir);
+        command.env("LMM_PORTABLE_MODE", "1");
+        command.env("LMM_IMAGE_ROOT", &media_storage);
+        command.env("TEMP", &cache_dir);
+        command.env("TMP", &cache_dir);
+    }
     let label = if is_init { "数据库初始化" } else { "数据库升级" };
     configure_release_process(&mut command, &log_root(app).join("migration.log"))
         .map_err(|error| format!("{label}日志初始化失败：{error}"))?;
@@ -687,16 +1114,41 @@ fn run_local_migration(app: &AppHandle, root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_local_bridge(app: &AppHandle, root: &Path) -> Result<(Child, String), String> {
-    let token = Uuid::new_v4().simple().to_string();
+fn has_explicit_migration_binary() -> bool {
+    std::env::var_os("LMM_MIGRATION_PATH")
+        .map(PathBuf::from)
+        .map(|path| path.is_file())
+        .unwrap_or(false)
+}
+
+fn spawn_local_bridge_with_token(
+    app: &AppHandle,
+    root: &Path,
+    token: &str,
+    auto_migrate: bool,
+) -> Result<Child, String> {
     let path = bridge_candidates_from(app)
         .into_iter()
         .find(|path| path.is_file())
         .ok_or_else(|| "Bridge 启动失败：未找到 Bridge 程序。".to_string())?;
     let mut command = Command::new(path);
-    command.env("LMM_BRIDGE_TOKEN", &token);
+    command.env("LMM_BRIDGE_TOKEN", token);
+    command.env("LMM_NEXT_DATA_ROOT", root);
     command.env("LMM_DATA_ROOT", root);
     command.env("LMM_LEGACY_ROOT", root);
+    if auto_migrate {
+        command.env("LMM_AUTO_MIGRATE", "1");
+    }
+    if is_portable_mode() {
+        let media_storage = root.join("MediaStorage");
+        let cache_dir = root.join("cache");
+        let _ = fs::create_dir_all(&media_storage);
+        let _ = fs::create_dir_all(&cache_dir);
+        command.env("LMM_PORTABLE_MODE", "1");
+        command.env("LMM_IMAGE_ROOT", &media_storage);
+        command.env("TEMP", &cache_dir);
+        command.env("TMP", &cache_dir);
+    }
     let log_path = log_root(app).join("bridge.log");
     let use_rotating_log = !cfg!(debug_assertions);
     if use_rotating_log {
@@ -712,6 +1164,13 @@ fn spawn_local_bridge(app: &AppHandle, root: &Path) -> Result<(Child, String), S
     if use_rotating_log {
         attach_rotating_process_logs(&mut child, log_path, MAX_LOG_BYTES);
     }
+    Ok(child)
+}
+
+#[allow(dead_code)]
+fn spawn_local_bridge(app: &AppHandle, root: &Path) -> Result<(Child, String), String> {
+    let token = Uuid::new_v4().simple().to_string();
+    let child = spawn_local_bridge_with_token(app, root, &token, false)?;
     Ok((child, token))
 }
 
@@ -819,8 +1278,12 @@ async fn save_client_runtime(app: AppHandle, settings: ClientRuntimeSettings) ->
                         return Err("端口 47831 已被其他程序占用，无法安全切回本机服务。".into());
                     }
                     BridgePortState::Available => {
-                        run_local_migration(&app, &root)?;
-                        let (child, new_token) = spawn_local_bridge(&app, &root)?;
+                        let new_token = Uuid::new_v4().simple().to_string();
+                        let explicit_mig = has_explicit_migration_binary();
+                        if explicit_mig {
+                            run_local_migration(&app, &root)?;
+                        }
+                        let child = spawn_local_bridge_with_token(&app, &root, &new_token, !explicit_mig)?;
                         job.assign(&child);
                         *process.0.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(child);
                         *token.0.lock().unwrap_or_else(|poison| poison.into_inner()) = new_token;
@@ -828,7 +1291,7 @@ async fn save_client_runtime(app: AppHandle, settings: ClientRuntimeSettings) ->
                     }
                 }
             }
-            if let Err(error) = wait_for_local_bridge(&process, Duration::from_secs(15)) {
+            if let Err(error) = wait_for_local_bridge(&process, Duration::from_secs(25)) {
                 if started_here {
                     stop_managed_bridge(&process, Some(&token));
                 }
@@ -888,6 +1351,7 @@ fn mark_frontend_ready(app: AppHandle) {
         let mut state = watchdog.0.lock().unwrap_or_else(|poison| poison.into_inner());
         state.frontend_ready = true;
     }
+    reveal_main_window_and_close_splash(&app);
     append_desktop_log(&app, "frontend_ready");
 }
 
@@ -926,6 +1390,7 @@ fn hide_main_window(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn show_main_window(app: AppHandle) -> Result<(), String> {
+    reveal_main_window_and_close_splash(&app);
     if let Some(window) = app.get_webview_window("main") {
         window.show().map_err(|error| error.to_string())?;
         window.unminimize().map_err(|error| error.to_string())?;
@@ -1658,6 +2123,9 @@ async fn open_url_local(url: String) -> Result<String, String> {
 
 #[tauri::command]
 async fn launch_downloaded_installer(app: AppHandle, path: String) -> Result<String, String> {
+    if is_portable_mode() {
+        return Err("当前为绿色免安装便携版，为避免向开始菜单与注册表写入安装记录，已禁用自动运行安装程序；请前往 GitHub 发布页下载新版便携版 .zip 解压覆盖程序文件（保留 portable-data 目录即可）。".into());
+    }
     #[cfg(windows)]
     {
         let trimmed = path.trim().to_string();
@@ -1794,6 +2262,10 @@ async fn open_amane_web_window(app: AppHandle, url: String, token: String) -> Re
     .title("Amane 管理控制台")
     .inner_size(1280.0, 820.0)
     .center();
+    if let Some(webview_dir) = portable_webview_data_dir() {
+        let _ = fs::create_dir_all(&webview_dir);
+        builder = builder.data_directory(webview_dir);
+    }
     if !script.is_empty() {
         builder = builder.initialization_script(&script);
     }
@@ -1835,7 +2307,9 @@ fn remote_player_arguments(
 
 #[cfg(windows)]
 fn stage_external_subtitle_file(file_name: &str, content: &str) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join("lmm-external-subtitles");
+    let dir = portable_cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("lmm-external-subtitles");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时字幕目录失败：{e}"))?;
     // Best-effort cleanup of stale staged subtitle files older than 24 hours.
     if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -2930,6 +3404,9 @@ fn parse_docker_inspect_running_status(raw: &str) -> (bool, bool, String) {
 }
 
 fn scraper_stack_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    if let Some(base) = portable_data_base() {
+        return Ok(base.join("scrapers"));
+    }
     let local_dir = app
         .path()
         .app_local_data_dir()
@@ -3153,24 +3630,43 @@ fn docker_output_failure_text(output: &std::process::Output) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+fn is_docker_permission_or_wsl_error(lower: &str) -> bool {
+    lower.contains("access denied")
+        || lower.contains("access is denied")
+        || lower.contains("permission denied")
+        || lower.contains("0x80070005")
+        || lower.contains("wsl")
+        || lower.contains("拒绝访问")
+        || lower.contains("权限")
+}
+
+fn is_docker_daemon_stopped_error(lower: &str) -> bool {
+    lower.contains("the system cannot find the file specified")
+        || lower.contains("cannot find the file")
+        || lower.contains("系统找不到指定的文件")
+        || lower.contains("cannot connect to the docker daemon")
+        || lower.contains("is the docker daemon running")
+        || lower.contains("if the daemon is running")
+        || lower.contains("failed to connect to the docker api")
+        || lower.contains("error during connect")
+        || lower.contains("dockerdesktoplinuxengine")
+}
+
 #[cfg(windows)]
 fn environment_failure_state(message: &str) -> (&'static str, String, String) {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("access denied")
-        || lower.contains("permission denied")
-        || lower.contains("named pipe")
-        || lower.contains("dockerdesktoplinuxengine")
-        || lower.contains("wsl")
-        || lower.contains("0x80070005")
-        || lower.contains("error during connect")
-        || lower.contains("拒绝访问")
-        || lower.contains("权限")
-        || lower.contains("管道")
-    {
+    if is_docker_permission_or_wsl_error(&lower) {
         return (
             "permission_or_wsl_error",
             format!("Docker daemon 无法访问：{message}"),
             "请确认当前用户属于 docker-users 组、Docker Desktop 已启用 WSL2 集成，并重启 Docker Desktop。".into(),
+        );
+    }
+    if is_docker_daemon_stopped_error(&lower) {
+        return (
+            "daemon_stopped",
+            "Docker Desktop 已安装，但后台服务尚未启动。".into(),
+            "请点击「一键启动 Docker Desktop」或手动打开 Docker Desktop，等待引擎就绪后点击「重新检测」。".into(),
         );
     }
     (
@@ -3439,20 +3935,20 @@ fn classify_docker_failure(prefix: &str, msg: &str, exit_code: i32) -> DockerFai
             hint: "请关闭占用该端口的程序，或让软件自动切换端口后重新部署；不要继续使用旧容器。".into(),
         };
     }
-    if lower.contains("access denied")
-        || lower.contains("permission denied")
-        || lower.contains("named pipe")
-        || lower.contains("dockerdesktoplinuxengine")
-        || lower.contains("wsl")
-        || lower.contains("拒绝访问")
-        || lower.contains("权限")
-        || lower.contains("管道")
-    {
+    if is_docker_permission_or_wsl_error(&lower) {
         return DockerFailureInfo {
             kind: "permission_or_wsl_error".into(),
             port,
             message: format!("{prefix}：Docker Desktop/WSL2 权限或发行版异常。"),
             hint: "请确认当前用户属于 docker-users 组，并在 Docker Desktop 中启用 WSL2 集成后重启。".into(),
+        };
+    }
+    if is_docker_daemon_stopped_error(&lower) {
+        return DockerFailureInfo {
+            kind: "daemon_stopped".into(),
+            port,
+            message: format!("{prefix}：Docker Desktop 未启动，无法连接本机 Docker 引擎。"),
+            hint: "请点击「一键启动 Docker Desktop」或手动打开 Docker Desktop，等待运行就绪后重试。".into(),
         };
     }
     let mut failed_images = Vec::new();
@@ -4353,10 +4849,39 @@ fn ensure_webview2_loopback_proxy_bypass() {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn prepare_portable_environment() -> Result<(), String> {
+    let Some(portable_dir) = portable_root() else {
+        return Ok(());
+    };
+    let data_dir = validate_portable_root_writable(&portable_dir)?;
+    let webview_dir = data_dir.join("webview2");
+    let cache_dir = data_dir.join("cache");
+    fs::create_dir_all(&webview_dir)
+        .map_err(|error| format!("无法创建便携版浏览器缓存目录：{error}"))?;
+    fs::create_dir_all(&cache_dir)
+        .map_err(|error| format!("无法创建便携版临时缓存目录：{error}"))?;
+    // Safe: invoked synchronously at the very start of run() before spawning any threads.
+    unsafe {
+        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &webview_dir);
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "windows")]
     ensure_webview2_loopback_proxy_bypass();
+
+    #[cfg(target_os = "windows")]
+    if let Err(error) = prepare_portable_environment() {
+        let test_mode = std::env::var("LMM_DESKTOP_TEST_MODE").ok().as_deref() == Some("1");
+        if !test_mode {
+            show_windows_error_dialog("便携版目录不可写 - Local Media Manager", &error, None);
+        }
+        eprintln!("portable initialization failed: {error}");
+        std::process::exit(1);
+    }
 
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -4393,12 +4918,39 @@ pub fn run() {
             collect_desktop_log_snapshot
         ])
         .setup(|app| {
-            let _ = clear_remote_auth_secrets(app.handle());
             let test_mode = std::env::var("LMM_DESKTOP_TEST_MODE").ok().as_deref() == Some("1");
+            app.manage(StartupWindowReveal(Mutex::new(StartupWindowRevealState::default())));
+            if !test_mode {
+                win_splash::show();
+            }
+            if app.get_webview_window("main").is_none() {
+                if let Some(window_config) = app.config().app.windows.first().cloned() {
+                    let mut builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &window_config)?;
+                    if !test_mode {
+                        builder = builder.visible(false);
+                    }
+                    if let Some(webview_dir) = portable_webview_data_dir() {
+                        fs::create_dir_all(&webview_dir)
+                            .map_err(|error| format!("无法创建便携版浏览器缓存目录：{error}"))?;
+                        builder = builder.data_directory(webview_dir);
+                    }
+                    builder.build()?;
+                }
+            }
+            let _ = clear_remote_auth_secrets(app.handle());
             if test_mode {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.set_title("Local Media Manager [Docker Test]");
                 }
+            } else {
+                // Safety fallback: never leave the main window hidden if WebView2 takes unusually long or fails to signal ready.
+                let fallback_app = app.handle().clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_secs(12));
+                    if !APP_EXITING.load(Ordering::SeqCst) {
+                        reveal_main_window_and_close_splash(&fallback_app);
+                    }
+                });
             }
             app.manage(MainWindowGeometry(Mutex::new(None)));
             app.manage(ExitWatchdog(Mutex::new(ExitWatchdogState::default())));
@@ -4423,9 +4975,10 @@ pub fn run() {
             append_desktop_log(
                 app.handle(),
                 &format!(
-                    "desktop_startup version={} mode={} server_url={}",
+                    "desktop_startup version={} mode={} portable={} server_url={}",
                     env!("CARGO_PKG_VERSION"),
                     if remote { "Remote" } else { "Local" },
+                    is_portable_mode(),
                     summarize_server_url(&runtime.server_url)
                 ),
             );
@@ -4468,18 +5021,6 @@ pub fn run() {
                     return Err(message.into());
                 }
             }
-            match bridge_port_state() {
-                BridgePortState::Available => {}
-                BridgePortState::LocalMediaManager => {
-                    return Err("检测到另一个 Local Media Manager Bridge 正在使用端口 47831。请先退出已有程序或结束残留进程。".into());
-                }
-                BridgePortState::UnknownService => {
-                    return Err("端口 47831 已被其他程序占用，Local Media Manager 无法安全启动。".into());
-                }
-            }
-            let process = app.state::<BridgeProcess>();
-            let token_state = app.state::<BridgeSessionToken>();
-            let job = app.state::<BridgeJobObject>();
             let data_root = match data_root(&app.handle()) {
                 Ok(root) => root,
                 Err(error) => return Err(error.into()),
@@ -4487,16 +5028,57 @@ pub fn run() {
             if let Err(error) = ensure_data_root(&data_root) {
                 return Err(error.into());
             }
-            if let Err(error) = run_local_migration(&app.handle(), &data_root) {
-                return Err(error.into());
-            }
-            let (child, token) = match spawn_local_bridge(&app.handle(), &data_root) {
-                Ok(value) => value,
-                Err(error) => return Err(error.into()),
-            };
-            job.assign(&child);
-            *process.0.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(child);
-            *token_state.0.lock().unwrap_or_else(|poison| poison.into_inner()) = token;
+            // Pre-publish the Bridge session token immediately and launch the single-process
+            // auto-migrating Bridge on a background thread so the main window enters its WebView2
+            // event loop instantly instead of freezing as a blank dark rectangle during startup.
+            let pre_token = Uuid::new_v4().simple().to_string();
+            *app.state::<BridgeSessionToken>().0.lock().unwrap_or_else(|poison| poison.into_inner()) = pre_token.clone();
+            let startup_app = app.handle().clone();
+            thread::spawn(move || {
+                let lifecycle = startup_app.state::<BridgeLifecycle>();
+                let _guard = lifecycle.0.lock().unwrap_or_else(|poison| poison.into_inner());
+                if APP_EXITING.load(Ordering::SeqCst) {
+                    return;
+                }
+                let startup_result: Result<(), String> = (|| {
+                    match bridge_port_state() {
+                        BridgePortState::Available => {}
+                        BridgePortState::LocalMediaManager => {
+                            return Err("检测到另一个 Local Media Manager Bridge 正在使用端口 47831。请先退出已有程序或结束残留进程。".into());
+                        }
+                        BridgePortState::UnknownService => {
+                            return Err("端口 47831 已被其他程序占用，Local Media Manager 无法安全启动。".into());
+                        }
+                    }
+                    let explicit_mig = has_explicit_migration_binary();
+                    if explicit_mig {
+                        run_local_migration(&startup_app, &data_root)?;
+                    }
+                    let child = spawn_local_bridge_with_token(&startup_app, &data_root, &pre_token, !explicit_mig)?;
+                    let job = startup_app.state::<BridgeJobObject>();
+                    let process = startup_app.state::<BridgeProcess>();
+                    job.assign(&child);
+                    *process.0.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(child);
+                    if APP_EXITING.load(Ordering::SeqCst) {
+                        let token_state = startup_app.state::<BridgeSessionToken>();
+                        stop_managed_bridge(&process, Some(&token_state));
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = startup_result {
+                    win_splash::close();
+                    append_desktop_log(&startup_app, &format!("background_bridge_startup_failed error={error}"));
+                    #[cfg(windows)]
+                    if !test_mode {
+                        show_windows_error_dialog(
+                            "启动失败 - Local Media Manager",
+                            &format!("Local Media Manager 本地服务启动失败：\n\n{error}"),
+                            None,
+                        );
+                    }
+                    startup_app.exit(1);
+                }
+            });
             Ok(())
         })
         .build(tauri::generate_context!());
@@ -4504,6 +5086,7 @@ pub fn run() {
     let app = match app {
         Ok(app) => app,
         Err(error) => {
+            win_splash::close();
             #[cfg(windows)]
             {
                 let test_mode = std::env::var("LMM_DESKTOP_TEST_MODE").ok().as_deref() == Some("1");
@@ -4525,6 +5108,8 @@ pub fn run() {
             append_desktop_log(handle, "app_exit");
         }
         if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
+            APP_EXITING.store(true, Ordering::SeqCst);
+            win_splash::close();
             flush_main_window_state(handle);
             if let Some(process) = handle.try_state::<BridgeProcess>() {
                 let token = handle.try_state::<BridgeSessionToken>();
@@ -5023,6 +5608,14 @@ mod tests {
         );
         assert!(permission.contains("WSL2") || permission.contains("权限"));
 
+        let stopped = classify_docker_failure(
+            "启动刮削容器失败",
+            "failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine; check if the path is correct and if the daemon is running: open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified.",
+            1,
+        );
+        assert_eq!(stopped.kind, "daemon_stopped");
+        assert!(stopped.message.contains("未启动"));
+
         let structured = classify_docker_failure(
             "启动刮削容器失败",
             "Bind for 127.0.0.1:18765 failed: port is already allocated",
@@ -5042,6 +5635,15 @@ mod tests {
         let (state, _, hint) = environment_failure_state("Cannot connect to the Docker daemon");
         assert_eq!(state, "daemon_stopped");
         assert!(hint.contains("Docker Desktop"));
+        let (state, _, hint) = environment_failure_state(
+            "failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine; check if the path is correct and if the daemon is running: open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified.",
+        );
+        assert_eq!(state, "daemon_stopped");
+        assert!(hint.contains("Docker Desktop"));
+        let (state, _, _) = environment_failure_state(
+            "open //./pipe/dockerDesktopLinuxEngine: 系统找不到指定的文件。",
+        );
+        assert_eq!(state, "daemon_stopped");
     }
 
     #[test]
@@ -5279,5 +5881,49 @@ mod tests {
             crate::merge_webview2_proxy_bypass_args(Some("--no-proxy-server")),
             "--no-proxy-server"
         );
+    }
+
+    #[test]
+    fn detect_portable_root_requires_flag_file_or_env() {
+        let root = std::env::temp_dir().join(format!("lmm-portable-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let fake_exe = root.join("Local Media Manager.exe");
+        assert_eq!(crate::detect_portable_root_from_exe(Some(&fake_exe), false), None);
+        assert_eq!(crate::detect_portable_root_from_exe(Some(&fake_exe), true), Some(root.clone()));
+
+        fs::write(root.join("portable.flag"), b"portable").unwrap();
+        assert_eq!(crate::detect_portable_root_from_exe(Some(&fake_exe), false), Some(root.clone()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn protected_windows_directory_blocks_program_files_and_allows_user_drives() {
+        let roots = ["C:\\Program Files", "C:\\Program Files (x86)", "C:\\Windows"];
+        assert!(crate::is_protected_windows_directory_with_roots(
+            Path::new("C:\\Program Files\\Local Media Manager"),
+            &roots
+        ));
+        assert!(crate::is_protected_windows_directory_with_roots(
+            Path::new("c:/program files (x86)/lmm"),
+            &roots
+        ));
+        assert!(!crate::is_protected_windows_directory_with_roots(
+            Path::new("C:\\Program Files Portable\\LMM"),
+            &roots
+        ));
+        assert!(!crate::is_protected_windows_directory_with_roots(
+            Path::new("D:\\Tools\\LocalMediaManager"),
+            &roots
+        ));
+    }
+
+    #[test]
+    fn validate_portable_root_writable_creates_portable_data_dir() {
+        let root = std::env::temp_dir().join(format!("lmm-portable-write-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let data_dir = crate::validate_portable_root_writable(&root).unwrap();
+        assert_eq!(data_dir, root.join(crate::PORTABLE_DATA_DIR_NAME));
+        assert!(data_dir.is_dir());
+        let _ = fs::remove_dir_all(&root);
     }
 }

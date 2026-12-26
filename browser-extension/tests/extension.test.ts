@@ -4,8 +4,9 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { extractCodeFromHref, extractCodeFromText, isStrictUncensoredCode, normalizeCode } from '../src/shared/codeExtractor.ts'
-import { detectCookieSiteFromUrl, formatCookieHeader, isJavBusDomain, mergeJavBusMirrors } from '../src/shared/siteConfig.ts'
+import { detectCookieSiteFromUrl, formatCookieHeader, isJavBusDomain, isLtxDomain, mergeJavBusMirrors } from '../src/shared/siteConfig.ts'
 import { decodePairCode, isApiOnlyServerUrl, normalizeConfig, normalizeServerUrl } from '../src/shared/storage.ts'
+import { buildOwnedEditionBadges, formatRatingBadgeText, resolveCardDisplayStatus } from '../src/content/siteTagEngine.ts'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const extRoot = path.resolve(__dirname, '..')
@@ -28,6 +29,8 @@ test('codeExtractor normalizes standard, FC2, Heyzo, and preserves uncensored da
   assert.equal(isStrictUncensoredCode('SSIS-123'), false)
 
   assert.equal(extractCodeFromHref('https://www.javbus.com/SSIS-888'), 'SSIS-888')
+  assert.equal(extractCodeFromHref('https://ltxlib.dpdns.org/movie/SSIS-888'), 'SSIS-888')
+  assert.equal(extractCodeFromHref('/movie/MIDV-321'), 'MIDV-321')
   assert.equal(extractCodeFromHref('/en/IPX-901'), 'IPX-901')
   assert.equal(extractCodeFromHref('/genre/abc'), '')
   assert.equal(extractCodeFromHref('/star/2pm'), '')
@@ -40,6 +43,10 @@ test('siteConfig matches built-in & custom JavBus mirrors and detects all 5 Cook
   assert.equal(isJavBusDomain('www.buscdn.cfd'), true)
   assert.equal(isJavBusDomain('my-custom-mirror.example.org', ['https://my-custom-mirror.example.org/']), true)
   assert.equal(isJavBusDomain('example.com'), false)
+  assert.equal(isLtxDomain('ltxlib.dpdns.org'), true)
+  assert.equal(isLtxDomain('https://ltxlib.dpdns.org/movie/SSIS-888'), true)
+  assert.equal(isLtxDomain('javbus.com'), false)
+  assert.equal(isLtxDomain('other.dpdns.org'), false)
 
   const merged = mergeJavBusMirrors(['www.javbus.com'], 'https://www.javsee.cfd/', ['https://mirror1.test/', 'www.javbus.com'])
   assert.deepEqual(merged, ['www.javbus.com', 'www.javsee.cfd', 'mirror1.test'])
@@ -93,8 +100,75 @@ test('storage decodes lmm-pair:// URL-safe base64 pairing code and normalizes de
   assert.equal(normalizeConfig({ cardVisualMode: 'badge-only' as unknown as 'scrim' }).cardVisualMode, 'scrim')
   assert.equal(cfg.hideOwned, false)
   assert.equal(cfg.hideDeleted, false)
-  assert.equal(cfg.showEditionBadges, false)
+  assert.equal(cfg.showEditionBadges, true)
+  assert.equal(normalizeConfig({ showEditionBadges: false }).showEditionBadges, false)
   assert.equal(cfg.showFloatingBar, false)
+})
+
+test('buildOwnedEditionBadges labels mosaic edition (无码/破解/有码) and real resolution without subtitle tag', () => {
+  const censored = buildOwnedEditionBadges({
+    inputCode: 'SSIS-001',
+    normalizedCode: 'SSIS-001',
+    status: 'owned',
+    mosaicEdition: '有码',
+    resolutionLabel: '1080P',
+    hasSubtitle: true,
+  })
+  assert.deepEqual(censored.map(b => b.text), ['有码', '1080P'])
+
+  const cracked = buildOwnedEditionBadges({
+    inputCode: 'SSIS-002',
+    normalizedCode: 'SSIS-002',
+    status: 'owned',
+    mosaicEdition: '破解',
+    resolutionLabel: '4K',
+    hasSubtitle: false,
+    rating: 5,
+  })
+  assert.deepEqual(cracked.map(b => b.text), ['破解', '4K', '5★'])
+  assert.equal(cracked[2]?.kind, 'rating')
+
+  assert.equal(formatRatingBadgeText(5), '5★')
+  assert.equal(formatRatingBadgeText(1), '1★')
+  assert.equal(formatRatingBadgeText(0), null)
+  assert.equal(formatRatingBadgeText(null), null)
+
+  const uncensoredNoRes = buildOwnedEditionBadges({
+    inputCode: 'FC2-PPV-123456',
+    normalizedCode: 'FC2-PPV-123456',
+    status: 'owned',
+    mosaicEdition: '无码',
+    resolutionLabel: null,
+    hasSubtitle: false,
+  })
+  assert.deepEqual(uncensoredNoRes.map(b => b.text), ['无码'])
+
+  const fallbackCensored = buildOwnedEditionBadges({
+    inputCode: 'ABP-100',
+    normalizedCode: 'ABP-100',
+    status: 'owned',
+  })
+  assert.deepEqual(fallbackCensored.map(b => b.text), ['有码'])
+  assert.deepEqual(buildOwnedEditionBadges({ inputCode: 'ABP-101', normalizedCode: 'ABP-101', status: 'deleted' }), [])
+})
+
+test('resolveCardDisplayStatus marks censored owned items as upgrade ("可替换") on LTX only', () => {
+  const censored = { inputCode: 'SSIS-123', normalizedCode: 'SSIS-123', status: 'owned' as const, mosaicEdition: '有码' as const }
+  const cracked = { inputCode: 'MIDV-777', normalizedCode: 'MIDV-777', status: 'owned' as const, mosaicEdition: '破解' as const }
+  const uncensored = { inputCode: 'FC2-PPV-1', normalizedCode: 'FC2-PPV-1', status: 'owned' as const, mosaicEdition: '无码' as const }
+  const deleted = { inputCode: 'ABP-999', normalizedCode: 'ABP-999', status: 'deleted' as const }
+  const notOwned = { inputCode: 'IPX-404', normalizedCode: 'IPX-404', status: 'not_owned' as const }
+
+  assert.equal(resolveCardDisplayStatus('ltx', censored), 'upgrade')
+  assert.equal(resolveCardDisplayStatus('ltx', cracked), 'owned')
+  assert.equal(resolveCardDisplayStatus('ltx', uncensored), 'owned')
+  assert.equal(resolveCardDisplayStatus('ltx', deleted), 'deleted')
+  assert.equal(resolveCardDisplayStatus('ltx', notOwned), 'not_owned')
+
+  assert.equal(resolveCardDisplayStatus('javbus', censored), 'owned')
+  assert.equal(resolveCardDisplayStatus('javbus', cracked), 'owned')
+  assert.equal(resolveCardDisplayStatus('javbus', uncensored), 'owned')
+  assert.equal(resolveCardDisplayStatus('javbus', deleted), 'deleted')
 })
 
 test('extension UI and source strictly avoid forbidden wording ("避雷" / "封面党")', () => {

@@ -768,8 +768,11 @@ public sealed partial class ImageWorkflowService(string databasePath, string ima
         await InvalidateMovieCacheAsync(connection, movieId, cancellationToken);
     }
 
+    public sealed record DuplicateAutoScreenshotCleanupResult(int CheckedMovies, int RepairedMovies, int RemovedScreenshots);
+
     public async Task ReplaceGeneratedScreenshotsAsync(long movieId, IReadOnlyList<string> paths, string primaryPath,
-        CancellationToken cancellationToken = default, IReadOnlyDictionary<string, double>? captureSecondsByPath = null)
+        CancellationToken cancellationToken = default, IReadOnlyDictionary<string, double>? captureSecondsByPath = null,
+        string sourceProvider = "GeneratedCover", bool markPrimary = true)
     {
         using var deletePermit = await MediaMutationGuard.EnterAsync(databasePath, movieId, [], cancellationToken);
 
@@ -790,7 +793,16 @@ public sealed partial class ImageWorkflowService(string databasePath, string ima
         await using (SqliteCommand oldQuery = connection.CreateCommand())
         {
             oldQuery.Transaction = transaction;
-            oldQuery.CommandText = "SELECT FilePath,FileHash,COALESCE(FileSize,0) FROM Images WHERE MovieId=$movie AND ImageType='Screenshot' AND SourceProvider='GeneratedCover' AND IsLocked=0 AND COALESCE(Ownership,'')<>'User' AND FilePath IS NOT NULL";
+            oldQuery.CommandText = """
+                SELECT FilePath,FileHash,COALESCE(FileSize,0)
+                  FROM Images
+                 WHERE MovieId=$movie
+                   AND ImageType='Screenshot'
+                   AND COALESCE(SourceProvider,'') IN ('FFmpeg','GeneratedCover')
+                   AND IsLocked=0
+                   AND COALESCE(Ownership,'')<>'User'
+                   AND FilePath IS NOT NULL
+                """;
             oldQuery.Parameters.AddWithValueSafe("$movie", movieId);
             await using SqliteDataReader reader = await oldQuery.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
@@ -801,15 +813,15 @@ public sealed partial class ImageWorkflowService(string databasePath, string ima
             }
         }
         await ExecuteAsync(connection, transaction,
-            "DELETE FROM Images WHERE MovieId=$movie AND ImageType='Screenshot' AND SourceProvider='GeneratedCover' AND IsLocked=0 AND COALESCE(Ownership,'')<>'User'",
+            "DELETE FROM Images WHERE MovieId=$movie AND ImageType='Screenshot' AND COALESCE(SourceProvider,'') IN ('FFmpeg','GeneratedCover') AND IsLocked=0 AND COALESCE(Ownership,'')<>'User'",
             cancellationToken, ("$movie", movieId));
         foreach ((string path, ImageValidationResult validation) in validated)
         {
-            bool primary = string.Equals(path, primaryPath, StringComparison.OrdinalIgnoreCase);
+            bool primary = markPrimary && string.Equals(path, primaryPath, StringComparison.OrdinalIgnoreCase);
             double? captured = captureSecondsByPath is not null && captureSecondsByPath.TryGetValue(path, out double sec)
                 ? sec : null;
             await RegisterImageAsync(connection, movieId, "Screenshot", path, validation, "Generated", true, primary,
-                "GeneratedCover", cancellationToken, transaction, captured);
+                sourceProvider, cancellationToken, transaction, captured);
         }
         await transaction.CommitAsync(cancellationToken);
         foreach ((string oldPath, string? oldHash, long oldSize) in replacedRows.DistinctBy(r => r.Path, pathComparer))
@@ -833,6 +845,183 @@ public sealed partial class ImageWorkflowService(string databasePath, string ima
         LibraryCacheVersion.BumpMetadata(databasePath);
         SmartOrganizationReader.Invalidate(databasePath);
         await InvalidateMovieCacheAsync(connection, movieId, cancellationToken);
+    }
+
+    private sealed record AutoScreenshotRow(
+        long Id,
+        long MovieId,
+        string FilePath,
+        string? FileHash,
+        long FileSize,
+        string Provider,
+        bool IsPrimary,
+        DateTimeOffset? DownloadedAt,
+        bool HasCaptureSeconds);
+
+    /// <summary>
+    /// Health-check cleanup for historical movies that accumulated multiple batches of automatic
+    /// screenshots (e.g., 8 old non-timestamped + 8 new timestamped = 16).
+    /// - Strictly groups by generation batch (provider + timestamp-presence + DownloadedAt gap > 60s)
+    ///   so single-batch movies (e.g. a user who set RetainedCount=12 or 20) are NEVER trimmed.
+    /// - Dynamically respects each user's configured <paramref name="userRetainedCount"/> (never hardcoded).
+    /// - Never touches user manual screenshots (Ownership='User'), locked images (IsLocked=1),
+    ///   or files outside the controlled MediaStorage root.
+    /// </summary>
+    public async Task<DuplicateAutoScreenshotCleanupResult> CleanupDuplicateAutoScreenshotsAsync(
+        int userRetainedCount,
+        CancellationToken cancellationToken = default)
+    {
+        if (!File.Exists(databasePath)) return new(0, 0, 0);
+        int effectiveLimit = Math.Clamp(userRetainedCount, 1, 30);
+
+        var byMovie = new Dictionary<long, List<AutoScreenshotRow>>();
+        await using (SqliteConnection readConn = await OpenAsync(SqliteOpenMode.ReadOnly, cancellationToken))
+        {
+            if (!await SqlitePriority.TableExistsAsync(readConn, "Images", cancellationToken))
+                return new(0, 0, 0);
+            bool hasCaptureCol = await SqlitePriority.ColumnExistsAsync(readConn, "Images", "CaptureSeconds", cancellationToken);
+            string capExpr = hasCaptureCol ? "CaptureSeconds IS NOT NULL" : "0";
+            await using SqliteCommand query = readConn.CreateCommand();
+            query.CommandText = $"""
+                SELECT Id, MovieId, FilePath, FileHash, COALESCE(FileSize,0),
+                       COALESCE(SourceProvider,''), COALESCE(IsPrimary,0), DownloadedAt, {capExpr}
+                  FROM Images
+                 WHERE ImageType='Screenshot'
+                   AND IsLocked=0
+                   AND COALESCE(Ownership,'')<>'User'
+                   AND COALESCE(SourceProvider,'') IN ('FFmpeg','GeneratedCover')
+                   AND MovieId IS NOT NULL
+                   AND NULLIF(TRIM(COALESCE(FilePath,'')),'') IS NOT NULL
+                 ORDER BY MovieId ASC, Id ASC
+                """;
+            await using SqliteDataReader reader = await query.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                long movieId = reader.GetInt64(1);
+                DateTimeOffset? downloadedAt = !reader.IsDBNull(7) && DateTimeOffset.TryParse(reader.GetString(7), out DateTimeOffset parsed)
+                    ? parsed : null;
+                var row = new AutoScreenshotRow(
+                    Id: reader.GetInt64(0),
+                    MovieId: movieId,
+                    FilePath: reader.GetString(2),
+                    FileHash: reader.IsDBNull(3) ? null : reader.GetString(3),
+                    FileSize: reader.GetInt64(4),
+                    Provider: reader.GetString(5),
+                    IsPrimary: reader.GetInt64(6) != 0,
+                    DownloadedAt: downloadedAt,
+                    HasCaptureSeconds: reader.GetInt64(8) != 0);
+                if (!byMovie.TryGetValue(movieId, out List<AutoScreenshotRow>? list))
+                {
+                    list = [];
+                    byMovie[movieId] = list;
+                }
+                list.Add(row);
+            }
+        }
+
+        int checkedMovies = byMovie.Count;
+        int repairedMovies = 0;
+        int removedScreenshots = 0;
+        var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+        foreach ((long movieId, List<AutoScreenshotRow> rows) in byMovie)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (rows.Count <= 1) continue;
+
+            // Partition into distinct generation batches ordered newest-first.
+            List<AutoScreenshotRow> sorted = rows
+                .OrderByDescending(r => r.DownloadedAt ?? DateTimeOffset.MinValue)
+                .ThenByDescending(r => r.Id)
+                .ToList();
+
+            var batches = new List<List<AutoScreenshotRow>>();
+            foreach (AutoScreenshotRow row in sorted)
+            {
+                if (batches.Count == 0)
+                {
+                    batches.Add([row]);
+                    continue;
+                }
+                List<AutoScreenshotRow> current = batches[^1];
+                AutoScreenshotRow anchor = current[^1];
+                bool sameProvider = string.Equals(anchor.Provider, row.Provider, StringComparison.OrdinalIgnoreCase);
+                bool sameStampMode = anchor.HasCaptureSeconds == row.HasCaptureSeconds;
+                bool closeInTime = anchor.DownloadedAt.HasValue && row.DownloadedAt.HasValue
+                    && Math.Abs((anchor.DownloadedAt.Value - row.DownloadedAt.Value).TotalSeconds) <= 60;
+                if (sameProvider && sameStampMode && closeInTime)
+                    current.Add(row);
+                else
+                    batches.Add([row]);
+            }
+
+            // Single-batch movies are untouched even if their count differs from current RetainedCount.
+            if (batches.Count < 2) continue;
+
+            // Prefer the newest batch with CaptureSeconds; otherwise keep the newest batch overall.
+            List<AutoScreenshotRow> keptBatch = batches.FirstOrDefault(b => b[0].HasCaptureSeconds) ?? batches[0];
+            List<AutoScreenshotRow> kept = keptBatch
+                .OrderByDescending(r => r.IsPrimary)
+                .ThenBy(r => r.Id)
+                .Take(effectiveLimit)
+                .ToList();
+            var keptIds = new HashSet<long>(kept.Select(r => r.Id));
+            List<AutoScreenshotRow> toRemove = rows.Where(r => !keptIds.Contains(r.Id)).ToList();
+            if (toRemove.Count == 0) continue;
+
+            bool removedHadPrimary = toRemove.Any(r => r.IsPrimary);
+            bool keptHasPrimary = kept.Any(r => r.IsPrimary);
+            long? promotePrimaryId = removedHadPrimary && !keptHasPrimary ? kept[0].Id : null;
+
+            using var deletePermit = await MediaMutationGuard.EnterAsync(databasePath, movieId, [], cancellationToken);
+            await using SqliteConnection writeConn = await OpenAsync(SqliteOpenMode.ReadWrite, cancellationToken);
+            await using SqliteTransaction tx = (SqliteTransaction)await writeConn.BeginTransactionAsync(cancellationToken);
+            foreach (AutoScreenshotRow stale in toRemove)
+            {
+                await ExecuteAsync(writeConn, tx,
+                    "DELETE FROM Images WHERE Id=$id AND MovieId=$movie AND ImageType='Screenshot' AND IsLocked=0 AND COALESCE(Ownership,'')<>'User'",
+                    cancellationToken, ("$id", stale.Id), ("$movie", movieId));
+            }
+            if (promotePrimaryId.HasValue)
+            {
+                await ExecuteAsync(writeConn, tx,
+                    "UPDATE Images SET IsPrimary=1, UpdatedAt=$at WHERE Id=$id AND MovieId=$movie",
+                    cancellationToken, ("$at", Now()), ("$id", promotePrimaryId.Value), ("$movie", movieId));
+            }
+            await tx.CommitAsync(cancellationToken);
+
+            var keptPaths = new HashSet<string>(kept.Select(r => r.FilePath), pathComparer);
+            foreach (AutoScreenshotRow stale in toRemove.DistinctBy(r => r.FilePath, pathComparer))
+            {
+                if (keptPaths.Contains(stale.FilePath)) continue;
+                long refCount = await ScalarLongAsync(writeConn, null,
+                    OperatingSystem.IsWindows()
+                        ? "SELECT COUNT(*) FROM Images WHERE lower(FilePath)=lower($path)"
+                        : "SELECT COUNT(*) FROM Images WHERE FilePath=$path",
+                    cancellationToken, ("$path", stale.FilePath));
+                if (refCount > 0) continue;
+                if (await IsInsideControlledImageRootAsync(stale.FilePath, cancellationToken, movieId))
+                {
+                    TryDelete(stale.FilePath);
+                    if (File.Exists(stale.FilePath))
+                    {
+                        await SafeDeleteWorkflowService.RetainFileResourceAsync(writeConn, null, movieId, "Screenshot", stale.FilePath, stale.FileHash, stale.FileSize, cancellationToken);
+                        await SafeDeleteWorkflowService.MarkOrphanScanStaleAsync(writeConn, null, cancellationToken);
+                    }
+                }
+            }
+
+            await InvalidateMovieCacheAsync(writeConn, movieId, cancellationToken);
+            repairedMovies++;
+            removedScreenshots += toRemove.Count;
+        }
+
+        if (removedScreenshots > 0)
+        {
+            LibraryCacheVersion.BumpMetadata(databasePath);
+            SmartOrganizationReader.Invalidate(databasePath);
+        }
+        return new(checkedMovies, repairedMovies, removedScreenshots);
     }
 
     public async Task InvalidateMovieCacheAsync(long movieId, CancellationToken cancellationToken = default)
@@ -2411,7 +2600,14 @@ public sealed class ImageGenerationTaskService(
         var captureSecondsByPath = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         foreach (ScreenshotCandidate item in selected)
             captureSecondsByPath[item.Path] = Math.Round(Math.Max(0, item.Seconds), 3);
-        await images.RegisterGeneratedBatchAsync(movieId, "Screenshot", selected.Select(item => item.Path).ToArray(), token, captureSecondsByPath);
+        await images.ReplaceGeneratedScreenshotsAsync(
+            movieId,
+            selected.Select(item => item.Path).ToArray(),
+            recommended.Path,
+            token,
+            captureSecondsByPath,
+            sourceProvider: "FFmpeg",
+            markPrimary: false);
         foreach (ScreenshotCandidate candidate in selected)
         {
             await logs.EnqueueDetachedAsync(taskId, "Info",

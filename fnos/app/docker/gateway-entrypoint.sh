@@ -13,4 +13,12 @@ if [ ! -s "$TOKEN_FILE" ]; then
 fi
 LMM_BRIDGE_TOKEN=$(cat "$TOKEN_FILE")
 export LMM_BRIDGE_TOKEN
+
+# Remove stale Unix socket left by sudden power loss or SIGKILL so nginx can
+# bind unix:/app/target/app.sock cleanly on restart.
+APP_SOCK=/app/target/app.sock
+if [ -S "$APP_SOCK" ] && [ ! -L "$APP_SOCK" ]; then
+  rm -f "$APP_SOCK"
+fi
+
 exec /docker-entrypoint.sh nginx -g 'daemon off;'

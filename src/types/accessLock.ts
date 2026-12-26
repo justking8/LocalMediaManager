@@ -4,6 +4,8 @@ export interface AccessLockStatus {
   securityQuestion?: string | null
   remainingAttempts?: number
   retryAfterSeconds?: number
+  remembered?: boolean
+  idleAutoLockEnabled?: boolean
 }
 
 export interface AccessLockResult {

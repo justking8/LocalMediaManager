@@ -92,7 +92,7 @@ public sealed class Dev367V1FixesTests
     {
         Assert.Equal("现在不行.. ♥ ♪ …", VideoSubtitleService.CleanSubtitleMojibake("现在不行.. â¥ âª â¦"));
         string vtt = VideoSubtitleService.ConvertToWebVtt("1\n00:00:01,000 --> 00:00:03,000\n现在不行.. â¥\n", ".srt", 0);
-        Assert.Contains("00:00:01.000 --> 00:00:03.000 line:92% align:center", vtt);
+        Assert.Contains("00:00:01.000 --> 00:00:03.000 line:86% align:center", vtt);
         Assert.Contains("现在不行.. ♥", vtt);
     }
 
