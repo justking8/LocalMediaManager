@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'summary = 汇总待发版 Issue 清单；auto_close = 立即巡检一次 48 小时自动关闭'
+        description: 'summary = 汇总待发版 Issue 清单；auto_close = 立即巡检一次 24 小时自动关闭'
         required: true
         default: 'summary'
         type: choice
@@ -52,7 +52,7 @@ jobs:
             const TERMINAL_LABELS = [LABEL_RESOLVED, LABEL_DUPLICATE, LABEL_WONTFIX, LABEL_DEFERRED];
             const TERMINAL_SET = new Set(TERMINAL_LABELS);
 
-            const AUTO_CLOSE_HOURS = 48;
+            const AUTO_CLOSE_HOURS = 24;
             const AUTO_CLOSE_MS = AUTO_CLOSE_HOURS * 60 * 60 * 1000;
 
             const getLabelNames = (issue) =>
@@ -236,7 +236,7 @@ jobs:
                 return;
               }
 
-              // 4) 终态标签（已在正式版上线 / 暂不计划 / 重复问题）：清理过程标签与互斥终态标签，并发送 48h 倒计时说明
+              // 4) 终态标签（已在正式版上线 / 暂不计划 / 短期暂不做计划 / 重复问题）：清理过程标签与互斥终态标签，并发送 24h 倒计时说明
               if (TERMINAL_SET.has(added)) {
                 const labelsToRemove = [
                   ...PROCESS_LABELS,
