@@ -172,7 +172,7 @@
         </div>
 
         <div class="toc-group" data-toc-group>
-          <a class="toc-link" href="#ai-assistant-manual" data-toc-link data-keywords="AI 智能助手 OpenAI Grok DeepSeek OpenRouter 拉取模型 思考程度 缺失资料AI补全 批量翻译 演员AI查重 视觉识图查番号 自然语言搜索 接管范围">10 · AI 智能助手</a>
+          <a class="toc-link" href="#ai-assistant-manual" data-toc-link data-keywords="AI 智能助手 OpenAI Grok Ollama OpenRouter 拉取模型 思考程度 缺失资料AI补全 批量翻译 演员AI查重 视觉识图查番号 自然语言搜索 接管范围">10 · AI 智能助手</a>
         </div>
 
         <div class="toc-group" data-toc-group>
@@ -1083,7 +1083,7 @@
             <tbody>
               <tr>
                 <td><strong>AI 服务配置弹窗</strong></td>
-                <td><span class="ui-btn ui-btn-primary">配置 AI 服务</span> · 预设：<code>xAI Grok / OpenAI / DeepSeek / OpenRouter</code> · <span class="ui-btn">拉取模型</span> · <span class="ui-btn">测试连接</span> · <code>协议模式</code>（Chat Completions / Responses API） · <code>思考程度</code> 5 档分级</td>
+                <td><span class="ui-btn ui-btn-primary">配置 AI 服务</span> · 预设：<code>xAI Grok / OpenAI / 本地 Ollama / OpenRouter</code> · <span class="ui-btn">拉取模型</span> · <span class="ui-btn">测试连接</span> · <code>协议模式</code>（Chat Completions / Responses API） · <code>思考程度</code> 5 档分级</td>
                 <td>支持官方地址或中转站；可分别开关 <code>启用联网搜索</code>、<code>跟随来源网络代理</code>、<code>允许视觉查番号（默认关闭）</code>，并精细控制 <strong>5 项 AI 接管范围</strong>（公开源未补齐时深度补全、整理重命名缩短过长无番号片名、正则低置信度番号提取兜底、演员资料补全优先 AI、多源撞车智能消歧）。</td>
               </tr>
               <tr>
@@ -1297,9 +1297,14 @@
             </thead>
             <tbody>
               <tr>
-                <td><strong>常规与外观 &amp; 访问密码锁</strong></td>
-                <td><code>4 套页面背景 × 10 种主题强调色</code> · <code>影片墙默认排序（6 字段 + 倒序/正序）</code> · <span class="ui-btn">前往影片墙调整</span> · <span class="ui-btn">前往首页调整</span>（资料完整度规则）<br><span class="ui-btn ui-btn-primary">开启密码锁</span> / <span class="ui-btn">修改密码或密保</span> / <span class="ui-btn ui-btn-danger">关闭密码锁</span></td>
-                <td>4 背景 × 10 强调色自由搭配；支持在此配置进入影片墙的默认排序字段与方向，或一键跳转调整展示墙布局与首页「缺少信息检查项」；独立密码锁加密存储于 <code>access-lock.json</code>（支持记住 30 天与密保/环境变量重置）。</td>
+                <td><strong>常规与外观</strong></td>
+                <td><code>4 套页面背景 × 10 种主题强调色</code> · <code>影片墙默认排序（6 字段 + 倒序/正序）</code> · <span class="ui-btn">前往影片墙调整</span> · <span class="ui-btn">前往首页调整</span>（资料完整度规则）</td>
+                <td>4 背景 × 10 强调色自由搭配；支持在此配置进入影片墙的默认排序字段与方向，或一键跳转调整展示墙布局与首页「缺少信息检查项」。</td>
+              </tr>
+              <tr>
+                <td><strong>安全与隐私</strong></td>
+                <td><span class="ui-btn ui-btn-primary">开启密码锁</span> / <span class="ui-btn">修改密码或密保</span> / <span class="ui-btn ui-btn-danger">关闭密码锁</span> · <code>无操作 30 分钟自动锁定</code> · <code>共用设备隐私伪装模式</code> · <code>飞牛 47832 独立网页直连</code></td>
+                <td>独立密码锁加密存储于 <code>access-lock.json</code>（支持密码错误尝试提醒与密保/环境变量重置）；开启「共用设备隐私伪装模式」后，Windows 安装版/便携版、远程连 NAS 桌面端、飞牛/Docker 网页端及 LMM 浏览器插件弹窗在未解锁时统一展示内置 60 部经典影片并彻底隐藏管理菜单（网页端不同设备会话独立隔离），2 秒内连点左上角图标 3 下唤出密码框解锁。</td>
               </tr>
               <tr>
                 <td><strong>数据服务器</strong><br><small>仅 Windows 桌面端</small></td>
@@ -1324,7 +1329,7 @@
               <tr>
                 <td><strong>LMM浏览器插件</strong><br><small>Chrome / Edge MV3</small></td>
                 <td>设置 → 插件中心 → <span class="ui-btn ui-btn-primary">一键连接浏览器插件</span> · <span class="ui-btn">复制一键配对码</span> · <span class="ui-btn">重置专用 Token</span> · 弹窗 <code>隐藏已入库 / 隐藏已删除</code> · <code>一键同步 5 站 Cookie</code></td>
-                <td>随发布包提供固定扩展 ID 的 <code>Local Media Manager（浏览器插件）-&lt;版本&gt;.zip</code> 插件包（支持拖入原地覆盖升级保留配置）；网页端（含飞牛 :5666 与 :47832）自动零点击配对、桌面端支持一键唤起系统浏览器自动配对，逛 JavBus（含自定义镜像）自动显示封面右下角磨砂「已入库 / 已删除」角标与自然「影院暗幕」，详情页固定在封面大图右下角不冲突油猴脚本且可一键「+ 记入已删除」，支持标准片库统计、5 站 Cookie 一键同步与全网划词查重。</td>
+                <td>随发布包提供固定扩展 ID 的 <code>LMM-Browser-Extension-&lt;版本&gt;.zip</code> 插件包（支持拖入原地覆盖升级保留配置）；网页端（含飞牛 :5666 与 :47832）自动零点击配对、桌面端支持一键唤起系统浏览器自动配对，逛 JavBus（含自定义镜像）与 LTXLib 自动显示封面右下角磨砂「已入库 / 可替换 / 已删除」与星级微标及自然「影院暗幕」，详情页固定在封面大图右下角不冲突油猴脚本且可一键「+ 记入已删除」，支持标准片库统计与 5 站 Cookie 一键同步（扩展文案全面中性化，不注入日常网页右键菜单）。</td>
               </tr>
               <tr>
                 <td><strong>系统诊断与运行日志</strong></td>

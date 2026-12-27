@@ -78,7 +78,7 @@ for (const file of fs.readdirSync(path.join(__dirname, 'icons'))) {
 // Win32 API so Unicode Chinese filenames never trip Windows PowerShell codepages.
 const releaseDir = path.join(repoRoot, 'artifacts', 'fnos-release')
 fs.mkdirSync(releaseDir, { recursive: true })
-const zipName = `Local Media Manager（浏览器插件）-${version}.zip`
+const zipName = `LMM-Browser-Extension-${version}.zip`
 const zipPath = path.join(releaseDir, zipName)
 const tmpZipPath = path.join(releaseDir, `_tmp-lmm-ext-${version}.zip`)
 if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath)

@@ -440,6 +440,76 @@ public sealed class Release372V7RegressionTests : IDisposable
         Assert.True(fromLegacy.IdleAutoLockEnabled);
     }
 
+    [Fact]
+    public async Task AccessLockService_CamouflageModeAndFailedAttemptAlerts_PersistResetAndMaskExtensionPing()
+    {
+        string dbPath = await CreateFreshDatabaseAsync();
+        var service = new AccessLockService(dbPath);
+        var remoteCtx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        remoteCtx.Connection.RemoteIpAddress = System.Net.IPAddress.Parse("192.168.10.50");
+
+        // 1. Cannot enable camouflage before password lock is enabled
+        AccessLockResultDto blockedBeforeEnable = service.SetCamouflage(true, remoteCtx);
+        Assert.False(blockedBeforeEnable.Success);
+        Assert.False(service.CamouflageEnabled);
+
+        // 2. Enable password lock + camouflage mode -> persists across restart
+        Assert.True(service.Configure(new AccessLockCommand("pass1234", "pass1234", "问题", "答案"), remoteCtx).Success);
+        AccessLockResultDto camoOn = service.SetCamouflage(true, remoteCtx);
+        Assert.True(camoOn.Success);
+        Assert.True(service.CamouflageEnabled);
+        Assert.True(service.Status(remoteCtx).CamouflageEnabled);
+
+        // 3. Wrong password attempts persist across restart and are NOT leaked to locked Status() callers
+        Assert.False(service.Unlock(new AccessLockUnlockCommand("wrong-1"), remoteCtx).Success);
+        Assert.False(service.Unlock(new AccessLockUnlockCommand("wrong-2"), remoteCtx).Success);
+        AccessLockStatusDto lockedStatus = service.Status(remoteCtx);
+        Assert.True(lockedStatus.Locked);
+        Assert.Equal(0, lockedStatus.FailedAttemptsSinceLastUnlock);
+        Assert.Null(lockedStatus.LastFailedAttemptUtc);
+
+        var restarted = new AccessLockService(dbPath);
+        Assert.True(restarted.CamouflageEnabled);
+        Assert.True(restarted.IsExtensionCamouflageActive(remoteCtx));
+
+        // Extension ping masks stats to match built-in 8-movie decoy catalog while camouflaged & locked
+        var providerSettings = new MetadataProviderSettingsService(dbPath);
+        var amaneSync = new AmaneConfigSyncService(dbPath, null, providerSettings);
+        var extService = new ExtensionIntegrationService(dbPath, providerSettings, amaneSync);
+        ExtensionPingDto maskedPing = await extService.ReadPingAsync("3.7.4", "测试V1", CancellationToken.None, camouflageActive: true);
+        Assert.True(maskedPing.CamouflageActive);
+        Assert.Equal(ExtensionIntegrationService.CamouflageDemoMovieCount, maskedPing.MovieCount);
+        Assert.Equal(0, maskedPing.DeletedCount);
+        Assert.Equal("", maskedPing.JavBusBaseUrl);
+        Assert.Empty(maskedPing.JavBusMirrorUrls);
+
+        // 4. Correct unlock returns previous failed attempts once and clears persisted counter
+        AccessLockResultDto unlocked = restarted.Unlock(new AccessLockUnlockCommand("pass1234"), remoteCtx);
+        Assert.True(unlocked.Success);
+        Assert.Equal(2, unlocked.PreviousFailedAttempts);
+        Assert.False(string.IsNullOrWhiteSpace(unlocked.LastFailedAttemptUtc));
+
+        remoteCtx.Request.Headers["X-LMM-Access-Token"] = unlocked.AccessToken!;
+        Assert.False(restarted.IsExtensionCamouflageActive(remoteCtx));
+
+        // Separate browser on LAN without unlock cookie STILL gets camouflage masking
+        var otherBrowserCtx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        otherBrowserCtx.Connection.RemoteIpAddress = System.Net.IPAddress.Parse("192.168.10.99");
+        Assert.True(restarted.IsExtensionCamouflageActive(otherBrowserCtx));
+
+        // Next unlock has 0 previous failed attempts
+        restarted.Lock(remoteCtx);
+        AccessLockResultDto cleanUnlock = restarted.Unlock(new AccessLockUnlockCommand("pass1234"), remoteCtx);
+        Assert.True(cleanUnlock.Success);
+        Assert.Equal(0, cleanUnlock.PreviousFailedAttempts);
+        Assert.Null(cleanUnlock.LastFailedAttemptUtc);
+
+        // 5. Disabling password lock automatically disables camouflage mode
+        Assert.True(restarted.Disable("pass1234", remoteCtx).Success);
+        Assert.False(restarted.CamouflageEnabled);
+        Assert.False(restarted.Status(remoteCtx).CamouflageEnabled);
+    }
+
     public void Dispose()
     {
         try { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); } catch { }

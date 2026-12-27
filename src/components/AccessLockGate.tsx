@@ -1,10 +1,20 @@
 import LockRoundedIcon from '@mui/icons-material/LockRounded'
-import { Alert, Box, Button, Checkbox, CircularProgress, FormControlLabel, Paper, Stack, TextField, Typography } from '@mui/material'
-import { useEffect, useRef, useState } from 'react'
+import { Alert, Box, Button, Checkbox, CircularProgress, FormControlLabel, Paper, Snackbar, Stack, TextField, Typography } from '@mui/material'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { BrandMark } from '@/components/BrandMark'
-import { accessLock, type AccessLockStatus } from '@/services/accessLock'
+import { accessLock, type AccessLockResult, type AccessLockStatus } from '@/services/accessLock'
 import { clientCapabilities } from '@/services/clientPlatform'
 import { isNetworkFailure, translateBridgeError } from '@/utils/bridgeErrorTranslator'
+
+const CamouflageWorkspace = lazy(() => import('@/components/CamouflageWorkspace'))
+
+function formatLocalAttemptTime(iso?: string | null): string {
+  if (!iso) return ''
+  const parsed = new Date(iso)
+  if (Number.isNaN(parsed.getTime())) return ''
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())} ${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`
+}
 
 const IDLE_LOCK_TIMEOUT_MS = 30 * 60 * 1000
 const IDLE_CHECK_INTERVAL_MS = 15_000
@@ -34,6 +44,7 @@ export function AccessLockGate({ children }: { children: React.ReactNode }) {
   const [status, setStatus] = useState<AccessLockStatus>()
   const [error, setError] = useState('')
   const [lockNotice, setLockNotice] = useState('')
+  const [failedAlertMessage, setFailedAlertMessage] = useState('')
   const [waitingHint, setWaitingHint] = useState('')
   const [switchingLocal, setSwitchingLocal] = useState(false)
   const [reloadKey, setReloadKey] = useState(0)
@@ -183,20 +194,65 @@ export function AccessLockGate({ children }: { children: React.ReactNode }) {
       </Stack>
     </Box>
   )
-  if (!status.enabled || !status.locked) return <>{children}</>
+  const handleUnlocked = (remembered: boolean, result: AccessLockResult) => {
+    setLockNotice('')
+    lastActivityRef.current = Date.now()
+    if ((result.previousFailedAttempts ?? 0) > 0) {
+      const timeStr = formatLocalAttemptTime(result.lastFailedAttemptUtc)
+      setFailedAlertMessage(
+        timeStr
+          ? `安全提醒：自上次解锁以来检测到 ${result.previousFailedAttempts} 次访问密码错误尝试（最近一次：${timeStr}）。`
+          : `安全提醒：自上次解锁以来检测到 ${result.previousFailedAttempts} 次访问密码错误尝试。`,
+      )
+    }
+    setStatus(prev => (prev ? {
+      ...prev,
+      locked: false,
+      remembered,
+      failedAttemptsSinceLastUnlock: 0,
+      lastFailedAttemptUtc: null,
+    } : prev))
+    window.dispatchEvent(new Event('lmm:access-lock-changed'))
+  }
+
+  if (!status.enabled || !status.locked) {
+    return (
+      <>
+        {children}
+        <Snackbar
+          open={Boolean(failedAlertMessage)}
+          autoHideDuration={15000}
+          onClose={() => setFailedAlertMessage('')}
+          anchorOrigin={{ vertical: 'top', horizontal: 'center' }}
+        >
+          <Alert severity="warning" variant="filled" onClose={() => setFailedAlertMessage('')} sx={{ maxWidth: 540 }}>
+            {failedAlertMessage}
+          </Alert>
+        </Snackbar>
+      </>
+    )
+  }
+
+  if (status.camouflageEnabled) {
+    return (
+      <Suspense fallback={
+        <Box sx={{ minHeight: '100vh', display: 'grid', placeItems: 'center', bgcolor: 'background.default', p: 3 }}>
+          <CircularProgress size={22}/>
+        </Box>
+      }>
+        <CamouflageWorkspace status={status} onUnlocked={handleUnlocked} />
+      </Suspense>
+    )
+  }
+
   return <AccessLockScreen
     status={status}
     lockNotice={lockNotice}
-    onUnlocked={(remembered) => {
-      setLockNotice('')
-      lastActivityRef.current = Date.now()
-      setStatus({ ...status, locked: false, remembered })
-      window.dispatchEvent(new Event('lmm:access-lock-changed'))
-    }}
+    onUnlocked={handleUnlocked}
   />
 }
 
-function AccessLockScreen({ status, lockNotice, onUnlocked }: { status: AccessLockStatus; lockNotice?: string; onUnlocked: (remembered: boolean) => void }) {
+function AccessLockScreen({ status, lockNotice, onUnlocked }: { status: AccessLockStatus; lockNotice?: string; onUnlocked: (remembered: boolean, result: AccessLockResult) => void }) {
   const [password, setPassword] = useState('')
   const [remember, setRemember] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -209,13 +265,13 @@ function AccessLockScreen({ status, lockNotice, onUnlocked }: { status: AccessLo
   const unlock = async () => {
     if (!password) { setError('请输入访问密码。'); return }
     setBusy(true); setError('')
-    try { await accessLock.unlock(password, remember); onUnlocked(remember) }
+    try { const res = await accessLock.unlock(password, remember); onUnlocked(remember, res) }
     catch (reason) { setError(reason instanceof Error ? reason.message : '解锁失败。') }
     finally { setBusy(false) }
   }
   const reset = async () => {
     setBusy(true); setError('')
-    try { await accessLock.reset(answer, newPassword, confirmPassword); onUnlocked(false) }
+    try { const res = await accessLock.reset(answer, newPassword, confirmPassword); onUnlocked(false, res) }
     catch (reason) { setError(reason instanceof Error ? reason.message : '重置失败。') }
     finally { setBusy(false) }
   }

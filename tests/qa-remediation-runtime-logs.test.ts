@@ -53,5 +53,6 @@ test('router provides wildcard NotFound fallback and AiProvidersPage offers pres
   assert.match(router, /path:\s*'\*'/)
   const dialog = read('src/components/workspace/AiProviderConfigDialog.tsx')
   assert.match(dialog, /xAI Grok/)
-  assert.match(dialog, /DeepSeek/)
+  assert.match(dialog, /本地 Ollama/)
+  assert.doesNotMatch(dialog, /DeepSeek/)
 })

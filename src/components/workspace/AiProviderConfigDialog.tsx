@@ -250,13 +250,15 @@ export function AiProviderConfigDialog({
                 variant="outlined"
                 onClick={() => setDraft(prev => ({
                   ...prev,
-                  baseUrl: 'https://api.deepseek.com/v1',
-                  model: 'deepseek-chat',
+                  baseUrl: 'http://127.0.0.1:11434/v1',
+                  apiKey: prev.apiKey.trim() ? prev.apiKey : 'ollama',
+                  model: '',
                   protocolMode: 'chat_completions',
                   enableWebSearch: false,
+                  useProxy: false,
                 }))}
               >
-                DeepSeek
+                本地 Ollama
               </Button>
               <Button
                 size="small"

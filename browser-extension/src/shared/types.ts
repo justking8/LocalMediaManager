@@ -50,6 +50,7 @@ export interface ExtensionPingResponse {
   javBusBaseUrl: string
   javBusMirrorUrls: string[]
   amaneConfigured: boolean
+  camouflageActive?: boolean
 }
 
 export interface SyncSiteCookieResponse {

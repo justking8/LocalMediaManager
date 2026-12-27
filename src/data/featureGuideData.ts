@@ -593,7 +593,7 @@ export const FEATURE_GUIDE_SECTIONS: FeatureGuideSection[] = [
     id: 'ai',
     group: 'nav',
     title: 'AI 智能助手',
-    subtitle: '接入 DeepSeek / Ollama / OpenAI 兼容模型，批量翻译与自然语言搜片。',
+    subtitle: '接入 xAI Grok / 本地 Ollama / OpenAI 兼容模型，批量翻译与自然语言搜片。',
     cards: [
       {
         id: 'org-ai',
@@ -601,13 +601,13 @@ export const FEATURE_GUIDE_SECTIONS: FeatureGuideSection[] = [
         entry: '侧边栏 → AI 智能助手',
         route: '/ai-providers',
         guideTarget: 'ai-configure',
-        guideTip: '点击右上角高亮的「配置 AI 服务」填写 DeepSeek / Ollama / OpenAI 兼容接口，启用后下方即可批量翻译与自然语言搜片。',
-        description: '接入兼容 OpenAI 接口的任意大模型（支持 DeepSeek、本地 Ollama 等），提供日文标题/简介批量翻译与自然语言筛选影片。',
+        guideTip: '点击右上角高亮的「配置 AI 服务」填写 xAI Grok / 本地 Ollama / OpenAI 兼容接口，启用后下方即可批量翻译与自然语言搜片。',
+        description: '接入兼容 OpenAI 接口的任意大模型（支持 xAI Grok、OpenAI、本地 Ollama、OpenRouter 等），提供日文标题/简介批量翻译与自然语言筛选影片。',
         steps: [
           '所有 AI 调用均由你主动配置 API 后才启用，绝不直连数据库或私自改写锁定字段。',
           '批量翻译任务进入任务中心分阶段展示进度，支持中断续跑。',
         ],
-        keywords: ['AI', '翻译', 'DeepSeek', 'Ollama', '大模型'],
+        keywords: ['AI', '翻译', 'Grok', 'Ollama', 'OpenAI', '大模型'],
       },
       GUIDE_BUTTON_CARDS.aiButtons,
     ],
@@ -646,7 +646,7 @@ export const FEATURE_GUIDE_SECTIONS: FeatureGuideSection[] = [
     id: 'settings',
     group: 'nav',
     title: '设置',
-    subtitle: '全 10 项设置分组详解：外观、安全、播放器、一键部署 Docker、插件、代理、资源、重命名、快捷键、自动化、备份与诊断。',
+    subtitle: '全 11 项设置分组详解：常规外观、安全与隐私、播放器、一键部署 Docker、插件、代理、资源、重命名、快捷键、自动化、备份与诊断。',
     cards: [
       {
         id: 'set-general-appearance',
@@ -660,18 +660,19 @@ export const FEATURE_GUIDE_SECTIONS: FeatureGuideSection[] = [
       },
       {
         id: 'sec-lock-direct',
-        title: '访问安全：密码锁（关页必锁 / 30 分钟自动锁）& 飞牛 47832 直连',
-        entry: '设置 → 常规与外观 → 访问安全',
-        route: '/settings?section=general',
+        title: '安全与隐私：密码锁、共用设备伪装模式、错密提醒与飞牛 47832 直连',
+        entry: '设置 → 安全与隐私',
+        route: '/settings?section=security',
         guideTarget: 'settings-access-lock',
-        guideTip: '这里可开启访问密码锁、按需单独修改密码或密保、开关「无操作 30 分钟自动锁定」，飞牛版还可零重启开关 47832 独立网页直连。',
-        description: '多人共用局域网时，可开启独立访问密码锁保护隐私：支持单独修改密码或密保（单改密保不踢出登录）、未勾选记住 30 天关标签重开必锁、以及默认开启的无操作 30 分钟自动锁定；飞牛 FPK 版另支持零重启开关 47832 独立直连端口。',
+        guideTip: '这里集中管理访问密码锁、共用设备隐私伪装模式、无操作 30 分钟自动锁定与飞牛 47832 独立网页直连。',
+        description: '多人共用电脑或局域网时，可在「安全与隐私」开启独立访问密码锁与共用设备伪装模式：支持单独修改密码或密保、密码错误尝试提醒、关页必锁与 30 分钟无操作自动锁；飞牛 FPK 版另支持零重启开关 47832 独立直连端口。',
         steps: [
-          '开启密码锁后，侧边栏顶部会出现快捷锁定图标；点击「修改密码或密保」可按需仅改密码或仅改密保，「关闭密码锁」走独立确认弹窗。',
-          '「无操作 30 分钟自动锁定」默认开启（无论是否勾选记住 30 天均生效，内置视频播放期间不计时）；未勾选记住 30 天时关闭标签页重开也会立即要求重输密码。',
-          '飞牛 47832 独立直连默认关闭（fail-closed），开启后可用独立浏览器标签全屏访问。',
+          '开启密码锁后，侧边栏顶部会出现快捷锁定图标；点击「修改密码或密保」可按需仅改密码或仅改密保，「关闭密码锁」走独立确认弹窗；离开期间若有人输错密码，下次本人解锁时会收到一次性安全提醒。',
+          '「共用设备隐私伪装模式」开启前会弹出确认引导：未解锁时展示内置 60 部经典影片（同款吸顶筛选与分页布局）并彻底隐藏设置、指南、反馈与管理菜单（后端真库仍全返 401）；在伪装界面中 2 秒内连点左上角 LMM 图标 3 下即可唤出密码框解锁，极端情况删除 access-lock.json 可彻底恢复。',
+          '浏览器插件与各版本影响范围：未解锁时 LMM 浏览器插件弹窗同步只显示「本地媒体库：60 部影片」，不暴露真实片库数、已删记录与站点域名；Windows 安装版/便携版（本机及远程连 NAS）、飞牛 fnOS（:5666 / :47832）与通用 Docker 网页端（PC 与手机端）均生效，且网页端不同设备的浏览器会话互相独立，手机解锁不会放行共用电脑浏览器。',
+          '「无操作 30 分钟自动锁定」默认开启（播放中不计时）；飞牛 47832 独立直连仅在飞牛 FPK 环境下显示且默认关闭（fail-closed），开启后可用独立浏览器标签全屏访问。',
         ],
-        keywords: ['密码锁', '隐私', '47832', '直连', '锁定', '自动锁定', '无操作', '密保'],
+        keywords: ['安全与隐私', '密码锁', '隐私', '伪装模式', '共用设备', '错密提醒', '47832', '直连', '锁定', '自动锁定', '无操作', '密保'],
       },
       {
         id: 'set-playback',
@@ -733,16 +734,16 @@ export const FEATURE_GUIDE_SECTIONS: FeatureGuideSection[] = [
         guideTip: '网页端安装插件后只要已打开并解锁 LMM 即自动静默连接；桌面端点击「一键连接浏览器插件」会自动唤起浏览器一步配对。',
         description: '官方 Chrome / Edge MV3 浏览器插件（固定扩展 ID，拖入新版 .zip 原地升级保留配置）：逛 JavBus（含自定义镜像）与 LTXLib（破解无码站）时自动显示「已入库 / 可替换 / 已删除」与星级评分微标并叠加影院暗幕，支持详情页一键记入已删除、标准片库统计与 5 站 Cookie 一键同步。',
         steps: [
-          '安装与原地升级：打开 Chrome / Edge 扩展管理开启「开发者模式」，将发布包附带的 Local Media Manager（浏览器插件）-<版本>.zip 直接拖入页面即可安装；后续新版直接拖入覆盖升级，已配对配置自动保留。',
+          '安装与原地升级：打开 Chrome / Edge 扩展管理开启「开发者模式」，将发布包附带的 LMM-Browser-Extension-<版本>.zip 直接拖入页面即可安装；后续新版直接拖入覆盖升级，已配对配置自动保留。',
           '全端一键配对：网页端（含飞牛 :5666 与 :47832 独立网页）安装后自动零点击静默配对；Windows 桌面端（本机与远程连 NAS）点「一键连接浏览器插件」自动唤起系统浏览器经 60 秒一次性安全票据 1 秒完成配对（主力浏览器非默认浏览器时可用「复制一键配对码」兜底）。',
           '列表页与详情页查重：在 JavBus 与 LTXLib 列表/详情页自动标注「已入库」（含「有码 / 无码 / 破解」版本标与暖金星级评分，如 5★）、「可替换」（库内有码而破解站有破解版）与「已删除」，配自然影院暗幕（悬停恢复原图），未入库影片可点「+ 记入已删除」一步登记。',
-          '一键同步 5 站 Cookie 与全网划词：打开 JavBus / JavDB / JavLibrary / DMM / FC2 时点插件图标即可一键同步当前站点 Cookie 到 LMM 并下发至 Amane；在任意网页选中番号右键即可在 LMM 查重。',
+          '一键同步 5 站 Cookie 与隐私保护：打开 JavBus / JavDB / JavLibrary / DMM / FC2 时点插件图标即可一键同步当前站点 Cookie 到 LMM 并下发至 Amane；扩展描述彻底中性化且不注入日常网页右键菜单，避免在共用电脑上暴露痕迹。',
         ],
         faqs: [
           { q: '以后升级新版浏览器插件，需要重新配对或会多出两个插件吗？', a: '不会。插件已锁定固定扩展 ID，直接拖入新版 .zip 或覆盖原解压目录即可原地升级，已连接的服务地址、Token 与自定义镜像域名全部保留。' },
           { q: '浏览器插件拿到 Token 后，能删除影片或修改软件设置吗？', a: '不能。插件专用 Token 采用最小权限白名单，仅允许查询番号状态、新增已删除记录与同步站点 Cookie，访问其他任意设置/删除接口均被后端 401 拒绝，也可随时在设置页一键暂停或重置 Token。' },
         ],
-        keywords: ['浏览器插件', 'LMM浏览器插件', 'Chrome', 'Edge', 'JavBus', 'LTXLib', '可替换', '星标', '已入库', '已删除', '影院暗幕', 'Cookie', '配对码', '自动连接', '扩展', '划词查重'],
+        keywords: ['浏览器插件', 'LMM浏览器插件', 'Chrome', 'Edge', 'JavBus', 'LTXLib', '可替换', '星标', '已入库', '已删除', '影院暗幕', 'Cookie', '配对码', '自动连接', '扩展', '隐私'],
       },
       {
         id: 'net-autoproxy',

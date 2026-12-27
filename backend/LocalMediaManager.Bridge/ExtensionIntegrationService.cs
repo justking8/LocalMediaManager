@@ -31,7 +31,8 @@ public sealed record ExtensionPingDto(
     long DeletedCount,
     string JavBusBaseUrl,
     IReadOnlyList<string> JavBusMirrorUrls,
-    bool AmaneConfigured);
+    bool AmaneConfigured,
+    bool CamouflageActive = false);
 
 public sealed record ExtensionSyncSiteCookieCommand(
     string SiteKey,
@@ -166,8 +167,27 @@ public sealed class ExtensionIntegrationService(
         return left.Length == right.Length && CryptographicOperations.FixedTimeEquals(left, right);
     }
 
-    public async Task<ExtensionPingDto> ReadPingAsync(string version, string devTag, CancellationToken token = default)
+    public const int CamouflageDemoMovieCount = 60;
+
+    public async Task<ExtensionPingDto> ReadPingAsync(
+        string version,
+        string devTag,
+        CancellationToken token = default,
+        bool camouflageActive = false)
     {
+        if (camouflageActive) {
+            return new(
+                true,
+                "Local Media Manager",
+                version,
+                devTag,
+                CamouflageDemoMovieCount,
+                0,
+                "",
+                [],
+                false,
+                CamouflageActive: true);
+        }
         long movieCount = 0;
         long deletedCount = 0;
         if (File.Exists(databasePath)) {
@@ -198,7 +218,8 @@ public sealed class ExtensionIntegrationService(
             deletedCount,
             javbus.BaseUrl,
             javbus.MirrorUrls ?? [],
-            amaneConfigured);
+            amaneConfigured,
+            CamouflageActive: false);
     }
 
     public async Task<ExtensionSyncSiteCookieResultDto> SyncSiteCookieAsync(

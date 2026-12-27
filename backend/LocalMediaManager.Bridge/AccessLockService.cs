@@ -10,9 +10,12 @@ public sealed record AccessLockUnlockCommand(string Password, bool Remember = fa
 public sealed record AccessLockResetCommand(string SecurityAnswer, string NewPassword, string ConfirmPassword);
 public sealed record AccessLockDisableCommand(string? CurrentPassword);
 public sealed record AccessLockIdleAutoLockCommand(bool Enabled);
+public sealed record AccessLockCamouflageCommand(bool Enabled);
 public sealed record AccessLockStatusDto(bool Enabled, bool Locked, string? SecurityQuestion, int RemainingAttempts, int RetryAfterSeconds,
-    bool Remembered = false, bool IdleAutoLockEnabled = true);
-public sealed record AccessLockResultDto(bool Success, bool Locked, string Message, int RemainingAttempts = 0, int RetryAfterSeconds = 0, string? AccessToken = null);
+    bool Remembered = false, bool IdleAutoLockEnabled = true, bool CamouflageEnabled = false,
+    int FailedAttemptsSinceLastUnlock = 0, string? LastFailedAttemptUtc = null);
+public sealed record AccessLockResultDto(bool Success, bool Locked, string Message, int RemainingAttempts = 0, int RetryAfterSeconds = 0,
+    string? AccessToken = null, int PreviousFailedAttempts = 0, string? LastFailedAttemptUtc = null);
 
 /// <summary>Single-password access lock. The server never returns the password
 /// or security answer; both are PBKDF2-hashed with independent random salts.</summary>
@@ -53,6 +56,7 @@ public sealed class AccessLockService
     public bool IsEnabled { get { lock (sync) return configCorrupted || config?.Enabled == true; } }
     public bool IsCorrupted { get { lock (sync) return configCorrupted; } }
     public bool IdleAutoLockEnabled { get { lock (sync) return EffectiveIdleAutoLockEnabled(); } }
+    public bool CamouflageEnabled { get { lock (sync) return !configCorrupted && config?.Enabled == true && config.CamouflageEnabled == true; } }
 
     public AccessLockStatusDto Status(HttpContext context)
     {
@@ -63,11 +67,45 @@ public sealed class AccessLockService
                 ? "访问密码锁配置已损坏，已进入安全锁定；请使用环境变量 LMM_RESET_ACCESS_LOCK=1 重置。"
                 : (enabled ? config!.SecurityQuestion : null);
             (bool unlocked, bool remembered) = EvaluateSession(context, slideNonRemembered: false);
+            bool camouflage = !configCorrupted && enabled && config?.CamouflageEnabled == true;
+            int pendingFailed = unlocked && !configCorrupted ? (config?.FailedAttemptsSinceLastUnlock ?? 0) : 0;
+            string? pendingFailedUtc = unlocked && !configCorrupted ? config?.LastFailedAttemptUtc?.ToString("O") : null;
             return new(enabled, enabled && !unlocked, question,
                 remaining, RemainingCooldownSeconds(),
                 Remembered: enabled && unlocked && remembered,
-                IdleAutoLockEnabled: EffectiveIdleAutoLockEnabled());
+                IdleAutoLockEnabled: EffectiveIdleAutoLockEnabled(),
+                CamouflageEnabled: camouflage,
+                FailedAttemptsSinceLastUnlock: pendingFailed,
+                LastFailedAttemptUtc: pendingFailedUtc);
         }
+    }
+
+    public bool IsExtensionCamouflageActive(HttpContext context)
+    {
+        lock (sync) {
+            if (configCorrupted || config?.Enabled != true || config.CamouflageEnabled != true)
+                return false;
+            if (EvaluateSession(context, slideNonRemembered: false).Unlocked)
+                return false;
+            // On local Windows Desktop (direct loopback without reverse-proxy headers),
+            // WebView2 and external Chrome do not share HttpOnly cookies; honor an active
+            // in-memory unlocked session on loopback while still masking whenever locked.
+            bool proxied = context.Request.Headers.ContainsKey("X-Forwarded-For")
+                || context.Request.Headers.ContainsKey("X-Real-IP");
+            System.Net.IPAddress? remoteIp = context.Connection.RemoteIpAddress;
+            if (!proxied && remoteIp is not null && System.Net.IPAddress.IsLoopback(remoteIp) && HasActiveInMemorySessionLocked())
+                return false;
+            return true;
+        }
+    }
+
+    private bool HasActiveInMemorySessionLocked()
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        foreach (DateTimeOffset expires in sessions.Values) {
+            if (expires > now) return true;
+        }
+        return false;
     }
 
     public bool IsUnlocked(HttpContext context)
@@ -116,6 +154,22 @@ public sealed class AccessLockService
             config = current with { IdleAutoLockEnabled = enabled };
             Save(config);
             return new(true, false, enabled ? "已开启无操作 30 分钟自动锁定。" : "已关闭无操作 30 分钟自动锁定。");
+        }
+    }
+
+    public AccessLockResultDto SetCamouflage(bool enabled, HttpContext context)
+    {
+        lock (sync) {
+            if (configCorrupted)
+                return new(false, true, "访问密码锁配置已损坏，无法修改伪装模式；请使用环境变量 LMM_RESET_ACCESS_LOCK=1 重置。", 0, 0);
+            if (enabled && config?.Enabled != true)
+                return new(false, false, "请先开启访问密码锁，再启用共用设备隐私伪装模式。");
+            LockConfig current = config ?? new LockConfig(false, "", "", "", "", "", EffectiveIdleAutoLockEnabled());
+            config = current with { CamouflageEnabled = enabled };
+            Save(config);
+            return new(true, false, enabled
+                ? "已开启共用设备隐私伪装模式（伪装界面中 2 秒内连点左上角图标 3 下解锁）。"
+                : "已关闭共用设备隐私伪装模式。");
         }
     }
 
@@ -187,7 +241,9 @@ public sealed class AccessLockService
             string newSalt = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16));
             string newAnswerSalt = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16));
             bool preserveIdleAutoLock = EffectiveIdleAutoLockEnabled();
-            config = new LockConfig(true, newSalt, Hash(password, newSalt), question, newAnswerSalt, Hash(answer, newAnswerSalt), preserveIdleAutoLock);
+            bool preserveCamouflage = alreadyEnabled && config?.CamouflageEnabled == true;
+            config = new LockConfig(true, newSalt, Hash(password, newSalt), question, newAnswerSalt, Hash(answer, newAnswerSalt),
+                preserveIdleAutoLock, preserveCamouflage, 0, null);
             configCorrupted = false;
             Save(config);
             ClearSessions();
@@ -212,7 +268,7 @@ public sealed class AccessLockService
                 }
             }
             bool preserveIdleAutoLock = EffectiveIdleAutoLockEnabled();
-            config = new LockConfig(false, "", "", "", "", "", preserveIdleAutoLock);
+            config = new LockConfig(false, "", "", "", "", "", preserveIdleAutoLock, false, 0, null);
             configCorrupted = false;
             Save(config);
             ClearSessions();
@@ -232,10 +288,16 @@ public sealed class AccessLockService
             if (blockedUntil > DateTimeOffset.UtcNow)
                 return new(false, true, $"尝试次数过多，请在 {RemainingCooldownSeconds()} 秒后重试。", 0, RemainingCooldownSeconds());
             if (!VerifyPassword(command.Password)) {
-                RecordVerificationFailure();
+                RecordVerificationFailure(persistAttempt: true);
                 return new(false, true, "访问密码不正确。", RemainingAttempts(), RemainingCooldownSeconds());
             }
             failures = 0; blockedUntil = default;
+            int previousFailed = config.FailedAttemptsSinceLastUnlock;
+            string? lastFailedIso = config.LastFailedAttemptUtc?.ToString("O");
+            if (previousFailed > 0 || config.LastFailedAttemptUtc is not null) {
+                config = config with { FailedAttemptsSinceLastUnlock = 0, LastFailedAttemptUtc = null };
+                Save(config);
+            }
             string token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)).Replace('+', '-').Replace('/', '_').TrimEnd('=');
             DateTimeOffset expires = DateTimeOffset.UtcNow.Add(command.Remember ? RememberLifetime : NonRememberedSessionLifetime());
             sessions[token] = expires;
@@ -244,7 +306,7 @@ public sealed class AccessLockService
                 SaveRememberedSessions();
             }
             SetCookie(context, token, command.Remember);
-            return new(true, false, "已解锁。", AccessToken: token);
+            return new(true, false, "已解锁。", AccessToken: token, PreviousFailedAttempts: previousFailed, LastFailedAttemptUtc: lastFailedIso);
         }
     }
 
@@ -258,22 +320,24 @@ public sealed class AccessLockService
                 return new(false, true, $"尝试次数过多，请在 {RemainingCooldownSeconds()} 秒后重试。", 0, RemainingCooldownSeconds());
             string answer = (command.SecurityAnswer ?? "").Trim();
             if (!FixedEquals(Hash(answer, config.AnswerSalt), config.AnswerHash)) {
-                RecordVerificationFailure();
+                RecordVerificationFailure(persistAttempt: true);
                 return new(false, true, "密保答案不正确。", RemainingAttempts(), RemainingCooldownSeconds());
             }
             string password = (command.NewPassword ?? "").Trim();
             if (password.Length is < 4 or > 200) return Fail("新访问密码长度需为 4 到 200 个字符。", context);
             if (!string.Equals(password, (command.ConfirmPassword ?? "").Trim(), StringComparison.Ordinal))
                 return Fail("两次输入的新密码不一致。", context);
+            int previousFailed = config.FailedAttemptsSinceLastUnlock;
+            string? lastFailedIso = config.LastFailedAttemptUtc?.ToString("O");
             string salt = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16));
-            config = config with { PasswordSalt = salt, PasswordHash = Hash(password, salt) };
+            config = config with { PasswordSalt = salt, PasswordHash = Hash(password, salt), FailedAttemptsSinceLastUnlock = 0, LastFailedAttemptUtc = null };
             Save(config);
             ClearSessions();
             failures = 0; blockedUntil = default;
             string token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)).Replace('+', '-').Replace('/', '_').TrimEnd('=');
             sessions[token] = DateTimeOffset.UtcNow.Add(NonRememberedSessionLifetime());
             SetCookie(context, token, false);
-            return new(true, false, "密码已重置并解锁。", AccessToken: token);
+            return new(true, false, "密码已重置并解锁。", AccessToken: token, PreviousFailedAttempts: previousFailed, LastFailedAttemptUtc: lastFailedIso);
         }
     }
 
@@ -294,12 +358,19 @@ public sealed class AccessLockService
         }
     }
 
-    private void RecordVerificationFailure()
+    private void RecordVerificationFailure(bool persistAttempt = false)
     {
         failures++;
         if (failures >= MaxFailures) {
             blockedUntil = DateTimeOffset.UtcNow.Add(FailureWindow);
             failures = 0;
+        }
+        if (persistAttempt && !configCorrupted && config?.Enabled == true) {
+            config = config with {
+                FailedAttemptsSinceLastUnlock = Math.Min(999, config.FailedAttemptsSinceLastUnlock + 1),
+                LastFailedAttemptUtc = DateTimeOffset.UtcNow,
+            };
+            try { Save(config); } catch { /* best effort persist */ }
         }
     }
 
@@ -398,5 +469,6 @@ public sealed class AccessLockService
     private sealed record RememberedSession(string TokenHash, DateTimeOffset ExpiresAt);
 
     private sealed record LockConfig(bool Enabled, string PasswordSalt, string PasswordHash, string SecurityQuestion,
-        string AnswerSalt, string AnswerHash, bool? IdleAutoLockEnabled = null);
+        string AnswerSalt, string AnswerHash, bool? IdleAutoLockEnabled = null, bool? CamouflageEnabled = null,
+        int FailedAttemptsSinceLastUnlock = 0, DateTimeOffset? LastFailedAttemptUtc = null);
 }

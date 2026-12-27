@@ -22,6 +22,7 @@ import PublishedWithChangesRoundedIcon from '@mui/icons-material/PublishedWithCh
 import RefreshRoundedIcon from '@mui/icons-material/RefreshRounded'
 import RestoreRoundedIcon from '@mui/icons-material/RestoreRounded'
 import ScheduleRoundedIcon from '@mui/icons-material/ScheduleRounded'
+import SecurityRoundedIcon from '@mui/icons-material/SecurityRounded'
 import TaskAltRoundedIcon from '@mui/icons-material/TaskAltRounded'
 import TuneRoundedIcon from '@mui/icons-material/TuneRounded'
 import VisibilityOffRoundedIcon from '@mui/icons-material/VisibilityOffRounded'
@@ -42,6 +43,7 @@ import { BrandMark } from '@/components/BrandMark'
 import { DesktopOneClickUpdateButton, DesktopUpdateProgressPanel, useDesktopOneClickUpdate } from '@/components/DesktopUpdateAction'
 import { HelpTip } from '@/components/HelpTip'
 import { AccessLockSettingsSection } from '@/components/AccessLockSettingsSection'
+import { ReleaseNotesView } from '@/components/ReleaseNotesView'
 import { HealthMeter, SurfaceSection } from '@/components/ProductComponents'
 import { normalizeMetadataHealthFields } from '@/components/workspace/MetadataHealthRulesDialog'
 import { DangerConfirmDialog } from '@/components/workspace/DangerConfirmDialog'
@@ -108,14 +110,15 @@ import type { ImageCachePreview } from '@/types/media'
 import type { BackupDirectoryMigrationStatus, BackupDirectoryMigrationSummary, MediaDirectoryListing, MediaStorageRootMigrationStatus } from '@/types/settings'
 
 const categories = [
-  ['general', '常规与外观'], ['dataServer', '数据服务器'], ['playback', '播放器'],
+  ['general', '常规与外观'], ['security', '安全与隐私'], ['dataServer', '数据服务器'], ['playback', '播放器'],
   ['plugins', '插件中心'], ['rename', '重命名'], ['mediaStorage', '媒体资源'], ['shortcuts', '快捷键'], ['data', '数据与备份'], ['automation', '自动化任务'], ['diagnostics', '系统诊断'], ['about', '关于'],
 ] as const
 
 type Category = (typeof categories)[number][0]
 
 const SETTING_SEARCH_KEYWORDS: Record<Category, string> = {
-  general: '常规 外观 主题 背景色 强调色 影院 浅色 暖白 蓝调 深色 语言 托盘 密码锁 门禁 独立网页 封面方向 瀑布流 分页 卡片大小 图片来源 展示墙',
+  general: '常规 外观 主题 背景色 强调色 影院 浅色 暖白 蓝调 深色 语言 托盘 封面方向 瀑布流 分页 卡片大小 图片来源 展示墙',
+  security: '安全 隐私 密码锁 访问密码 密保 门禁 自动锁定 30分钟 伪装 模式 共用设备 错误提醒 独立网页 直连 47832',
   dataServer: '数据服务器 远程连接 NAS 局域网 端口 地址',
   playback: '播放器 核显 VAAPI 硬件加速 软解 清晰度 720p 原画 转码 字幕 字号 音量 倍速 快进 PotPlayer VLC 外置',
   plugins: '插件 浏览器 扩展 Chrome Edge Cookie 配对 代理 proxy socks5 http Amane MetaTube JavBus FFmpeg 刮削 同步',
@@ -130,6 +133,7 @@ const SETTING_SEARCH_KEYWORDS: Record<Category, string> = {
 
 const getMobileCategoryMeta = (isDesktop: boolean): Record<Category, { subtitle: string; icon: ReactNode; color: string }> => ({
   general: { subtitle: isDesktop ? '浅色深色、影片墙、语言与托盘' : '浅色深色、影片墙与语言', icon: <TuneRoundedIcon fontSize="small"/>, color: '#5856D6' },
+  security: { subtitle: '访问密码锁、伪装模式与独立网页直连', icon: <SecurityRoundedIcon fontSize="small"/>, color: '#0284C7' },
   dataServer: { subtitle: '服务器连接方式与局域网模式', icon: <DnsRoundedIcon fontSize="small"/>, color: '#0EA5E9' },
   playback: { subtitle: '播放窗口、快进快退与进度', icon: <PlayCircleOutlineRoundedIcon fontSize="small"/>, color: '#0A84FF' },
   plugins: { subtitle: 'Amane / MetaTube / JavBus / FFmpeg', icon: <ExtensionRoundedIcon fontSize="small"/>, color: '#8B5CF6' },
@@ -143,7 +147,7 @@ const getMobileCategoryMeta = (isDesktop: boolean): Record<Category, { subtitle:
 })
 
 const mobileCategoryGroups: ReadonlyArray<{ title: string; keys: ReadonlyArray<Category> }> = [
-  { title: '观影与显示', keys: ['general', 'playback'] },
+  { title: '观影与安全', keys: ['general', 'security', 'playback'] },
   { title: '服务与媒体', keys: ['dataServer', 'plugins', 'mediaStorage', 'rename'] },
   { title: '维护与系统', keys: ['automation', 'data', 'shortcuts', 'diagnostics', 'about'] },
 ]
@@ -615,9 +619,11 @@ export default function SettingsPage() {
     if (!requested) return
     const normalized: Category | undefined = requested === 'appearance'
       ? 'general'
-      : requested === 'dataServer' && !clientCapabilities().canConfigureRuntime
-        ? 'general'
-        : categories.some(([key]) => key === requested)
+      : (requested === 'access-lock' || requested === 'privacy')
+        ? 'security'
+        : requested === 'dataServer' && !clientCapabilities().canConfigureRuntime
+          ? 'general'
+          : categories.some(([key]) => key === requested)
           ? (requested as Category)
           : undefined
     if (normalized) {
@@ -1053,7 +1059,8 @@ export default function SettingsPage() {
         : <StatusBadge tone="success" label="已保存"/>
 
   const activeCategorySection = <>
-    {category === 'general' && <Stack spacing={2}><GeneralSection system={draft.system} setSystem={(value) => updateDraft('system', value)} mode={draft.appearance.themeMode} setMode={(value) => updateDraft('appearance', { themeMode: value })} search={draft.search} setSearch={(value) => updateDraft('search', value)}/><Box data-guide-target="settings-access-lock"><AccessLockSettingsSection/></Box></Stack>}
+    {category === 'general' && <GeneralSection system={draft.system} setSystem={(value) => updateDraft('system', value)} mode={draft.appearance.themeMode} setMode={(value) => updateDraft('appearance', { themeMode: value })} search={draft.search} setSearch={(value) => updateDraft('search', value)}/>}
+    {category === 'security' && <Box data-guide-target="settings-access-lock"><AccessLockSettingsSection/></Box>}
     {category === 'dataServer' && canConfigureRuntime && <Box data-guide-target="settings-data-server"><DataServerSection onRuntimeReady={() => void load()}/></Box>}
     {category === 'plugins' && <PluginsSection amane={draft.amane ?? { enabled: false, baseUrl: 'http://127.0.0.1:18086/', apiToken: '', timeoutSeconds: 120, downloadImages: true, fillMissingOnly: true, actorProfilePriority: 3, maxConcurrent: 3, siteCookies: { javDb: '', javBus: '', javLibrary: '', dmm: '', fc2: '' } }} setAmane={(value) => updateDraft('amane', value)} metaTube={draft.metaTube} setMetaTube={(value) => updateDraft('metaTube', value)} providerNetwork={draft.providerNetwork} setProviderNetwork={(value) => updateDraft('providerNetwork', value)} onSyncAutoDetectedProxyUrl={(detectedUrl, autoSaved) => {
       setDraft(current => {
@@ -4779,7 +4786,14 @@ function AboutSection({ overview, health, system, setSystem, updateResult, check
           error={desktopUpdate.error}
           onCancel={() => void desktopUpdate.cancel()}
         />
-        {updateResult?.releaseNotes && <TextField multiline minRows={4} label="更新说明" value={updateResult.releaseNotes} slotProps={{ input: { readOnly: true } }}/>}
+        {updateResult?.releaseNotes && (
+          <Stack spacing={0.75}>
+            <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700 }}>
+              更新说明
+            </Typography>
+            <ReleaseNotesView markdown={updateResult.releaseNotes} maxHeight={460} />
+          </Stack>
+        )}
       </Stack>
     </SurfaceSection>
   </Stack>

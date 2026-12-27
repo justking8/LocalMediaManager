@@ -189,3 +189,20 @@ test('extension UI and source strictly avoid forbidden wording ("避雷" / "封�
     assert.equal(content.includes('封面党'), false, `Forbidden word "封面党" found in ${file}`)
   }
 })
+
+test('extension privacy hardening: neutral manifest/popup copy and zero contextMenus permission', () => {
+  const manifestRaw = fs.readFileSync(path.join(extRoot, 'manifest.json'), 'utf8')
+  const manifest = JSON.parse(manifestRaw) as { description: string; permissions: string[] }
+  assert.equal(manifest.permissions.includes('contextMenus'), false, 'contextMenus permission must be removed')
+  for (const sensitive of ['JavBus', 'LTX', '番号', '码型']) {
+    assert.equal(manifest.description.includes(sensitive), false, `manifest.description must not contain "${sensitive}"`)
+  }
+
+  const popupHtml = fs.readFileSync(path.join(extRoot, 'src', 'popup', 'popup.html'), 'utf8')
+  for (const sensitive of ['JavBus', 'LTX', '番号', '码型']) {
+    assert.equal(popupHtml.includes(sensitive), false, `popup.html must not contain "${sensitive}"`)
+  }
+
+  const sw = fs.readFileSync(path.join(extRoot, 'src', 'background', 'serviceWorker.ts'), 'utf8')
+  assert.equal(sw.includes('contextMenus'), false, 'serviceWorker.ts must not register contextMenus')
+})

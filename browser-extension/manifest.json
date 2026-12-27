@@ -4,7 +4,7 @@
   "short_name": "LMM浏览器插件",
   "version": "3.7.3",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwwaKB/+9QtD/fxkaPNBHCMkXv2O19EPetBt9NzApJ7wxhxJUf0mquRqV2+kb+kRz7YZsKBF7Bsr2WinnS/9/y+tsaAcrkGwCM1uY53JHyu/wkSOXWXKkv6bEW8ukvJ2BybpyXLbRwCl5e0WWW1LdmeAI9qCx8aWBPZJxSyewprRBl7wKJZApdeShfJSQwT28phtxtFAqndjBhdjMwpEiOyMDMa5M6JzWUC4XMFOLPo2LmJh2FFAn56HUurcslAjM3j2/w9wYUhWp4/1+TdoIKFoxlWrJRRSX+m7g7XZwaxhQ5XcQLuHMcvXY+h40M8cGl4vwtAcoYOiA/+BFFvTpSQIDAQAB",
-  "description": "自动标记 LMM 已入库（含码型与清晰度微标）与已删除番号，支持 JavBus 与 LTX 站点影院暗幕控制及一键同步 Cookie。",
+  "description": "本地媒体管理器（LMM）配套浏览器助手，用于同步本地媒体库状态与辅助站点连接。",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -23,7 +23,6 @@
   "permissions": [
     "storage",
     "cookies",
-    "contextMenus",
     "activeTab",
     "scripting"
   ],

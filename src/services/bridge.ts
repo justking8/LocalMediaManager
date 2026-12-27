@@ -946,6 +946,7 @@ export const bridge = {
   accessLockConfigure: (password: string, confirmPassword: string, securityQuestion: string, securityAnswer: string, currentPassword?: string, mode?: 'both' | 'password' | 'security') => request<AccessLockResult>('/api/access-lock/configure', { method: 'POST', body: JSON.stringify({ password, confirmPassword, securityQuestion, securityAnswer, currentPassword, ...(mode ? { mode } : {}) }) }, true, 15_000, undefined, false),
   accessLockDisable: (currentPassword?: string) => request<AccessLockResult>('/api/access-lock/disable', { method: 'POST', body: JSON.stringify({ currentPassword }) }, true, 15_000, undefined, false),
   accessLockSetIdleAutoLock: (enabled: boolean) => request<AccessLockResult>('/api/access-lock/idle-auto-lock', { method: 'POST', body: JSON.stringify({ enabled }) }, true, 8_000, undefined, false),
+  accessLockSetCamouflage: (enabled: boolean) => request<AccessLockResult>('/api/access-lock/camouflage', { method: 'POST', body: JSON.stringify({ enabled }) }, true, 8_000, undefined, false),
   accessLockLock: () => request<AccessLockResult>('/api/access-lock/lock', { method: 'POST' }, true, 8_000, undefined, false),
   remoteConnections: () => request<RemoteConnection[]>('/api/remote-connections'),
   createRemoteConnection: (command: RemoteConnectionCommand) => request<RemoteConnection>('/api/remote-connections', { method: 'POST', body: JSON.stringify(command) }),

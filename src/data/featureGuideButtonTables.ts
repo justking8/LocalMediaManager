@@ -300,7 +300,7 @@ export const GUIDE_BUTTON_CARDS: Record<string, FeatureGuideCard> = {
       rows: [
         {
           location: 'AI 服务配置弹窗',
-          buttons: [{ label: '配置 AI 服务', tone: 'primary' }, 'xAI Grok / OpenAI / DeepSeek / OpenRouter', '拉取模型', '测试连接', '协议模式', '思考程度 5 档'],
+          buttons: [{ label: '配置 AI 服务', tone: 'primary' }, 'xAI Grok / OpenAI / 本地 Ollama / OpenRouter', '拉取模型', '测试连接', '协议模式', '思考程度 5 档'],
           note: '支持官方地址或中转站；可分别开关「启用联网搜索」「跟随来源网络代理」「允许视觉查番号（默认关）」及 5 项精细接管范围。',
         },
         {
@@ -372,20 +372,25 @@ export const GUIDE_BUTTON_CARDS: Record<string, FeatureGuideCard> = {
 
   settingsButtons: {
     id: 'settings-buttons-ref',
-    title: '插件中心、日志诊断与全部 10 大设置分类速查表',
+    title: '插件中心、安全与隐私与全部 11 大设置分类速查表',
     badge: '速查表',
-    entry: '侧边栏 → 设置（左侧全部 10 大分类 + 实时搜索框）',
+    entry: '侧边栏 → 设置（左侧全部 11 大分类 + 实时搜索框）',
     route: '/settings?section=general',
     guideTarget: 'settings-appearance',
-    guideTip: '左侧顶部有实时搜索框（可搜「代理 / 核显 / 字幕 / 已删」），本表浓缩全部 10 大设置分类的核心按钮。',
-    description: '一表掌握常规外观、访问锁、数据服务器、播放器、插件与 Docker 一键部署、站点 Cookie、4 级代理、媒体存储、数据备份与诊断关于的全部关键按钮。',
+    guideTip: '左侧顶部有实时搜索框（可搜「伪装 / 密码锁 / 代理 / 核显 / 字幕」），本表浓缩全部 11 大设置分类的核心按钮。',
+    description: '一表掌握常规外观、安全与隐私、数据服务器、播放器、插件与 Docker 一键部署、站点 Cookie、4 级代理、媒体存储、数据备份与诊断关于的全部关键按钮。',
     buttonTable: {
       headers: ['设置分类', '核心精确按钮与选项', '说明与保护机制'],
       rows: [
         {
-          location: '常规与外观 & 访问锁',
-          buttons: ['4 背景 × 10 强调色', '影片墙默认排序（6 项 + 倒序/正序）', '前往影片墙调整', '前往首页调整（缺少信息检查项）', '应用语言', '托盘行为', '开启密码锁 / 修改密码或密保', '飞牛 47832 直连开关'],
-          note: '外观点击即刻预览；影片墙默认排序对齐筛选栏 6 项（导入时间 / 标题 / 发行日期 / 收藏评分 / 文件大小 / 文件数量）及倒序/正序；密码与密保加密存在数据目录 access-lock.json，忘记可走密保或删除该文件 / 设环境变量 LMM_RESET_ACCESS_LOCK=1 重置。',
+          location: '常规与外观',
+          buttons: ['4 背景 × 10 强调色', '影片墙默认排序（6 项 + 倒序/正序）', '前往影片墙调整', '前往首页调整（缺少信息检查项）', '应用语言', '托盘行为'],
+          note: '外观点击即刻预览；影片墙默认排序对齐筛选栏 6 项（导入时间 / 标题 / 发行日期 / 收藏评分 / 文件大小 / 文件数量）及倒序/正序。',
+        },
+        {
+          location: '安全与隐私',
+          buttons: ['开启密码锁 / 修改密码或密保 / 关闭密码锁', '无操作 30 分钟自动锁定', '共用设备隐私伪装模式', '飞牛 47832 独立网页直连'],
+          note: '密码与密保加密存于数据目录 access-lock.json（支持密码错误尝试提醒与密保/删文件重置）；开启伪装模式后全端（Windows 安装/便携、远程连 NAS、飞牛/Docker 网页及浏览器插件弹窗）未解锁时统一展示内置 60 部经典影片并隐藏管理菜单，2 秒内连点左上角图标 3 下唤出密码框。',
         },
         {
           location: '数据服务器（桌面端）',

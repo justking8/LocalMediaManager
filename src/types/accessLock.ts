@@ -6,6 +6,9 @@ export interface AccessLockStatus {
   retryAfterSeconds?: number
   remembered?: boolean
   idleAutoLockEnabled?: boolean
+  camouflageEnabled?: boolean
+  failedAttemptsSinceLastUnlock?: number
+  lastFailedAttemptUtc?: string | null
 }
 
 export interface AccessLockResult {
@@ -15,4 +18,6 @@ export interface AccessLockResult {
   remainingAttempts?: number
   retryAfterSeconds?: number
   accessToken?: string | null
+  previousFailedAttempts?: number
+  lastFailedAttemptUtc?: string | null
 }

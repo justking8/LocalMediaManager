@@ -1,4 +1,3 @@
-import { extractCodeFromText } from '../shared/codeExtractor'
 import { detectCookieSiteFromUrl, extractHostname, formatCookieHeader, mergeJavBusMirrors } from '../shared/siteConfig'
 import { applyPairPayload, isApiOnlyServerUrl, normalizeServerUrl, readConfig, writeConfig } from '../shared/storage'
 import type {
@@ -13,7 +12,6 @@ import type {
 } from '../shared/types'
 
 const EXT_TOKEN_HEADER = 'X-LMM-Extension-Token'
-const CONTEXT_MENU_ID = 'lmm-lookup-selected-code'
 const CACHE_TTL_MS = 60_000
 const CHECK_CHUNK_SIZE = 100
 
@@ -236,20 +234,6 @@ async function openLmmMovie(movieId?: number | null, code?: string) {
   await chrome.tabs.create({ url: target })
 }
 
-function registerContextMenu() {
-  try {
-    chrome.contextMenus.removeAll(() => {
-      chrome.contextMenus.create({
-        id: CONTEXT_MENU_ID,
-        title: '在 LMM 中查询番号 "%s"',
-        contexts: ['selection'],
-      })
-    })
-  } catch {
-    // Ignore if unavailable in test environment
-  }
-}
-
 async function injectHandshakeIntoOpenTabs() {
   try {
     if (!chrome.scripting?.executeScript || !chrome.tabs?.query) return
@@ -271,32 +255,7 @@ async function injectHandshakeIntoOpenTabs() {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  registerContextMenu()
   void injectHandshakeIntoOpenTabs()
-})
-
-chrome.runtime.onStartup?.addListener(() => {
-  registerContextMenu()
-})
-
-chrome.contextMenus?.onClicked?.addListener(async (info) => {
-  if (info.menuItemId !== CONTEXT_MENU_ID) return
-  const selected = (info.selectionText ?? '').trim()
-  if (!selected) return
-  const code = extractCodeFromText(selected) || selected.slice(0, 40)
-  const cfg = await readConfig()
-  if (!cfg.serverUrl || !cfg.token) return
-  try {
-    const res = await checkCodesBatch([code])
-    const hit = res.items[0]
-    if (hit && hit.status === 'owned' && hit.movieId) {
-      await openLmmMovie(hit.movieId, code)
-      return
-    }
-  } catch {
-    // Fall back to media wall search
-  }
-  await openLmmMovie(null, code)
 })
 
 chrome.runtime.onMessage.addListener((message: RuntimeRequest, _sender, sendResponse) => {
@@ -320,7 +279,9 @@ chrome.runtime.onMessage.addListener((message: RuntimeRequest, _sender, sendResp
           ok: true,
           config,
           ping,
-          message: `已连接 ${ping.product} v${ping.version}（标准片库 ${ping.movieCount} 部 · 已删除 ${ping.deletedCount} 条）`,
+          message: ping.camouflageActive
+            ? `已连接 ${ping.product} v${ping.version}（本地媒体库 ${ping.movieCount} 部影片）`
+            : `已连接 ${ping.product} v${ping.version}（标准片库 ${ping.movieCount} 部 · 已删除 ${ping.deletedCount} 条）`,
         }
       }
       case 'PING_LMM': {

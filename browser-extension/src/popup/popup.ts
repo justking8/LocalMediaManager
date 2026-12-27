@@ -72,20 +72,20 @@ function renderCurrentSite(cfg: ExtensionConfig) {
     syncBtn.disabled = !cfg.serverUrl || !cfg.token
   } else if (isLtx) {
     detectedCookieSiteKey = null
-    hostText.textContent = `${host}（已自动启用 LTX 站点打标）`
+    hostText.textContent = `${host}（已启用页面标记）`
     syncBtn.hidden = true
   } else {
     detectedCookieSiteKey = null
-    hostText.textContent = host || activeTabUrl
+    hostText.textContent = host ? `${host} · 当前页面无可用操作` : '当前页面无可用操作'
     syncBtn.hidden = true
   }
 
-  // Allow 1-click adding any non-LMM http/https domain as a custom JavBus mirror
+  // Allow 1-click adding any non-LMM http/https domain as a custom mirror site
   const lmmHost = extractHostname(cfg.serverUrl)
   const showAddMirror = Boolean(host) && !isJavBus && !isLtx && host !== lmmHost && !detected
   addMirrorBtn.hidden = !showAddMirror
   if (showAddMirror) {
-    addMirrorBtn.textContent = `将 ${host} 添加为 JavBus 镜像`
+    addMirrorBtn.textContent = `将 ${host} 设为自定义镜像站点`
   }
 }
 
@@ -112,8 +112,12 @@ async function refreshPing() {
     const p = res.ping
     badge.textContent = '已连接'
     badge.className = 'status-dot is-ok'
-    const tagPart = p.devTag ? ` (${p.devTag})` : ''
-    stats.textContent = `${p.product} v${p.version}${tagPart} · 标准片库 ${p.movieCount.toLocaleString()} 部 · 已删除 ${p.deletedCount.toLocaleString()} 条`
+    if (p.camouflageActive) {
+      stats.textContent = `本地媒体库：${p.movieCount.toLocaleString()} 部影片`
+    } else {
+      const tagPart = p.devTag ? ` (${p.devTag})` : ''
+      stats.textContent = `${p.product} v${p.version}${tagPart} · 标准片库 ${p.movieCount.toLocaleString()} 部 · 已删除 ${p.deletedCount.toLocaleString()} 条`
+    }
   } catch (err) {
     badge.textContent = '连接异常'
     badge.className = 'status-dot is-warn'
@@ -200,7 +204,7 @@ async function bootstrap() {
       if (!res?.ok || !res.config) throw new Error(res?.error || '添加失败')
       config = res.config
       renderCurrentSite(config)
-      setFeedback($('siteFeedback'), `已添加 ${host} 为 JavBus 镜像域名并触发扫描。`, true)
+      setFeedback($('siteFeedback'), `已将 ${host} 设为自定义镜像站点并重新扫描。`, true)
       if (activeTabId !== undefined) {
         chrome.tabs.sendMessage(activeTabId, { type: 'LMM_RESCAN_PAGE' }, () => {
           void chrome.runtime.lastError

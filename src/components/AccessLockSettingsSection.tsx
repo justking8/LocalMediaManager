@@ -37,6 +37,8 @@ export function AccessLockSettingsSection() {
   const [answer, setAnswer] = useState('')
   const [busy, setBusy] = useState(false)
   const [idleLockBusy, setIdleLockBusy] = useState(false)
+  const [camouflageBusy, setCamouflageBusy] = useState(false)
+  const [camouflageGuideOpen, setCamouflageGuideOpen] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [directWeb, setDirectWeb] = useState<DirectWebAccessStatus>()
@@ -182,6 +184,33 @@ export function AccessLockSettingsSection() {
     }
   }
 
+  const applyCamouflage = async (nextEnabled: boolean) => {
+    if (camouflageBusy) return
+    setCamouflageBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      const updated = await accessLock.setCamouflage(nextEnabled)
+      setCamouflageGuideOpen(false)
+      setStatus(prev => (prev ? { ...prev, camouflageEnabled: nextEnabled } : prev))
+      setNotice(updated.message || (nextEnabled ? '已开启共用设备隐私伪装模式。' : '已关闭共用设备隐私伪装模式。'))
+      window.dispatchEvent(new Event(ACCESS_LOCK_CHANGED_EVENT))
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '更新共用设备隐私伪装模式失败。')
+    } finally {
+      setCamouflageBusy(false)
+    }
+  }
+
+  const handleCamouflageSwitchChange = (nextEnabled: boolean) => {
+    if (nextEnabled) {
+      setError('')
+      setCamouflageGuideOpen(true)
+      return
+    }
+    void applyCamouflage(false)
+  }
+
   return <Stack spacing={2}>
   <Paper variant="outlined" sx={{ p: { xs: 1.75, sm: 2.25 }, borderRadius: 2.5 }}>
     <Stack spacing={1.5}>
@@ -206,23 +235,83 @@ export function AccessLockSettingsSection() {
       </Stack>
       {loadError && <Alert severity="error" action={<Button color="inherit" size="small" onClick={() => void refresh()}>重试</Button>}>{loadError}</Alert>}
       {!loading && !loadError && (
-        <Box sx={{ pt: 1.25, borderTop: 1, borderColor: 'divider', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1.5 }}>
-          <Box sx={{ minWidth: 0 }}>
-            <Typography variant="body2" sx={{ fontWeight: 700 }}>无操作 30 分钟自动锁定</Typography>
-            <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-              默认开启；无论是否勾选「在此设备记住 30 天」，连续 30 分钟无交互（内置视频播放期间不计时）将自动锁屏。未勾选记住 30 天时，关闭标签页重开也会立即要求重输密码。
-            </Typography>
+        <>
+          <Box sx={{ pt: 1.25, borderTop: 1, borderColor: 'divider', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1.5 }}>
+            <Box sx={{ minWidth: 0 }}>
+              <Typography variant="body2" sx={{ fontWeight: 700 }}>无操作 30 分钟自动锁定</Typography>
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                默认开启；无论是否勾选「在此设备记住 30 天」，连续 30 分钟无交互（内置视频播放期间不计时）将自动锁屏。未勾选记住 30 天时，关闭标签页重开也会立即要求重输密码。
+              </Typography>
+            </Box>
+            <Switch
+              checked={status?.idleAutoLockEnabled ?? true}
+              disabled={idleLockBusy}
+              onChange={(_, checked) => void toggleIdleAutoLock(checked)}
+              slotProps={{ input: { 'aria-label': '无操作 30 分钟自动锁定' } }}
+            />
           </Box>
-          <Switch
-            checked={status?.idleAutoLockEnabled ?? true}
-            disabled={idleLockBusy}
-            onChange={(_, checked) => void toggleIdleAutoLock(checked)}
-            slotProps={{ input: { 'aria-label': '无操作 30 分钟自动锁定' } }}
-          />
-        </Box>
+
+          <Box sx={{ pt: 1.25, borderTop: 1, borderColor: 'divider', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1.5 }}>
+            <Box sx={{ minWidth: 0 }}>
+              <Typography variant="body2" sx={{ fontWeight: 700 }}>共用设备隐私伪装模式</Typography>
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block', lineHeight: 1.6 }}>
+                {status?.enabled
+                  ? '开启后，未解锁前不显示锁屏页，而是展示内置 60 部经典电影伪装库并隐藏设置、指南、反馈与管理菜单（2 秒内连点左上角 LMM 图标 3 下唤出密码框）；同步联动「LMM浏览器插件」，未解锁时插件弹窗仅显示「本地媒体库：60 部影片」，不暴露真实片库数与已删除记录。全端生效：Windows 安装版/便携版、远程连 NAS 桌面端及飞牛/Docker 网页端（手机与电脑浏览器会话独立隔离）。'
+                  : '需先开启上方「访问密码锁」后才能启用；适合家庭或办公共用电脑防窥，开启后同步保护桌面端、网页端与浏览器插件。'}
+              </Typography>
+              {status?.enabled && status?.camouflageEnabled && (
+                <Typography variant="caption" color="primary.main" sx={{ display: 'block', mt: 0.4, fontWeight: 600 }}>
+                  备忘：2 秒内连点左上角 LMM 图标 3 下唤出密码框；彻底忘记可用密保或删除数据目录 access-lock.json 恢复。
+                </Typography>
+              )}
+            </Box>
+            <Switch
+              checked={Boolean(status?.enabled && status?.camouflageEnabled)}
+              disabled={!status?.enabled || camouflageBusy}
+              onChange={(_, checked) => handleCamouflageSwitchChange(checked)}
+              slotProps={{ input: { 'aria-label': '共用设备隐私伪装模式' } }}
+            />
+          </Box>
+        </>
       )}
+      {error && dialogMode === 'none' && !camouflageGuideOpen && <Alert severity="error">{error}</Alert>}
       {notice && <Alert severity="success">{notice}</Alert>}
-      <Typography variant="caption" color="text.secondary">忘记密码与密保时，可删除数据目录中的 access-lock.json，或设置环境变量 LMM_RESET_ACCESS_LOCK=1 后重启服务。</Typography>
+      <Typography variant="caption" color="text.secondary">
+        开启密码锁后，若离开期间有人输错访问密码，系统会自动记录次数与时间并在你下次成功解锁时提醒。忘记密码与密保时，可删除数据目录中的 access-lock.json，或设置环境变量 LMM_RESET_ACCESS_LOCK=1 后重启服务。
+      </Typography>
+
+      {/* 0. 共用设备隐私伪装模式：首次开启防忘引导确认弹窗 */}
+      <Dialog open={camouflageGuideOpen} onClose={() => { if (!camouflageBusy) setCamouflageGuideOpen(false) }} fullWidth maxWidth="xs">
+        <DialogTitle>开启共用设备隐私伪装模式</DialogTitle>
+        <DialogContent>
+          <Stack spacing={1.5} sx={{ pt: 0.5 }}>
+            <Alert severity="info">
+              请务必记住以下解锁与恢复方式，开启后打开软件将不再直接弹出密码框。
+            </Alert>
+            <Box component="ol" sx={{ m: 0, pl: 2.25, display: 'grid', gap: 1, typography: 'body2', lineHeight: 1.65 }}>
+              <li>
+                <strong>如何解锁进入真实库：</strong>在伪装界面的左上角，<strong>2 秒内连续点击 LMM 图标 3 下</strong>，即可弹出访问密码输入框（支持桌面端、网页端与手机端）。
+              </li>
+              <li>
+                <strong>未解锁时的伪装与浏览器插件联动：</strong>仅展示内置 60 部经典影片与 5 个纯观影菜单，<strong>设置、指南、反馈及所有管理菜单全部隐藏</strong>；<strong>LMM 浏览器插件弹窗</strong>同步只显示「本地媒体库：60 部影片」（隐藏真实片库数、已删数与镜像域名），后端真实接口全程 401 拒绝访问。
+              </li>
+              <li>
+                <strong>各版本/各端影响范围：</strong>Windows 安装版与便携版（本机及远程连 NAS）、飞牛 fnOS（:5666 / :47832）与通用 Docker 网页端（含手机端）全部生效；网页端各浏览器会话独立隔离，手机已解锁不会放行共用电脑浏览器及插件。
+              </li>
+              <li>
+                <strong>忘记密码或恢复方法：</strong>唤出密码框后可点「忘记密码？」通过密保重置；极端情况删除数据目录下的 <code>access-lock.json</code>（或设置环境变量 <code>LMM_RESET_ACCESS_LOCK=1</code> 后重启服务）即可恢复。
+              </li>
+            </Box>
+            {error && <Alert severity="error">{error}</Alert>}
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setCamouflageGuideOpen(false)} disabled={camouflageBusy}>取消</Button>
+          <Button variant="contained" onClick={() => void applyCamouflage(true)} disabled={camouflageBusy}>
+            {camouflageBusy ? '开启中…' : '我已记住，确认开启'}
+          </Button>
+        </DialogActions>
+      </Dialog>
 
       {/* 1. 开启访问密码锁弹窗 */}
       <Dialog open={dialogMode === 'enable'} onClose={closeDialog} fullWidth maxWidth="xs">

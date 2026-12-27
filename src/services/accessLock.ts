@@ -63,6 +63,7 @@ export const accessLock = {
     return result
   },
   setIdleAutoLock: (enabled: boolean) => bridge.accessLockSetIdleAutoLock(enabled),
+  setCamouflage: (enabled: boolean) => bridge.accessLockSetCamouflage(enabled),
   lock: async () => {
     clearTabUnlockedMarker()
     const result = await bridge.accessLockLock()

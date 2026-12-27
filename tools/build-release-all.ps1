@@ -330,7 +330,7 @@ try {
       node browser-extension\build.mjs --skip-desktop-root-copy
     }
 
-    $extZipPath = Join-Path $outputRoot ("Local Media Manager（浏览器插件）-{0}.zip" -f $Version)
+    $extZipPath = Join-Path $outputRoot ("LMM-Browser-Extension-{0}.zip" -f $Version)
     if (-not (Test-Path -LiteralPath $extZipPath -PathType Leaf)) {
       throw "Missing browser extension zip: $extZipPath"
     }

@@ -14,6 +14,7 @@ import { FloatingCinemaPlayer, type PlayerWindowRect } from '@/components/Floati
 import { GuideSpotlightOverlay } from '@/components/GuideSpotlightOverlay'
 import { BackupDirectoryMigrationDoneDialog } from '@/components/BackupDirectoryMigrationDoneDialog'
 import { MediaStorageMigrationDoneDialog } from '@/components/MediaStorageMigrationDoneDialog'
+import { ReleaseNotesView } from '@/components/ReleaseNotesView'
 import { NavActorsIcon, NavAiIcon, NavFavoritesIcon, NavHistoryIcon, NavHomeIcon, NavLibrariesIcon, NavMoreIcon, NavMoviesIcon, NavSettingsIcon, NavTagsIcon, NavTasksIcon } from '@/components/NavIcons'
 import { buildInfo } from '@/buildInfo'
 import { bridge, LMM_DATA_CHANGED_EVENT } from '@/services/bridge'
@@ -494,48 +495,50 @@ export default function AppShell(){
     <Box sx={{px:1.5,py:1.75,display:'flex',alignItems:'center',gap:1}}><Box sx={{flex:1,minWidth:0}}><BrandMark/></Box>{accessLockEnabled && <IconButton size="small" title="立即锁定" aria-label="立即锁定" onClick={lockNow}><LockRoundedIcon fontSize="small"/></IconButton>}</Box><Divider/>
     <Box sx={{px:1.25,pt:1.25}}>{searchInput('全局搜索 ( / )',!isMobile)}</Box>
     <Box sx={{ flex: 1, minHeight: 0, overflowY: 'auto' }}><List sx={{px:1.1,py:1}}>{nav(primary)}</List><Divider sx={{mx:1.25}}/><List sx={{px:1.1,py:1}}>{nav(visibleUtility)}</List></Box>
-    <Box><Divider/><Box sx={{px:2,py:1.25}}>
-      <Box sx={{display:'grid',gridTemplateColumns:'max-content minmax(0,1fr)',columnGap:0.75,rowGap:0.25,alignItems:'baseline'}}>
-        <Typography variant="caption" title={buildInfo.revision} sx={{fontWeight:600,color:bridgeOnline===false?'error.main':'text.secondary'}}>LMM</Typography>
-        <Typography variant="caption" title={`${buildInfo.version}${buildInfo.devTag ? ` ${buildInfo.devTag}` : ''} · ${buildInfo.revision}`} sx={{fontWeight:600,fontVariantNumeric:'tabular-nums',overflowWrap:'anywhere',color:bridgeOnline===false?'error.main':'text.secondary'}}>{buildInfo.version}{buildInfo.devTag ? ` ${buildInfo.devTag}` : ''}</Typography>
-        {bridgeOnline===false ? (
-          <Typography variant="caption" title="服务暂时无响应" sx={{gridColumn:'1 / -1',fontWeight:600,color:'error.main'}}>服务无响应</Typography>
-        ) : (
-          <>
-            <Typography variant="caption" title={`服务 ${health?.version ?? 'unknown'}${health?.devTag ? ` ${health.devTag}` : ''} 已连接`} sx={{display:'flex',justifyContent:'space-between',fontWeight:600,color:'success.main'}}><span>服</span><span>务</span></Typography>
-            <Typography variant="caption" title={`服务 ${health?.version ?? 'unknown'}${health?.devTag ? ` ${health.devTag}` : ''} 已连接`} sx={{fontWeight:600,fontVariantNumeric:'tabular-nums',overflowWrap:'anywhere',color:'success.main'}}>{health?.version ?? 'unknown'}{health?.devTag ? ` ${health.devTag}` : ''}</Typography>
-          </>
-        )}
-      </Box>
-      <Box sx={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:0.75,mt:0.85}}>
-        <Button
-          ref={guideButtonRef}
-          data-guide-target="sidebar-guide-btn"
-          size="small"
-          variant={pathname.startsWith('/guide') ? 'contained' : 'outlined'}
-          color={pathname.startsWith('/guide') ? 'primary' : 'inherit'}
-          onMouseEnter={() => preloadRoute('/guide')}
-          onClick={() => {
-            markLandingCueSeen(GUIDE_ONBOARDING_SEEN_KEY)
-            setGuideHintOpen(false)
-            setMobileDrawerOpen(false)
-            navigate('/guide')
-          }}
-          sx={{ minWidth: 0, px: 0.75, py: 0.35, fontSize: '0.73rem', lineHeight: 1.35, borderRadius: 1.5, borderColor: pathname.startsWith('/guide') ? undefined : 'divider', color: pathname.startsWith('/guide') ? undefined : 'text.secondary', '&:hover': pathname.startsWith('/guide') ? undefined : { color: 'primary.main', borderColor: 'primary.main' } }}
-          startIcon={<MenuBookRoundedIcon sx={{ fontSize: '14px !important' }}/>}
-        >
-          指南
-        </Button>
-        <Button
-          size="small"
-          variant="outlined"
-          color="inherit"
-          onClick={() => openFeedbackPage({ template: 'choose', version: buildInfo.version, isMobile })}
-          sx={{ minWidth: 0, px: 0.75, py: 0.35, fontSize: '0.73rem', lineHeight: 1.35, borderRadius: 1.5, borderColor: 'divider', color: 'text.secondary', '&:hover': { color: 'primary.main', borderColor: 'primary.main' } }}
-          startIcon={<FeedbackOutlinedIcon sx={{ fontSize: '14px !important' }}/>}
-        >
-          反馈
-        </Button>
+    <Box><Divider/><Box sx={{px:1.5,py:1.15}}>
+      <Box sx={{display:'grid',gridTemplateColumns:'minmax(0,1fr) auto',columnGap:1,rowGap:0.5,alignItems:'center'}}>
+        <Box sx={{minWidth:0,display:'grid',gridTemplateColumns:'max-content minmax(0,1fr)',columnGap:0.65,rowGap:0.55,alignItems:'baseline'}}>
+          <Typography variant="caption" title={buildInfo.revision} sx={{fontWeight:700,lineHeight:1.4,color:bridgeOnline===false?'error.main':'text.secondary'}}>LMM</Typography>
+          <Typography variant="caption" noWrap title={`${buildInfo.version}${buildInfo.devTag ? ` ${buildInfo.devTag}` : ''} · ${buildInfo.revision}`} sx={{fontWeight:700,lineHeight:1.4,fontVariantNumeric:'tabular-nums',color:bridgeOnline===false?'error.main':'text.secondary'}}>{buildInfo.version}{buildInfo.devTag ? ` ${buildInfo.devTag}` : ''}</Typography>
+          {bridgeOnline===false ? (
+            <Typography variant="caption" noWrap title="服务暂时无响应" sx={{gridColumn:'1 / -1',fontWeight:700,lineHeight:1.4,color:'error.main'}}>服务无响应</Typography>
+          ) : (
+            <>
+              <Typography variant="caption" title={`服务 ${health?.version ?? 'unknown'}${health?.devTag ? ` ${health.devTag}` : ''} 已连接`} sx={{display:'flex',justifyContent:'space-between',fontWeight:700,lineHeight:1.4,color:'success.main'}}><span>服</span><span>务</span></Typography>
+              <Typography variant="caption" noWrap title={`服务 ${health?.version ?? 'unknown'}${health?.devTag ? ` ${health.devTag}` : ''} 已连接`} sx={{fontWeight:700,lineHeight:1.4,fontVariantNumeric:'tabular-nums',color:'success.main'}}>{health?.version ?? 'unknown'}{health?.devTag ? ` ${health.devTag}` : ''}</Typography>
+            </>
+          )}
+        </Box>
+        <Stack spacing={0.55} sx={{flexShrink:0}}>
+          <Button
+            ref={guideButtonRef}
+            data-guide-target="sidebar-guide-btn"
+            size="small"
+            variant={pathname.startsWith('/guide') ? 'contained' : 'outlined'}
+            color={pathname.startsWith('/guide') ? 'primary' : 'inherit'}
+            onMouseEnter={() => preloadRoute('/guide')}
+            onClick={() => {
+              markLandingCueSeen(GUIDE_ONBOARDING_SEEN_KEY)
+              setGuideHintOpen(false)
+              setMobileDrawerOpen(false)
+              navigate('/guide')
+            }}
+            sx={{ minWidth: 66, px: 0.9, py: 0.2, fontSize: '0.72rem', lineHeight: 1.35, borderRadius: 99, whiteSpace: 'nowrap', borderColor: pathname.startsWith('/guide') ? undefined : 'divider', color: pathname.startsWith('/guide') ? undefined : 'text.secondary', '&:hover': pathname.startsWith('/guide') ? undefined : { color: 'primary.main', borderColor: 'primary.main' } }}
+            startIcon={<MenuBookRoundedIcon sx={{ fontSize: '13px !important', mr: -0.35 }}/>}
+          >
+            指南
+          </Button>
+          <Button
+            size="small"
+            variant="outlined"
+            color="inherit"
+            onClick={() => openFeedbackPage({ template: 'choose', version: buildInfo.version, isMobile })}
+            sx={{ minWidth: 66, px: 0.9, py: 0.2, fontSize: '0.72rem', lineHeight: 1.35, borderRadius: 99, whiteSpace: 'nowrap', borderColor: 'divider', color: 'text.secondary', '&:hover': { color: 'primary.main', borderColor: 'primary.main' } }}
+            startIcon={<FeedbackOutlinedIcon sx={{ fontSize: '13px !important', mr: -0.35 }}/>}
+          >
+            反馈
+          </Button>
+        </Stack>
       </Box>
       {updateNotice?.status==='update-available'&&updateNotice.latestVersion&&<Chip size="small" color="warning" variant="outlined" label={`发现新版本 v${updateNotice.latestVersion}`} onClick={()=>{setMobileDrawerOpen(false);setUpdateDialogOpen(true)}} sx={{mt:.75,maxWidth:'100%',height:22,fontSize:'0.7rem',cursor:'pointer'}}/>}
     </Box></Box>
@@ -821,7 +824,7 @@ export default function AppShell(){
       open={Boolean(updateDialogOpen && updateNotice?.status === 'update-available' && updateNotice.latestVersion)}
       onClose={closeUpdateDialogLater}
       fullWidth
-      maxWidth="sm"
+      maxWidth="md"
     >
       <DialogTitle sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, flexWrap: 'wrap' }}>
         <Typography variant="h6" component="span" sx={{ fontWeight: 700 }}>发现新版本</Typography>
@@ -833,23 +836,7 @@ export default function AppShell(){
             当前版本：<strong>v{updateNotice?.currentVersion}</strong> → 最新版本：<strong>v{updateNotice?.latestVersion}</strong>
           </Typography>
           {updateNotice?.releaseNotes?.trim() ? (
-            <Box
-              sx={{
-                p: 1.5,
-                borderRadius: 1.5,
-                border: 1,
-                borderColor: 'divider',
-                bgcolor: theme => theme.palette.mode === 'dark' ? 'rgba(255,255,255,0.03)' : 'rgba(15,23,42,0.03)',
-                maxHeight: 240,
-                overflowY: 'auto',
-                whiteSpace: 'pre-wrap',
-                wordBreak: 'break-word',
-                fontSize: '0.84rem',
-                lineHeight: 1.6,
-              }}
-            >
-              {updateNotice.releaseNotes.trim()}
-            </Box>
+            <ReleaseNotesView markdown={updateNotice.releaseNotes.trim()} maxHeight={360} />
           ) : (
             <Typography variant="body2" color="text.secondary">
               检测到新的正式版本已发布，可前往 GitHub 发布页查看完整变更并下载更新。

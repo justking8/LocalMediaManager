@@ -1020,6 +1020,10 @@ app.MapPost("/api/access-lock/idle-auto-lock", (AccessLockIdleAutoLockCommand co
     AccessLockResultDto result = service.SetIdleAutoLock(command.Enabled, context);
     return result.Success ? Results.Ok(result) : Results.Json(result, statusCode: StatusCodes.Status400BadRequest);
 });
+app.MapPost("/api/access-lock/camouflage", (AccessLockCamouflageCommand command, HttpContext context, AccessLockService service) => {
+    AccessLockResultDto result = service.SetCamouflage(command.Enabled, context);
+    return result.Success ? Results.Ok(result) : Results.Json(result, statusCode: StatusCodes.Status400BadRequest);
+});
 app.MapPost("/api/access-lock/lock", (HttpContext context, AccessLockService service) => Results.Ok(service.Lock(context)));
 app.MapGet("/api/settings/direct-web", (DirectWebAccessService service) => Results.Ok(service.Status()));
 app.MapPut("/api/settings/direct-web", (DirectWebAccessUpdateCommand command, DirectWebAccessService service) =>
@@ -1776,8 +1780,12 @@ app.MapPost("/api/extension/token/reset", async (ExtensionIntegrationService ser
     Results.Ok(await service.ResetTokenAsync(token)));
 app.MapPut("/api/extension/enabled", async (ExtensionToggleCommand command, ExtensionIntegrationService service, CancellationToken token) =>
     Results.Ok(await service.SetEnabledAsync(command?.Enabled ?? true, token)));
-app.MapGet("/api/extension/ping", async (ExtensionIntegrationService service, CancellationToken token) =>
-    Results.Ok(await service.ReadPingAsync(ProductVersion.Current, devBuildTag ?? "", token)));
+app.MapGet("/api/extension/ping", async (HttpContext context, AccessLockService accessLock, ExtensionIntegrationService service, CancellationToken token) =>
+    Results.Ok(await service.ReadPingAsync(
+        ProductVersion.Current,
+        devBuildTag ?? "",
+        token,
+        camouflageActive: accessLock.IsExtensionCamouflageActive(context))));
 app.MapPost("/api/extension/sync-site-cookie", async (ExtensionSyncSiteCookieCommand command, ExtensionIntegrationService service, CancellationToken token) => {
     try { return Results.Ok(await service.SyncSiteCookieAsync(command, token)); }
     catch (ArgumentException error) { return Results.BadRequest(new { message = error.Message }); }
