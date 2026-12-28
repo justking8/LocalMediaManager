@@ -1778,6 +1778,7 @@ export default function MovieDetailPage() {
 
   const [subtitleSearchOpen, setSubtitleSearchOpen] = useState(false)
   const [subtitleSearchLoading, setSubtitleSearchLoading] = useState(false)
+  const [subtitleSearchQuery, setSubtitleSearchQuery] = useState('')
   const [subtitleSearchResult, setSubtitleSearchResult] = useState<{
     movieCode: string
     candidates: Array<{ id: string; title: string; language: string; source: string; downloadUrl: string; fileName: string }>
@@ -1785,23 +1786,33 @@ export default function MovieDetailPage() {
   }>()
   const [subtitleDownloadingId, setSubtitleDownloadingId] = useState<string>()
 
-  const openSubtitleSearch = async () => {
+  const runSubtitleSearch = async (queryOverride?: string) => {
     if (!movie) return
-    setSubtitleSearchOpen(true)
     setSubtitleSearchLoading(true)
     setSubtitleSearchResult(undefined)
     try {
-      const res = await bridge.searchMovieSubtitles(movie.id)
+      const res = await bridge.searchMovieSubtitles(movie.id, queryOverride)
       setSubtitleSearchResult(res)
+      if (!queryOverride && res?.movieCode) setSubtitleSearchQuery(res.movieCode)
     } catch (reason) {
       setSubtitleSearchResult({
-        movieCode: movie.code || '',
+        movieCode: queryOverride ?? (movie.code || movie.originalTitle || movie.title || ''),
         candidates: [],
         notice: reason instanceof Error ? reason.message : '检索简体中文字幕失败。',
       })
     } finally {
       setSubtitleSearchLoading(false)
     }
+  }
+
+  const openSubtitleSearch = async () => {
+    if (!movie) return
+    const defaultQuery = isTmdbMovieLibrary
+      ? ((movie.originalTitle || movie.title || '').trim())
+      : (movie.code || '').trim()
+    setSubtitleSearchQuery(defaultQuery)
+    setSubtitleSearchOpen(true)
+    await runSubtitleSearch()
   }
 
   const handleDownloadSubtitleCandidate = async (cand: { id: string; downloadUrl: string; fileName: string }) => {
@@ -1914,6 +1925,7 @@ export default function MovieDetailPage() {
       && ['manualdisplay', 'manualcrop', 'localreplace'].includes((asset.provider ?? '').toLowerCase()),
   )
   const isNonStandardLibrary = movie?.libraryType === 'Local' || movie?.libraryType === 'Folder'
+  const isTmdbMovieLibrary = movie?.libraryType === 'MovieTmdb'
   const isReadOnlyLibrary = movie?.libraryType === 'Imported'
   const cloudOnDemandScreenshots = !isNonStandardLibrary && selectedIsCloud && screenshots.length === 0
   const statusRows: Array<{ label: string; complete: boolean; optional?: boolean }> = movie ? (isNonStandardLibrary ? [
@@ -1934,6 +1946,32 @@ export default function MovieDetailPage() {
     navigate(`/media?${new URLSearchParams({ [param]: String(item.id), [nameParam]: item.name })}`)
   }
   const go = (movieId?: number) => movieId && navigate(`/movies/${movieId}`, { state: { context }, replace: true })
+  const resolveFreshNextId = async (currentMovieId: number, fallbackNextId?: number): Promise<number | undefined> => {
+    const filters = context?.filters ?? { query: context?.search ?? '', sort: context?.sort ?? 'newest' }
+    try {
+      const fresh = await bridge.neighbors(currentMovieId, filters)
+      if (typeof fresh.nextId === 'number' && fresh.nextId > 0 && fresh.nextId !== currentMovieId) {
+        setNeighbors(fresh)
+        return fresh.nextId
+      }
+      if (typeof fresh.previousId === 'number' && fresh.previousId > 0) {
+        setNeighbors(fresh)
+        return undefined
+      }
+    } catch {
+      // Fall through to verify fallbackNextId below
+    }
+    if (typeof fallbackNextId === 'number' && fallbackNextId > 0 && fallbackNextId !== currentMovieId) {
+      try {
+        await bridge.movie(fallbackNextId)
+        return fallbackNextId
+      } catch {
+        invalidateMovieDetailCache(fallbackNextId)
+        return undefined
+      }
+    }
+    return undefined
+  }
   const playSelectedFile = (mediaFileId?: number) => {
     if (!movie) return
     if (mediaFileId) setSelectedMediaFileId(mediaFileId)
@@ -2167,7 +2205,7 @@ export default function MovieDetailPage() {
     },
     (task) => setSyncTask(task),
   )
-  const syncMetadata = (source?: 'Amane' | 'MetaTube' | 'JavBus') => {
+  const syncMetadata = (source?: 'Amane' | 'MetaTube' | 'JavBus' | 'Douban' | 'iTunes') => {
     setSyncMenuAnchor(null)
     if (!movie) return
     const targetId = movie.id
@@ -2580,8 +2618,27 @@ export default function MovieDetailPage() {
       setNotice(`${result.message} 完成后将自动刷新关联文件列表。`)
       return
     }
-    navigate('/media', { replace: true })
-    window.setTimeout(() => setNotice(`${result.message} 可在任务中心查看结果。`), 0)
+    if (targetMovieId) invalidateMovieDetailCache(targetMovieId)
+    void (async () => {
+      const nextId = targetMovieId
+        ? await resolveFreshNextId(targetMovieId, neighbors.nextId)
+        : neighbors.nextId
+      if (nextId && nextId !== targetMovieId) {
+        navigate(`/movies/${nextId}`, { state: { context }, replace: true })
+        window.setTimeout(() => setNotice(`${result.message} 已切换至下一部，可在任务中心查看结果。`), 0)
+        return
+      }
+      const historyIdx = typeof window !== 'undefined' && typeof window.history.state?.idx === 'number'
+        ? window.history.state.idx
+        : -1
+      const canGoBack = historyIdx > 0 || (historyIdx < 0 && Boolean(context) && typeof window !== 'undefined' && window.history.length > 1)
+      if (canGoBack) {
+        navigate(-1)
+      } else {
+        navigate('/media', { replace: true })
+      }
+      window.setTimeout(() => setNotice(`${result.message} 可在任务中心查看结果。`), 0)
+    })()
   }
   const openViewer = (items: ImageAsset[], index: number) => {
     setViewerItems(items)
@@ -3550,16 +3607,18 @@ export default function MovieDetailPage() {
               <ListItemIcon sx={{ minWidth: 32 }}><SubtitlesRoundedIcon fontSize="small"/></ListItemIcon>
               <ListItemText primary={subtitleBusy ? '导入字幕中…' : '导入字幕'}/>
             </MenuItem>
-            {!isNonStandardLibrary && Boolean(movie.code?.trim()) && (
+            {((!isNonStandardLibrary && Boolean(movie.code?.trim())) || isTmdbMovieLibrary) && (
               <MenuItem disabled={subtitleBusy || subtitleSearchLoading} onClick={() => { setDetailMoreAnchor(null); void openSubtitleSearch() }}>
                 <ListItemIcon sx={{ minWidth: 32 }}><SubtitlesRoundedIcon fontSize="small"/></ListItemIcon>
                 <ListItemText primary="搜索下载简中字幕"/>
               </MenuItem>
             )}
-            <MenuItem disabled={busy} onClick={() => { setDetailMoreAnchor(null); setAiVisionOpen(true) }}>
-              <ListItemIcon sx={{ minWidth: 32 }}><ImageSearchRoundedIcon fontSize="small"/></ListItemIcon>
-              <ListItemText primary="AI 识图查番号"/>
-            </MenuItem>
+            {!isTmdbMovieLibrary && (
+              <MenuItem disabled={busy} onClick={() => { setDetailMoreAnchor(null); setAiVisionOpen(true) }}>
+                <ListItemIcon sx={{ minWidth: 32 }}><ImageSearchRoundedIcon fontSize="small"/></ListItemIcon>
+                <ListItemText primary="AI 识图查番号"/>
+              </MenuItem>
+            )}
             {primaryFile?.sourceType === 'RemoteCloud' && (
               <MenuItem onClick={() => { setDetailMoreAnchor(null); void copyDirectLink() }}>
                 <ListItemIcon sx={{ minWidth: 32 }}><ContentCopyRoundedIcon fontSize="small"/></ListItemIcon>
@@ -4070,12 +4129,19 @@ export default function MovieDetailPage() {
         anchorOrigin={isMobile ? { vertical: 'bottom', horizontal: 'right' } : { vertical: 'top', horizontal: 'left' }}
         transformOrigin={isMobile ? { vertical: 'top', horizontal: 'right' } : { vertical: 'bottom', horizontal: 'left' }}
       >
-        <MenuItem onClick={() => syncMetadata()}>自动多源同步</MenuItem>
-        <MenuItem onClick={() => { setSyncMenuAnchor(null); setCandidateDialogOpen(true) }}>选择候选匹配…</MenuItem>
-        <MenuItem onClick={() => { setSyncMenuAnchor(null); setAiEnrichOpen(true) }}>AI 智能补全与翻译…</MenuItem>
-        <MenuItem onClick={() => { setSyncMenuAnchor(null); setAiVisionOpen(true) }}>AI 视觉识图查番号…</MenuItem>
-        <Divider/>
-        <MenuItem onClick={rescrapeMetadata} sx={{ color: 'warning.main' }}>强制覆盖重同步</MenuItem>
+        {isTmdbMovieLibrary ? [
+          <MenuItem key="cinema-auto" onClick={() => syncMetadata('Douban')}>豆瓣自动同步（iTunes 兜底）</MenuItem>,
+          <MenuItem key="cinema-cand" onClick={() => { setSyncMenuAnchor(null); setCandidateDialogOpen(true) }}>按片名搜索候选（豆瓣 / iTunes）…</MenuItem>,
+          <Divider key="cinema-div"/>,
+          <MenuItem key="cinema-rescrape" onClick={rescrapeMetadata} sx={{ color: 'warning.main' }}>强制覆盖重同步</MenuItem>,
+        ] : [
+          <MenuItem key="std-auto" onClick={() => syncMetadata()}>自动多源同步</MenuItem>,
+          <MenuItem key="std-cand" onClick={() => { setSyncMenuAnchor(null); setCandidateDialogOpen(true) }}>选择候选匹配…</MenuItem>,
+          <MenuItem key="std-ai" onClick={() => { setSyncMenuAnchor(null); setAiEnrichOpen(true) }}>AI 智能补全与翻译…</MenuItem>,
+          <MenuItem key="std-vis" onClick={() => { setSyncMenuAnchor(null); setAiVisionOpen(true) }}>AI 视觉识图查番号…</MenuItem>,
+          <Divider key="std-div"/>,
+          <MenuItem key="std-rescrape" onClick={rescrapeMetadata} sx={{ color: 'warning.main' }}>强制覆盖重同步</MenuItem>,
+        ]}
       </Menu>
     )}
 
@@ -4143,6 +4209,8 @@ export default function MovieDetailPage() {
       open={candidateDialogOpen}
       movieId={movie.id}
       initialCode={movie.code}
+      initialTitle={movie.title || undefined}
+      isTmdbMovie={isTmdbMovieLibrary}
       originalFileName={primaryFile?.fileName}
       onClose={() => setCandidateDialogOpen(false)}
       onApplied={(result) => {
@@ -4267,9 +4335,16 @@ export default function MovieDetailPage() {
         clearImageMemoryCacheForMovie(savedMovieId)
         invalidateMovieDetailCache(savedMovieId)
         setNotice(message)
-        if (goNext && neighbors.nextId) {
-          keepMetadataEditorOpenRef.current = true
-          go(neighbors.nextId)
+        if (goNext) {
+          const freshNextId = await resolveFreshNextId(savedMovieId, neighbors.nextId)
+          if (freshNextId && freshNextId !== savedMovieId) {
+            keepMetadataEditorOpenRef.current = true
+            go(freshNextId)
+          } else {
+            setMetadataEditorOpen(false)
+            await loadMovie(savedMovieId)
+            setNotice(`${message} 当前筛选队列已无下一部影片。`)
+          }
         } else {
           setMetadataEditorOpen(false)
           await loadMovie(savedMovieId)
@@ -4382,36 +4457,63 @@ export default function MovieDetailPage() {
       ]}
     </Menu>
     <Dialog open={subtitleSearchOpen} onClose={() => { if (!subtitleDownloadingId) setSubtitleSearchOpen(false) }} fullWidth maxWidth="sm">
-      <DialogTitle>搜索简体中文字幕{subtitleSearchResult?.movieCode ? ` · ${subtitleSearchResult.movieCode}` : movie?.code ? ` · ${movie.code}` : ''}</DialogTitle>
+      <DialogTitle>搜索简体中文字幕{subtitleSearchResult?.movieCode ? ` · ${subtitleSearchResult.movieCode}` : movie?.code ? ` · ${movie.code}` : movie?.title ? ` · ${movie.title}` : ''}</DialogTitle>
       <DialogContent dividers>
-        {subtitleSearchLoading ? (
-          <Stack direction="row" spacing={1.5} sx={{ alignItems: 'center', py: 3, justifyContent: 'center' }}>
-            <CircularProgress size={20}/>
-            <Typography variant="body2" color="text.secondary">正在从 SubtitleCat 检索简体中文字幕…</Typography>
+        <Stack spacing={1.5}>
+          <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+            <TextField
+              size="small"
+              fullWidth
+              label={isTmdbMovieLibrary ? '字幕搜索关键词（英文原名 / 片名 + 年份）' : '字幕搜索关键词（番号或片名）'}
+              placeholder={isTmdbMovieLibrary ? '例如 Interstellar 2014' : '例如 SSIS-123'}
+              value={subtitleSearchQuery}
+              disabled={subtitleSearchLoading || Boolean(subtitleDownloadingId)}
+              onChange={(event) => setSubtitleSearchQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && subtitleSearchQuery.trim() && !subtitleSearchLoading) {
+                  event.preventDefault()
+                  void runSubtitleSearch(subtitleSearchQuery.trim())
+                }
+              }}
+            />
+            <Button
+              variant="outlined"
+              disabled={subtitleSearchLoading || Boolean(subtitleDownloadingId) || !subtitleSearchQuery.trim()}
+              onClick={() => void runSubtitleSearch(subtitleSearchQuery.trim())}
+              sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+            >
+              搜索
+            </Button>
           </Stack>
-        ) : (
-          <Stack spacing={1.25}>
-            {subtitleSearchResult?.notice && <Alert severity="info">{subtitleSearchResult.notice}</Alert>}
-            {(subtitleSearchResult?.candidates ?? []).map((cand) => (
-              <Paper key={cand.id} variant="outlined" sx={{ p: 1.25, borderRadius: 1.5 }}>
-                <Stack direction="row" spacing={1.25} sx={{ alignItems: 'center', justifyContent: 'space-between' }}>
-                  <Box sx={{ minWidth: 0, flex: 1 }}>
-                    <Typography variant="body2" sx={{ fontWeight: 700, overflowWrap: 'anywhere' }}>{cand.fileName}</Typography>
-                    <Typography variant="caption" color="text.secondary">{cand.source} · {cand.language}</Typography>
-                  </Box>
-                  <Button
-                    size="small"
-                    variant="contained"
-                    disabled={Boolean(subtitleDownloadingId)}
-                    onClick={() => void handleDownloadSubtitleCandidate(cand)}
-                  >
-                    {subtitleDownloadingId === cand.id ? '下载中…' : '下载托管'}
-                  </Button>
-                </Stack>
-              </Paper>
-            ))}
-          </Stack>
-        )}
+          {subtitleSearchLoading ? (
+            <Stack direction="row" spacing={1.5} sx={{ alignItems: 'center', py: 3, justifyContent: 'center' }}>
+              <CircularProgress size={20}/>
+              <Typography variant="body2" color="text.secondary">正在从 SubtitleCat 检索简体中文字幕…</Typography>
+            </Stack>
+          ) : (
+            <Stack spacing={1.25}>
+              {subtitleSearchResult?.notice && <Alert severity="info">{subtitleSearchResult.notice}</Alert>}
+              {(subtitleSearchResult?.candidates ?? []).map((cand) => (
+                <Paper key={cand.id} variant="outlined" sx={{ p: 1.25, borderRadius: 1.5 }}>
+                  <Stack direction="row" spacing={1.25} sx={{ alignItems: 'center', justifyContent: 'space-between' }}>
+                    <Box sx={{ minWidth: 0, flex: 1 }}>
+                      <Typography variant="body2" sx={{ fontWeight: 700, overflowWrap: 'anywhere' }}>{cand.fileName}</Typography>
+                      <Typography variant="caption" color="text.secondary">{cand.source} · {cand.language}</Typography>
+                    </Box>
+                    <Button
+                      size="small"
+                      variant="contained"
+                      disabled={Boolean(subtitleDownloadingId)}
+                      onClick={() => void handleDownloadSubtitleCandidate(cand)}
+                    >
+                      {subtitleDownloadingId === cand.id ? '下载中…' : '下载托管'}
+                    </Button>
+                  </Stack>
+                </Paper>
+              ))}
+            </Stack>
+          )}
+        </Stack>
       </DialogContent>
       <DialogActions>
         <Button onClick={() => setSubtitleSearchOpen(false)} disabled={Boolean(subtitleDownloadingId)}>关闭</Button>

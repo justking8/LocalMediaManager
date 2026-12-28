@@ -7,8 +7,18 @@ import { Alert, Box, Button, CircularProgress, Dialog, DialogActions, DialogCont
 import { useEffect, useState } from 'react'
 import { accessLock, ACCESS_LOCK_CHANGED_EVENT, type AccessLockStatus } from '@/services/accessLock'
 import { bridge } from '@/services/bridge'
-import type { DirectWebAccessStatus } from '@/types/media'
+import type { DirectWebAccessStatus, MediaLibrary } from '@/types/media'
 import { copyTextToClipboard } from '@/utils/clipboard'
+
+function libraryTypeLabel(libraryType?: MediaLibrary['libraryType']): string {
+  switch (libraryType) {
+    case 'MovieTmdb': return '院线电影库'
+    case 'Imported': return '只读资料库'
+    case 'Folder': return '文件夹媒体库'
+    case 'Local': return '普通媒体库'
+    default: return '标准影片库'
+  }
+}
 
 const presets = [
   '你最喜欢的一部电影是？',
@@ -45,6 +55,8 @@ export function AccessLockSettingsSection() {
   const [directWebBusy, setDirectWebBusy] = useState(false)
   const [directWebError, setDirectWebError] = useState('')
   const [directWebNotice, setDirectWebNotice] = useState('')
+  const [publicEligibleLibs, setPublicEligibleLibs] = useState<MediaLibrary[]>([])
+  const [publicLibBusyId, setPublicLibBusyId] = useState<number | null>(null)
 
   const refresh = async () => {
     setLoading(true)
@@ -60,8 +72,28 @@ export function AccessLockSettingsSection() {
     bridge.directWebAccessStatus()
       .then((res) => { setDirectWeb(res); setDirectWebError('') })
       .catch(() => { /* optional fnOS-only capability */ })
+    bridge.libraries()
+      .then((items) => { setPublicEligibleLibs(items.filter(lib => lib.libraryType === 'MovieTmdb')) })
+      .catch(() => { /* ignore when unauthenticated */ })
   }
   useEffect(() => { void refresh() }, [])
+
+  const togglePublicLibrary = async (lib: MediaLibrary, nextPublic: boolean) => {
+    if (publicLibBusyId !== null) return
+    setPublicLibBusyId(lib.id)
+    setError('')
+    setNotice('')
+    try {
+      const res = await bridge.setLibraryPublicSpace(lib.id, nextPublic)
+      setPublicEligibleLibs(prev => prev.map(item => item.id === lib.id ? { ...item, isPublicSpace: nextPublic } : item))
+      setNotice(res.message || (nextPublic ? `「${lib.name}」已设为公开电影库。` : `「${lib.name}」已取消公开展示。`))
+      window.dispatchEvent(new Event(ACCESS_LOCK_CHANGED_EVENT))
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '更新公开库开关失败。')
+    } finally {
+      setPublicLibBusyId(null)
+    }
+  }
 
   const toggleDirectWeb = async (nextEnabled: boolean) => {
     if (directWebBusy) return
@@ -193,10 +225,10 @@ export function AccessLockSettingsSection() {
       const updated = await accessLock.setCamouflage(nextEnabled)
       setCamouflageGuideOpen(false)
       setStatus(prev => (prev ? { ...prev, camouflageEnabled: nextEnabled } : prev))
-      setNotice(updated.message || (nextEnabled ? '已开启共用设备隐私伪装模式。' : '已关闭共用设备隐私伪装模式。'))
+      setNotice(updated.message || (nextEnabled ? '已开启隐私伪装模式。' : '已关闭隐私伪装模式。'))
       window.dispatchEvent(new Event(ACCESS_LOCK_CHANGED_EVENT))
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : '更新共用设备隐私伪装模式失败。')
+      setError(reason instanceof Error ? reason.message : '更新隐私伪装模式失败。')
     } finally {
       setCamouflageBusy(false)
     }
@@ -240,7 +272,7 @@ export function AccessLockSettingsSection() {
             <Box sx={{ minWidth: 0 }}>
               <Typography variant="body2" sx={{ fontWeight: 700 }}>无操作 30 分钟自动锁定</Typography>
               <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-                默认开启；无论是否勾选「在此设备记住 30 天」，连续 30 分钟无交互（内置视频播放期间不计时）将自动锁屏。未勾选记住 30 天时，关闭标签页重开也会立即要求重输密码。
+                连续 30 分钟无交互自动锁屏（播放时不计时）；未勾选「记住 30 天」时关闭标签页立即锁定。
               </Typography>
             </Box>
             <Switch
@@ -253,15 +285,15 @@ export function AccessLockSettingsSection() {
 
           <Box sx={{ pt: 1.25, borderTop: 1, borderColor: 'divider', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1.5 }}>
             <Box sx={{ minWidth: 0 }}>
-              <Typography variant="body2" sx={{ fontWeight: 700 }}>共用设备隐私伪装模式</Typography>
-              <Typography variant="caption" color="text.secondary" sx={{ display: 'block', lineHeight: 1.6 }}>
+              <Typography variant="body2" sx={{ fontWeight: 700 }}>隐私伪装模式</Typography>
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block', lineHeight: 1.55 }}>
                 {status?.enabled
-                  ? '开启后，未解锁前不显示锁屏页，而是展示内置 60 部经典电影伪装库并隐藏设置、指南、反馈与管理菜单（2 秒内连点左上角 LMM 图标 3 下唤出密码框）；同步联动「LMM浏览器插件」，未解锁时插件弹窗仅显示「本地媒体库：60 部影片」，不暴露真实片库数与已删除记录。全端生效：Windows 安装版/便携版、远程连 NAS 桌面端及飞牛/Docker 网页端（手机与电脑浏览器会话独立隔离）。'
-                  : '需先开启上方「访问密码锁」后才能启用；适合家庭或办公共用电脑防窥，开启后同步保护桌面端、网页端与浏览器插件。'}
+                  ? '未解锁时隐藏锁屏页与全部设置/管理菜单，以普通影院界面防窥（浏览器插件同步仅显示公开数量）。'
+                  : '需先开启访问密码锁；开启后未解锁时以普通影院界面防窥，隐藏全部设置与管理菜单。'}
               </Typography>
               {status?.enabled && status?.camouflageEnabled && (
-                <Typography variant="caption" color="primary.main" sx={{ display: 'block', mt: 0.4, fontWeight: 600 }}>
-                  备忘：2 秒内连点左上角 LMM 图标 3 下唤出密码框；彻底忘记可用密保或删除数据目录 access-lock.json 恢复。
+                <Typography variant="caption" color="primary.main" sx={{ display: 'block', mt: 0.35, fontWeight: 600 }}>
+                  备忘：2 秒内连点左上角 LMM 图标 3 下唤出密码框。
                 </Typography>
               )}
             </Box>
@@ -269,20 +301,67 @@ export function AccessLockSettingsSection() {
               checked={Boolean(status?.enabled && status?.camouflageEnabled)}
               disabled={!status?.enabled || camouflageBusy}
               onChange={(_, checked) => handleCamouflageSwitchChange(checked)}
-              slotProps={{ input: { 'aria-label': '共用设备隐私伪装模式' } }}
+              slotProps={{ input: { 'aria-label': '隐私伪装模式' } }}
             />
+          </Box>
+
+          <Box sx={{ pt: 1.25, borderTop: 1, borderColor: 'divider' }}>
+            <Typography variant="body2" sx={{ fontWeight: 700 }}>公开电影库</Typography>
+            <Typography variant="caption" color="text.secondary" sx={{ display: 'block', lineHeight: 1.55, mb: publicEligibleLibs.length > 0 ? 1 : 0.4 }}>
+              未开启时界面展示内置 60 部伪装虚拟电影卡片；开启后去除伪装界面直接展示所选院线电影库（仅未解锁可见，不混入私密库）。
+            </Typography>
+            {publicEligibleLibs.length > 0 ? (
+              <Stack spacing={0.5}>
+                {publicEligibleLibs.map(lib => (
+                  <Box
+                    key={lib.id}
+                    sx={{
+                      px: 1.25,
+                      py: 0.65,
+                      borderRadius: 1.75,
+                      border: 1,
+                      borderColor: lib.isPublicSpace ? 'primary.main' : 'divider',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 1.5,
+                    }}
+                  >
+                    <Box sx={{ minWidth: 0 }}>
+                      <Typography variant="body2" noWrap sx={{ fontWeight: 650 }}>
+                        {lib.name}
+                      </Typography>
+                      <Typography variant="caption" color="text.secondary" noWrap sx={{ display: 'block' }}>
+                        {libraryTypeLabel(lib.libraryType)} · {lib.movieCount} 部影片{!lib.enabled ? ' · 已停用' : ''}
+                      </Typography>
+                    </Box>
+                    <Switch
+                      size="small"
+                      checked={lib.isPublicSpace === true}
+                      disabled={publicLibBusyId !== null}
+                      onChange={(_, checked) => void togglePublicLibrary(lib, checked)}
+                      slotProps={{ input: { 'aria-label': `公开电影库 ${lib.name}` } }}
+                    />
+                  </Box>
+                ))}
+              </Stack>
+            ) : (
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block', fontStyle: 'italic' }}>
+                暂无院线电影库；在「媒体库」新建「院线电影库（配合隐私模式使用）」后，可在此开启。
+              </Typography>
+            )}
           </Box>
         </>
       )}
       {error && dialogMode === 'none' && !camouflageGuideOpen && <Alert severity="error">{error}</Alert>}
       {notice && <Alert severity="success">{notice}</Alert>}
       <Typography variant="caption" color="text.secondary">
-        开启密码锁后，若离开期间有人输错访问密码，系统会自动记录次数与时间并在你下次成功解锁时提醒。忘记密码与密保时，可删除数据目录中的 access-lock.json，或设置环境变量 LMM_RESET_ACCESS_LOCK=1 后重启服务。
+        错密尝试会在下次解锁时提醒；忘记密码可删数据目录 access-lock.json 或设 LMM_RESET_ACCESS_LOCK=1 重置。
       </Typography>
 
-      {/* 0. 共用设备隐私伪装模式：首次开启防忘引导确认弹窗 */}
+      {/* 0. 隐私伪装模式：首次开启防忘引导确认弹窗 */}
       <Dialog open={camouflageGuideOpen} onClose={() => { if (!camouflageBusy) setCamouflageGuideOpen(false) }} fullWidth maxWidth="xs">
-        <DialogTitle>开启共用设备隐私伪装模式</DialogTitle>
+        <DialogTitle>开启隐私伪装模式</DialogTitle>
         <DialogContent>
           <Stack spacing={1.5} sx={{ pt: 0.5 }}>
             <Alert severity="info">
@@ -293,10 +372,10 @@ export function AccessLockSettingsSection() {
                 <strong>如何解锁进入真实库：</strong>在伪装界面的左上角，<strong>2 秒内连续点击 LMM 图标 3 下</strong>，即可弹出访问密码输入框（支持桌面端、网页端与手机端）。
               </li>
               <li>
-                <strong>未解锁时的伪装与浏览器插件联动：</strong>仅展示内置 60 部经典影片与 5 个纯观影菜单，<strong>设置、指南、反馈及所有管理菜单全部隐藏</strong>；<strong>LMM 浏览器插件弹窗</strong>同步只显示「本地媒体库：60 部影片」（隐藏真实片库数、已删数与镜像域名），后端真实接口全程 401 拒绝访问。
+                <strong>公开电影库与防窥隔离：</strong>未开启公开电影库时，界面展示内置 60 部伪装虚拟电影卡片；开启所选院线电影库后，去除伪装界面直接展示并内置播放所选院线电影库（仅未解锁可见，不混入私密库）；<strong>设置、指南、反馈与所有管理菜单全部隐藏</strong>，<strong>LMM 浏览器插件</strong>同步仅显示公开数量，私密接口全程 401 拦截。
               </li>
               <li>
-                <strong>各版本/各端影响范围：</strong>Windows 安装版与便携版（本机及远程连 NAS）、飞牛 fnOS（:5666 / :47832）与通用 Docker 网页端（含手机端）全部生效；网页端各浏览器会话独立隔离，手机已解锁不会放行共用电脑浏览器及插件。
+                <strong>各版本/各端影响范围：</strong>Windows 安装版与便携版（本机及远程连 NAS）、飞牛 fnOS（:5666 / :47832）与通用 Docker 网页端（含手机端）全部生效；网页端各浏览器会话独立隔离，手机已解锁不会放行其他电脑浏览器及插件。
               </li>
               <li>
                 <strong>忘记密码或恢复方法：</strong>唤出密码框后可点「忘记密码？」通过密保重置；极端情况删除数据目录下的 <code>access-lock.json</code>（或设置环境变量 <code>LMM_RESET_ACCESS_LOCK=1</code> 后重启服务）即可恢复。

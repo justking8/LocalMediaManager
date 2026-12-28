@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>软件功能与详细使用手册 · Local Media Manager v3.7.3</title>
-  <meta name="description" content="Local Media Manager v3.7.3 全量图文使用手册：覆盖官方 Chrome/Edge 浏览器配套插件、内置三段式功能指南与全站聚光灯引导、四类本地与网盘媒体库、按演员建目录、影片墙 3:2 横屏三列同构卡与默认排序、内置影院时间轴标注与动态 WebP、已删番号簿、缺少信息三档降噪、演员 6 维排序角标、三页签重复标签整理与独立访问密码锁。">
+  <title>软件功能与详细使用手册 · Local Media Manager v3.7.4</title>
+  <meta name="description" content="Local Media Manager v3.7.4 全量图文使用手册：覆盖官方 Chrome/Edge 浏览器配套插件、隐私伪装模式与公开院线电影库、内置三段式功能指南与全站聚光灯引导、五类本地与网盘媒体库、按演员建目录、影片墙 3:2 横屏三列同构卡与默认排序、内置影院时间轴标注与动态 WebP、已删番号簿、缺少信息三档降噪、演员 6 维排序角标、三页签重复标签整理与独立访问密码锁。">
   <meta name="theme-color" content="#f6f8fc">
   <link rel="icon" href="assets/lmm-mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
@@ -198,12 +198,12 @@
     <main class="guide-content" id="guideMain" tabindex="-1">
       <header class="guide-hero">
         <div class="guide-badges">
-          <span class="badge badge-brand">功能与操作全解 · v3.7.3</span>
+          <span class="badge badge-brand">功能与操作全解 · v3.7.4</span>
           <span class="badge">17 个页面逐按钮盘点</span>
           <span class="badge">17 张动画风实机图文（点击放大）</span>
         </div>
         <h1>软件功能与<span class="grad-text">详细使用手册</span></h1>
-        <p class="guide-lead">这份手册直接对照 Local Media Manager <code>v3.7.3</code> 真实界面逐页编写，软件内部也已内置同步的三段式「功能指南」与聚光灯逐步引导（点击左侧导航栏底部「指南」或软件内任意 <code>?</code> 图标直达）。演示截图均采自隔离动画示例库，<strong>点击任意截图即可放大查看细节</strong>，按 <kbd>/</kbd> 可在左侧目录瞬间定位任意按钮说明。</p>
+        <p class="guide-lead">这份手册直接对照 Local Media Manager <code>v3.7.4</code> 真实界面逐页编写，软件内部也已内置同步的三段式「功能指南」与聚光灯逐步引导（点击左侧导航栏底部「指南」或软件内任意 <code>?</code> 图标直达）。演示截图均采自隔离动画示例库，<strong>点击任意截图即可放大查看细节</strong>，按 <kbd>/</kbd> 可在左侧目录瞬间定位任意按钮说明。</p>
 
         <div class="guide-quicklinks">
           <a href="#libraries-manual">四类媒体库</a>
@@ -1303,8 +1303,8 @@
               </tr>
               <tr>
                 <td><strong>安全与隐私</strong></td>
-                <td><span class="ui-btn ui-btn-primary">开启密码锁</span> / <span class="ui-btn">修改密码或密保</span> / <span class="ui-btn ui-btn-danger">关闭密码锁</span> · <code>无操作 30 分钟自动锁定</code> · <code>共用设备隐私伪装模式</code> · <code>飞牛 47832 独立网页直连</code></td>
-                <td>独立密码锁加密存储于 <code>access-lock.json</code>（支持密码错误尝试提醒与密保/环境变量重置）；开启「共用设备隐私伪装模式」后，Windows 安装版/便携版、远程连 NAS 桌面端、飞牛/Docker 网页端及 LMM 浏览器插件弹窗在未解锁时统一展示内置 60 部经典影片并彻底隐藏管理菜单（网页端不同设备会话独立隔离），2 秒内连点左上角图标 3 下唤出密码框解锁。</td>
+                <td><span class="ui-btn ui-btn-primary">开启密码锁</span> / <span class="ui-btn">修改密码或密保</span> / <span class="ui-btn ui-btn-danger">关闭密码锁</span> · <code>无操作 30 分钟自动锁定</code> · <code>隐私伪装模式</code> · <code>公开电影库</code> · <code>飞牛 47832 独立网页直连</code></td>
+                <td>独立密码锁加密存储于 <code>access-lock.json</code>（支持密码错误尝试提醒与密保/环境变量重置）；开启「隐私伪装模式」后，未开启公开电影库时界面展示内置 60 部伪装虚拟电影卡片，开启所选院线电影库（免 Key 直连豆瓣 + Apple iTunes 兜底）后去除伪装界面直接展示并播放所选院线电影库（仅未解锁可见，不混入私密库），彻底隐藏设置与管理菜单（全端 + LMM 浏览器插件同步联动，网页端会话独立隔离），2 秒内连点左上角图标 3 下唤出密码框解锁。</td>
               </tr>
               <tr>
                 <td><strong>数据服务器</strong><br><small>仅 Windows 桌面端</small></td>
@@ -1370,13 +1370,13 @@
           </a>
           <a class="btn btn-secondary" href="https://github.com/xiaoxuan19911030-commits/LocalMediaManager/releases/latest" target="_blank" rel="noopener noreferrer">
             <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
-            下载 v3.7.3
+            下载 v3.7.4
           </a>
         </div>
       </div>
 
       <footer class="guide-footer">
-        <span>Local Media Manager v3.7.3 · 软件功能与使用手册 · GPL-3.0</span>
+        <span>Local Media Manager v3.7.4 · 软件功能与使用手册 · GPL-3.0</span>
         <div>
           <a href="index.html">返回首页</a>
           <a href="guide.html">安装教程</a>

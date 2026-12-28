@@ -65,6 +65,7 @@ const GUIDE_SYNONYM_GROUPS: string[][] = [
   ['演员', '女优', '头像', '别名', '合并'],
   ['标签', '分类', 'tag', '后缀'],
   ['归档', '整理', '重命名', '目录'],
+  ['隐私', '伪装', '密码锁', '公开库', '公开电影库', '院线', '豆瓣', 'itunes', '3连击', '三连击'],
 ]
 
 function resolveCardFaqs(card: FeatureGuideCard): Array<{ q: string; a: string }> {

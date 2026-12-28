@@ -9,6 +9,7 @@ export interface AccessLockStatus {
   camouflageEnabled?: boolean
   failedAttemptsSinceLastUnlock?: number
   lastFailedAttemptUtc?: string | null
+  hasPublicCinemaLibrary?: boolean
 }
 
 export interface AccessLockResult {

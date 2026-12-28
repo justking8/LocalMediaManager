@@ -35,7 +35,10 @@ public sealed record LibraryCommand(
     string ScanSchedule = "manual",
     bool AutoImportLocalSidecar = false,
     bool ArchiveActorFolderEnabled = false,
-    bool MoveExternalSubtitlesToStorage = false);
+    bool MoveExternalSubtitlesToStorage = false,
+    bool IsPublicSpace = false);
+
+public sealed record LibraryPublicSpaceCommand(bool IsPublicSpace);
 
 public sealed record LibraryMutationResult(long Id, bool Changed, long AuditId, string Message);
 public sealed record LibraryDeleteCommand(string ConfirmationToken, bool? RemoveExclusiveMovies = null)
@@ -275,7 +278,7 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
             ? LibraryStorageLayoutStore.NormalizeOverride(clean.StorageLayoutMode)
             : "inherit";
         await LibraryStorageLayoutStore.SetOverrideAsync(connection, transaction, id, effectiveOverride);
-        bool effectiveAutoSidecar = createdType is LibraryType.Standard or LibraryType.Folder or LibraryType.Local
+        bool effectiveAutoSidecar = createdType is LibraryType.Standard or LibraryType.Folder or LibraryType.Local or LibraryType.MovieTmdb
             && string.Equals(clean.StorageType, "local", StringComparison.OrdinalIgnoreCase)
             && clean.AutoImportLocalSidecar;
         await LibraryAutoSidecarStore.SetEnabledAsync(connection, transaction, id, effectiveAutoSidecar);
@@ -284,13 +287,47 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
             && string.Equals(effectiveOverride, "per_movie_folder", StringComparison.OrdinalIgnoreCase)
             && clean.ArchiveActorFolderEnabled;
         await LibraryArchiveActorFolderStore.SetEnabledAsync(connection, transaction, id, effectiveArchiveActorFolder);
-        bool effectiveMoveSubtitles = createdType is LibraryType.Standard or LibraryType.Folder or LibraryType.Local
+        bool effectiveMoveSubtitles = createdType is LibraryType.Standard or LibraryType.Folder or LibraryType.Local or LibraryType.MovieTmdb
             && string.Equals(clean.StorageType, "local", StringComparison.OrdinalIgnoreCase)
             && clean.MoveExternalSubtitlesToStorage;
         await LibraryMoveExternalSubtitlesStore.SetEnabledAsync(connection, transaction, id, effectiveMoveSubtitles);
         long auditId = await AuditAsync(connection, transaction, "LibraryCreate", "Library", id, null, clean);
         await transaction.CommitAsync();
         return new(id, true, auditId, "媒体库已创建。");
+    }
+
+    public async Task<LibraryMutationResult> SetLibraryPublicSpaceAsync(long libraryId, bool isPublicSpace, CancellationToken token = default)
+    {
+        await using var connection = await OpenAsync();
+        bool hasPublicSpace = await HasColumnAsync(connection, "Libraries", "IsPublicSpace");
+        if (!hasPublicSpace)
+            throw new InvalidOperationException("当前数据库尚未完成公开空间升级，请重启服务后重试。");
+        bool hasFolder = await HasColumnAsync(connection, "Libraries", "IsFolder");
+        bool hasReadOnly = await HasColumnAsync(connection, "Libraries", "IsReadOnlySidecar");
+        bool hasTmdbMovie = await HasColumnAsync(connection, "Libraries", "IsTmdbMovie");
+        string? rawType = null;
+        bool isFolder = false, isReadOnly = false, isTmdbMovie = false;
+        await using (var q = connection.CreateCommand()) {
+            q.CommandText = $"SELECT LibraryType,{(hasFolder ? "COALESCE(IsFolder,0)" : "0")},{(hasReadOnly ? "COALESCE(IsReadOnlySidecar,0)" : "0")},{(hasTmdbMovie ? "COALESCE(IsTmdbMovie,0)" : "0")} FROM Libraries WHERE Id=$id";
+            q.Parameters.AddWithValueSafe("$id", libraryId);
+            await using var r = await q.ExecuteReaderAsync(token);
+            if (!await r.ReadAsync(token)) throw new KeyNotFoundException("媒体库不存在。");
+            rawType = r.IsDBNull(0) ? "Standard" : r.GetString(0);
+            isFolder = r.GetInt64(1) == 1;
+            isReadOnly = r.GetInt64(2) == 1;
+            isTmdbMovie = r.GetInt64(3) == 1;
+        }
+        LibraryType effectiveType = MediaLibraryType.ResolveEffectiveType(rawType, isFolder, isReadOnly, isTmdbMovie);
+        if (isPublicSpace && effectiveType != LibraryType.MovieTmdb)
+            throw new InvalidOperationException("仅院线电影库支持设为公开库。");
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        await ExecuteAsync(connection, transaction,
+            "UPDATE Libraries SET IsPublicSpace=$pub, UpdatedAt=$at WHERE Id=$id",
+            ("$pub", isPublicSpace ? 1 : 0), ("$at", Now()), ("$id", libraryId));
+        long auditId = await AuditAsync(connection, transaction, "LibraryPublicSpace", "Library", libraryId, null, new { IsPublicSpace = isPublicSpace });
+        await transaction.CommitAsync(token);
+        LibraryCacheVersion.BumpMetadata(databasePath);
+        return new(libraryId, true, auditId, isPublicSpace ? "已设为公开电影库。" : "已取消公开电影库。");
     }
 
     public async Task<LibraryMutationResult> UpdateLibraryAsync(long libraryId, LibraryCommand input)
@@ -330,8 +367,12 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
         bool remoteTypeChanged = isNowRemoteCloud && prevLibraryType != parsedType;
         bool hasFolderColumn = await HasColumnAsync(connection, "Libraries", "IsFolder");
         bool hasReadOnlySidecarColumn = await HasColumnAsync(connection, "Libraries", "IsReadOnlySidecar");
+        bool hasTmdbMovieColumn = await HasColumnAsync(connection, "Libraries", "IsTmdbMovie");
+        bool hasPublicSpaceColumn = await HasColumnAsync(connection, "Libraries", "IsPublicSpace");
         string folderSet = hasFolderColumn ? ",IsFolder=$folder" : string.Empty;
         string readOnlySet = hasReadOnlySidecarColumn ? ",IsReadOnlySidecar=$readOnly" : string.Empty;
+        string tmdbMovieSet = hasTmdbMovieColumn ? ",IsTmdbMovie=$tmdbMovie" : string.Empty;
+        string publicSpaceSet = hasPublicSpaceColumn ? ",IsPublicSpace=$publicSpace" : string.Empty;
         var values = new List<(string Name, object? Value)> {
             ("$name", clean.Name), ("$description", clean.Description),
             ("$enabled", clean.Enabled ? 1 : 0), ("$type", MediaLibraryType.StorageValue(parsedType)), ("$source", clean.SourceType),
@@ -339,6 +380,8 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
         };
         if (hasFolderColumn) values.Add(("$folder", parsedType == LibraryType.Folder ? 1 : 0));
         if (hasReadOnlySidecarColumn) values.Add(("$readOnly", parsedType == LibraryType.Imported ? 1 : 0));
+        if (hasTmdbMovieColumn) values.Add(("$tmdbMovie", parsedType == LibraryType.MovieTmdb ? 1 : 0));
+        if (hasPublicSpaceColumn) values.Add(("$publicSpace", clean.IsPublicSpace ? 1 : 0));
         bool hasStorageColumns = await HasColumnAsync(connection, "Libraries", "StorageType");
         string storageSet = hasStorageColumns
             ? ",StorageType=$storageType,RiskControlEnabled=$riskControl,ReadRemoteNfo=$readNfo,NetworkPolicy=$networkPolicy,RemoteConnectionId=$remoteConnection,RemoteRootPath=$remoteRoot,ScanSchedule=$scanSchedule"
@@ -353,7 +396,7 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
         }
         await ExecuteAsync(connection, transaction, $"""
             UPDATE Libraries
-               SET Name=$name,Description=$description,IsEnabled=$enabled,LibraryType=$type{folderSet}{readOnlySet},SourceType=$source{storageSet},
+               SET Name=$name,Description=$description,IsEnabled=$enabled,LibraryType=$type{folderSet}{readOnlySet}{tmdbMovieSet}{publicSpaceSet},SourceType=$source{storageSet},
                    AvailabilityStatus=CASE WHEN SourceType=$source THEN AvailabilityStatus ELSE 'Online' END,
                    LastAvailabilityCheckAt=CASE WHEN SourceType=$source THEN LastAvailabilityCheckAt ELSE NULL END,
                    LastAvailabilityError=CASE WHEN SourceType=$source THEN LastAvailabilityError ELSE NULL END,
@@ -365,7 +408,7 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
             ? LibraryStorageLayoutStore.NormalizeOverride(clean.StorageLayoutMode)
             : "inherit";
         await LibraryStorageLayoutStore.SetOverrideAsync(connection, transaction, libraryId, effectiveOverride);
-        bool effectiveAutoSidecar = parsedType is LibraryType.Standard or LibraryType.Folder or LibraryType.Local
+        bool effectiveAutoSidecar = parsedType is LibraryType.Standard or LibraryType.Folder or LibraryType.Local or LibraryType.MovieTmdb
             && string.Equals(clean.StorageType, "local", StringComparison.OrdinalIgnoreCase)
             && clean.AutoImportLocalSidecar;
         await LibraryAutoSidecarStore.SetEnabledAsync(connection, transaction, libraryId, effectiveAutoSidecar);
@@ -374,7 +417,7 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
             && string.Equals(effectiveOverride, "per_movie_folder", StringComparison.OrdinalIgnoreCase)
             && clean.ArchiveActorFolderEnabled;
         await LibraryArchiveActorFolderStore.SetEnabledAsync(connection, transaction, libraryId, effectiveArchiveActorFolder);
-        bool effectiveMoveSubtitles = parsedType is LibraryType.Standard or LibraryType.Folder or LibraryType.Local
+        bool effectiveMoveSubtitles = parsedType is LibraryType.Standard or LibraryType.Folder or LibraryType.Local or LibraryType.MovieTmdb
             && string.Equals(clean.StorageType, "local", StringComparison.OrdinalIgnoreCase)
             && clean.MoveExternalSubtitlesToStorage;
         await LibraryMoveExternalSubtitlesStore.SetEnabledAsync(connection, transaction, libraryId, effectiveMoveSubtitles);
@@ -1596,22 +1639,25 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
 
             bool hasIsFolder = await HasColumnAsync(connection, "Libraries", "IsFolder");
             bool hasIsReadOnlySidecar = await HasColumnAsync(connection, "Libraries", "IsReadOnlySidecar");
+            bool hasIsTmdbMovie = await HasColumnAsync(connection, "Libraries", "IsTmdbMovie");
             bool hasStorageColumn = await HasColumnAsync(connection, "Libraries", "StorageType");
             string storageExpr = hasStorageColumn ? "COALESCE(StorageType,'local')" : "'local'";
             var rawLibraries = new List<(long Id, string Name, LibraryType LibraryType, LibrarySourceType SourceType, MediaLibraryStorageType StorageType)>();
             await using (var libCmd = connection.CreateCommand()) {
                 string folderExpr = hasIsFolder ? "COALESCE(IsFolder,0)" : "0";
                 string readOnlyExpr = hasIsReadOnlySidecar ? "COALESCE(IsReadOnlySidecar,0)" : "0";
-                libCmd.CommandText = $"SELECT Id,Name,LibraryType,{folderExpr},{readOnlyExpr},SourceType,{storageExpr} FROM Libraries WHERE IsEnabled=1 ORDER BY SortOrder,Id";
+                string tmdbMovieExpr = hasIsTmdbMovie ? "COALESCE(IsTmdbMovie,0)" : "0";
+                libCmd.CommandText = $"SELECT Id,Name,LibraryType,{folderExpr},{readOnlyExpr},{tmdbMovieExpr},SourceType,{storageExpr} FROM Libraries WHERE IsEnabled=1 ORDER BY SortOrder,Id";
                 await using var libReader = await libCmd.ExecuteReaderAsync(control.Cancellation.Token);
                 while (await libReader.ReadAsync(control.Cancellation.Token)) {
                     LibraryType libType = MediaLibraryType.ResolveEffectiveType(
                         libReader.GetString(2),
                         libReader.GetInt64(3) == 1,
-                        libReader.GetInt64(4) == 1);
-                    LibrarySourceType srcType = MediaLibrarySourceType.Parse(libReader.GetString(5));
+                        libReader.GetInt64(4) == 1,
+                        libReader.GetInt64(5) == 1);
+                    LibrarySourceType srcType = MediaLibrarySourceType.Parse(libReader.GetString(6));
                     rawLibraries.Add((libReader.GetInt64(0), libReader.GetString(1), libType, srcType,
-                        CloudLibraryPolicy.ParseStorageType(libReader.GetString(6))));
+                        CloudLibraryPolicy.ParseStorageType(libReader.GetString(7))));
                 }
             }
             if (rawLibraries.Count == 0) throw new InvalidOperationException("当前没有已启用的媒体库。");
@@ -1634,7 +1680,8 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
                 control.Cancellation.Token.ThrowIfCancellationRequested();
                 if (storageType == MediaLibraryStorageType.RemoteCloud && cloudScan is not null) {
                     try {
-                        bool cloudAutoSync = libType == LibraryType.Standard && input.AutoSync && autoSyncEnabled;
+                        bool cloudAutoSync = (libType == LibraryType.Standard && input.AutoSync && autoSyncEnabled)
+                            || (libType == LibraryType.MovieTmdb && input.AutoSync);
                         // Cloud scans always walk the remote tree; an
                         // incremental trigger must still reconcile deletions,
                         // otherwise a file removed on the cloud never disappears.
@@ -1691,7 +1738,8 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
                     continue;
                 }
                 allFolderErrors.AddRange(libErrors);
-                bool autoSync = libType == LibraryType.Standard && input.AutoSync && autoSyncEnabled;
+                bool autoSync = (libType == LibraryType.Standard && input.AutoSync && autoSyncEnabled)
+                    || (libType == LibraryType.MovieTmdb && input.AutoSync);
                 activeLibraries.Add(new(libId, libName, libType, srcType, folders, libCandidates, libErrors, autoSync, storageType));
                 totalCandidates += libCandidates.Count;
             }
@@ -1836,17 +1884,17 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
                     HashSet<long> autoSidecarIds = await LibraryAutoSidecarStore.ReadEnabledIdsAsync(connection, null, control.Cancellation.Token);
                     foreach (EnabledLibraryScanMeta sidecarLib in activeLibraries.Where(lib =>
                         lib.LibraryType == LibraryType.Imported
-                        || (lib.LibraryType is LibraryType.Standard or LibraryType.Folder or LibraryType.Local && !CloudLibraryPolicy.IsCloud(lib.StorageType) && autoSidecarIds.Contains(lib.Id)))) {
+                        || (lib.LibraryType is LibraryType.Standard or LibraryType.Folder or LibraryType.Local or LibraryType.MovieTmdb && !CloudLibraryPolicy.IsCloud(lib.StorageType) && autoSidecarIds.Contains(lib.Id)))) {
                         try {
                             SidecarImportLaunchResult? launched = await onImportedLibraryScanCompleted(sidecarLib.Id, control.Cancellation.Token);
                             if (launched is not null) {
-                                string kindLabel = sidecarLib.LibraryType == LibraryType.Imported ? "只读资料库" : sidecarLib.LibraryType == LibraryType.Folder ? "文件夹媒体库" : sidecarLib.LibraryType == LibraryType.Local ? "普通媒体库" : "标准媒体库";
+                                string kindLabel = sidecarLib.LibraryType == LibraryType.Imported ? "只读资料库" : sidecarLib.LibraryType == LibraryType.Folder ? "文件夹媒体库" : sidecarLib.LibraryType == LibraryType.MovieTmdb ? "院线电影库" : sidecarLib.LibraryType == LibraryType.Local ? "普通媒体库" : "标准媒体库";
                                 await LogAsync(connection, null, taskId, "Info", $"{kindLabel}「{sidecarLib.Name}」扫描完成，已自动排队本地 NFO 与图片导入（任务 #{launched.TaskId}，共 {launched.TotalItems} 项）。");
                             }
                         } catch (OperationCanceledException) when (control.Cancellation.IsCancellationRequested) {
                             throw;
                         } catch (Exception error) {
-                            string kindLabel = sidecarLib.LibraryType == LibraryType.Imported ? "只读资料库" : sidecarLib.LibraryType == LibraryType.Folder ? "文件夹媒体库" : sidecarLib.LibraryType == LibraryType.Local ? "普通媒体库" : "标准媒体库";
+                            string kindLabel = sidecarLib.LibraryType == LibraryType.Imported ? "只读资料库" : sidecarLib.LibraryType == LibraryType.Folder ? "文件夹媒体库" : sidecarLib.LibraryType == LibraryType.MovieTmdb ? "院线电影库" : sidecarLib.LibraryType == LibraryType.Local ? "普通媒体库" : "标准媒体库";
                             await LogAsync(connection, null, taskId, "Warning", $"{kindLabel}「{sidecarLib.Name}」自动导入本地 NFO/图片排队跳过：{error.Message}");
                         }
                     }
@@ -1938,10 +1986,13 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
                 && await ScalarLongAsync(connection, null, "SELECT COALESCE(IsFolder,0) FROM Libraries WHERE Id=$id", ("$id", libraryId)) == 1;
             bool isReadOnlySidecar = await HasColumnAsync(connection, "Libraries", "IsReadOnlySidecar")
                 && await ScalarLongAsync(connection, null, "SELECT COALESCE(IsReadOnlySidecar,0) FROM Libraries WHERE Id=$id", ("$id", libraryId)) == 1;
+            bool isTmdbMovie = await HasColumnAsync(connection, "Libraries", "IsTmdbMovie")
+                && await ScalarLongAsync(connection, null, "SELECT COALESCE(IsTmdbMovie,0) FROM Libraries WHERE Id=$id", ("$id", libraryId)) == 1;
             LibraryType libraryType = MediaLibraryType.ResolveEffectiveType(
                 await ScalarTextAsync(connection, null, "SELECT LibraryType FROM Libraries WHERE Id=$id", ("$id", libraryId)),
                 isFolder,
-                isReadOnlySidecar);
+                isReadOnlySidecar,
+                isTmdbMovie);
             LibrarySourceType sourceType = MediaLibrarySourceType.Parse(await ScalarTextAsync(connection, null,
                 "SELECT SourceType FROM Libraries WHERE Id=$id", ("$id", libraryId)));
             bool hasStorageColumnForScan = await HasColumnAsync(connection, "Libraries", "StorageType");
@@ -1950,7 +2001,8 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
                 : MediaLibraryStorageType.Local;
             bool cloudLibrary = CloudLibraryPolicy.IsCloud(storageType);
             bool autoSyncEnabled = metadataSettings is null || (await metadataSettings.ReadMetaTubeAsync()).AutoExecute;
-            bool autoSync = libraryType == LibraryType.Standard && input.AutoSync && autoSyncEnabled;
+            bool autoSync = (libraryType == LibraryType.Standard && input.AutoSync && autoSyncEnabled)
+                || (libraryType == LibraryType.MovieTmdb && input.AutoSync);
             if (storageType == MediaLibraryStorageType.RemoteCloud && cloudScan is not null) {
                 try {
                     CloudScanImportResult cloudResult = await cloudScan.ImportAsync(libraryId,
@@ -2538,11 +2590,13 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
             FilenameSuffixTagService.ExtractDedicatedFolderHint(path), cancellationToken);
 
         const bool restored = false;
-        if (autoSync && numberAllowsSync) {
+        bool syncAllowed = libraryType == LibraryType.MovieTmdb || numberAllowsSync;
+        if (autoSync && syncAllowed) {
+            string syncProvider = libraryType == LibraryType.MovieTmdb ? "Douban" : "MetaTube";
             long syncTaskId = await InsertIdAsync(connection, transaction, """
                 INSERT INTO Tasks(TaskType,Status,Stage,Provider,Progress,TotalItems,CompletedItems,PayloadJson,CreatedAt,UpdatedAt,CurrentMovieId)
-                VALUES('Sync','Pending','Pending','MetaTube',0,1,0,$payload,$at,$at,$movie); SELECT last_insert_rowid();
-                """, ("$payload", JsonSerializer.Serialize(new { MovieId = movieId, Trigger = "ScanImport" })), ("$at", at), ("$movie", movieId));
+                VALUES('Sync','Pending','Pending',$provider,0,1,0,$payload,$at,$at,$movie); SELECT last_insert_rowid();
+                """, ("$provider", syncProvider), ("$payload", JsonSerializer.Serialize(new { MovieId = movieId, Trigger = "ScanImport" })), ("$at", at), ("$movie", movieId));
             await LogAsync(connection, transaction, syncTaskId, "Info", "影片导入完成，等待元数据同步执行器处理。");
         }
         using (scanMetrics.Measure("SAVE_CHANGES")) await CommitTransactionAsync(transaction, transactionStopwatch, transactionTiming);
@@ -2552,7 +2606,7 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
         // reach a terminal state before scheduling a cover fallback. Local
         // imports (and imports where no sync task was created) keep their
         // existing post-import screenshot behavior.
-        bool syncScheduled = autoSync && numberAllowsSync;
+        bool syncScheduled = autoSync && syncAllowed;
         if (syncScheduled) TaskQueueWakeup.Signal(TaskQueueWakeup.MetadataSync);
         if (autoScreenshotAfterLocalImport && !syncScheduled && imageTasks is not null)
         {
@@ -2971,21 +3025,22 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
         if (scanSchedule is not ("manual" or "daily" or "weekly"))
             throw new ArgumentException("定时增量扫只支持 manual、daily 或 weekly。");
         if (storageType == MediaLibraryStorageType.Local) scanSchedule = "manual";
-        bool autoImportLocalSidecar = parsedLibraryType is LibraryType.Standard or LibraryType.Folder or LibraryType.Local
+        bool autoImportLocalSidecar = parsedLibraryType is LibraryType.Standard or LibraryType.Folder or LibraryType.Local or LibraryType.MovieTmdb
             && storageType == MediaLibraryStorageType.Local
             && input.AutoImportLocalSidecar;
         bool archiveActorFolderEnabled = parsedLibraryType == LibraryType.Standard
             && storageType == MediaLibraryStorageType.Local
             && string.Equals(storageLayoutMode, "per_movie_folder", StringComparison.OrdinalIgnoreCase)
             && input.ArchiveActorFolderEnabled;
-        bool moveExternalSubtitles = parsedLibraryType is LibraryType.Standard or LibraryType.Folder or LibraryType.Local
+        bool moveExternalSubtitles = parsedLibraryType is LibraryType.Standard or LibraryType.Folder or LibraryType.Local or LibraryType.MovieTmdb
             && storageType == MediaLibraryStorageType.Local
             && input.MoveExternalSubtitlesToStorage;
+        bool isPublicSpace = parsedLibraryType == LibraryType.MovieTmdb && input.IsPublicSpace;
         return new(name, input.Description?.Trim(), input.Enabled, folders, libraryType, sourceType, storageLayoutMode,
             CloudLibraryPolicy.StorageValue(storageType), input.RiskControlEnabled, input.ReadRemoteNfo,
             CloudLibraryPolicy.ParseNetworkPolicy(input.NetworkPolicy).ToString().ToLowerInvariant(),
             input.RemoteConnectionId, primaryRemoteRoot, scanSchedule, autoImportLocalSidecar, archiveActorFolderEnabled,
-            moveExternalSubtitles);
+            moveExternalSubtitles, isPublicSpace);
     }
 
     private static bool IsWithinRoot(string candidate, string root)
@@ -3094,6 +3149,8 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
         LibraryType parsedType = MediaLibraryType.Parse(input.LibraryType);
         bool hasFolderColumn = await HasColumnAsync(connection, "Libraries", "IsFolder");
         bool hasReadOnlySidecarColumn = await HasColumnAsync(connection, "Libraries", "IsReadOnlySidecar");
+        bool hasTmdbMovieColumn = await HasColumnAsync(connection, "Libraries", "IsTmdbMovie");
+        bool hasPublicSpaceColumn = await HasColumnAsync(connection, "Libraries", "IsPublicSpace");
         bool hasStorageColumns = await HasColumnAsync(connection, "Libraries", "StorageType");
         var columns = new List<string> { "Name", "Description", "IsEnabled", "SortOrder", "CreatedAt", "UpdatedAt", "LibraryType", "SourceType", "AvailabilityStatus" };
         var valueExprs = new List<string> { "$name", "$description", "$enabled", "COALESCE((SELECT MAX(SortOrder)+1 FROM Libraries),0)", "$at", "$at", "$type", "$source", "'Online'" };
@@ -3114,6 +3171,16 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
             columns.Add("IsReadOnlySidecar");
             valueExprs.Add("$readOnly");
             parameters.Add(("$readOnly", parsedType == LibraryType.Imported ? 1 : 0));
+        }
+        if (hasTmdbMovieColumn) {
+            columns.Add("IsTmdbMovie");
+            valueExprs.Add("$tmdbMovie");
+            parameters.Add(("$tmdbMovie", parsedType == LibraryType.MovieTmdb ? 1 : 0));
+        }
+        if (hasPublicSpaceColumn) {
+            columns.Add("IsPublicSpace");
+            valueExprs.Add("$publicSpace");
+            parameters.Add(("$publicSpace", input.IsPublicSpace ? 1 : 0));
         }
         if (hasStorageColumns) {
             columns.AddRange(["StorageType", "RiskControlEnabled", "ReadRemoteNfo", "NetworkPolicy", "RemoteConnectionId", "RemoteRootPath", "ScanSchedule"]);
@@ -3269,19 +3336,21 @@ public sealed class LibraryWorkflowService(string databasePath, IMovieNumberExtr
         bool hasConnection = await HasColumnAsync(connection, "Libraries", "RemoteConnectionId");
         bool hasRoot = await HasColumnAsync(connection, "Libraries", "RemoteRootPath");
         bool hasFolder = await HasColumnAsync(connection, "Libraries", "IsFolder");
+        bool hasTmdbMovie = await HasColumnAsync(connection, "Libraries", "IsTmdbMovie");
         string storageExpr = hasStorage ? "COALESCE(StorageType,'local')" : "'local'";
         string connectionExpr = hasConnection ? "COALESCE(RemoteConnectionId,0)" : "0";
         string rootExpr = hasRoot ? "COALESCE(RemoteRootPath,'')" : "''";
         string folderExpr = hasFolder ? "COALESCE(IsFolder,0)" : "0";
+        string tmdbMovieExpr = hasTmdbMovie ? "COALESCE(IsTmdbMovie,0)" : "0";
         await using var command = connection.CreateCommand();
         command.CommandText = $"""
-            SELECT {storageExpr},{connectionExpr},{rootExpr},COALESCE(LibraryType,'Standard'),{folderExpr}
+            SELECT {storageExpr},{connectionExpr},{rootExpr},COALESCE(LibraryType,'Standard'),{folderExpr},{tmdbMovieExpr}
               FROM Libraries WHERE Id=$id
             """;
         command.Parameters.AddWithValueSafe("$id", libraryId);
         await using var reader = await command.ExecuteReaderAsync();
         if (!await reader.ReadAsync()) return null;
-        LibraryType libraryType = MediaLibraryType.ResolveEffectiveType(reader.GetString(3), reader.GetInt64(4) == 1, isReadOnlySidecar: false);
+        LibraryType libraryType = MediaLibraryType.ResolveEffectiveType(reader.GetString(3), reader.GetInt64(4) == 1, isReadOnlySidecar: false, reader.GetInt64(5) == 1);
         return (reader.GetString(0), reader.GetInt64(1), reader.GetString(2), libraryType);
     }
 

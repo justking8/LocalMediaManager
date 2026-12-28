@@ -239,8 +239,12 @@ public sealed class AmaneApiClient
         if (!detail.TryGetProperty("metadata", out JsonElement metadata) || metadata.ValueKind != JsonValueKind.Object
             || !TryReadInt64(metadata, "id", out long actualId)
             || actualId != metadataId || Text(metadata, "number") is not string actualNumber
-            || !IsCompatibleResultNumber(actualNumber, task.Number))
-            throw new InvalidOperationException("Amane 元数据 ID 或番号不匹配，已拒绝关联。");
+            || !IsCompatibleResultNumber(actualNumber, task.Number)) {
+            string actualSummary = detail.TryGetProperty("metadata", out JsonElement metaObj) && metaObj.ValueKind == JsonValueKind.Object
+                ? $"id={(TryReadInt64(metaObj, "id", out long mid) ? mid.ToString() : "缺失")}, number={Text(metaObj, "number") ?? "缺失"}"
+                : "metadata 缺失";
+            throw new InvalidOperationException($"Amane 元数据 ID 或番号不匹配（返回 {actualSummary}，目标 id={metadataId}, number={task.Number}），已拒绝关联。");
+        }
         // metadata.number is the submitted number in Amane's upsert; inspect source identities too.
         if (metadata.TryGetProperty("raw", out JsonElement raw) && raw.ValueKind == JsonValueKind.Object) {
             foreach (JsonProperty site in raw.EnumerateObject()) {
@@ -248,7 +252,8 @@ public sealed class AmaneApiClient
                 string? sourceNumber = Text(site.Value, "number");
                 if (string.IsNullOrWhiteSpace(sourceNumber)) continue;
                 if (TryNormalizeNumber(sourceNumber, out _) && !IsCompatibleResultNumber(sourceNumber, task.Number))
-                    throw new InvalidOperationException("Amane 来源快照中的番号不匹配，已拒绝关联。");
+                    throw new InvalidOperationException(
+                        $"Amane 来源快照中的番号不匹配（来源 {site.Name} 返回 {sourceNumber.Trim()}，目标 {task.Number}），已拒绝关联。");
             }
         }
         bool usefulText = new[] { "title", "plot", "description", "summary", "release", "release_date", "studio", "publisher", "series", "poster_url", "thumb_url" }
@@ -349,10 +354,20 @@ public sealed class AmaneApiClient
 
     internal static bool IsCompatibleResultNumber(string actual, string expected)
     {
-        if (SameNumber(actual, expected)) return true;
+        string normalizedActual = NormalizeNumber(actual);
         string normalizedExpected = NormalizeNumber(expected);
-        string? stripped = MovieNumberFallback.StripNumericStudioPrefix(normalizedExpected);
-        return !string.IsNullOrWhiteSpace(stripped) && SameNumber(actual, stripped);
+        string canonicalActual = MovieNumberFallback.StripKnownCrossSiteAliasPrefix(normalizedActual) ?? normalizedActual;
+        string canonicalExpected = MovieNumberFallback.StripKnownCrossSiteAliasPrefix(normalizedExpected) ?? normalizedExpected;
+        if (SameNumber(canonicalActual, canonicalExpected)) return true;
+        string? strippedExpected = MovieNumberFallback.StripNumericStudioPrefix(canonicalExpected);
+        string? strippedActual = MovieNumberFallback.StripNumericStudioPrefix(canonicalActual);
+        // Allow one-sided numeric studio prefix matching (e.g. LUXU-123 <-> 259LUXU-123,
+        // 3DSVR-1532 <-> 13DSVR-1532), while still rejecting two distinct studio prefixes (259LUXU vs 300LUXU).
+        if (!string.IsNullOrWhiteSpace(strippedExpected) && string.IsNullOrWhiteSpace(strippedActual))
+            return SameNumber(canonicalActual, strippedExpected);
+        if (!string.IsNullOrWhiteSpace(strippedActual) && string.IsNullOrWhiteSpace(strippedExpected))
+            return SameNumber(strippedActual, canonicalExpected);
+        return false;
     }
 
     private static bool SameNumber(string actual, string expected)

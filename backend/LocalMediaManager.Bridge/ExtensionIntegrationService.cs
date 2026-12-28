@@ -173,15 +173,17 @@ public sealed class ExtensionIntegrationService(
         string version,
         string devTag,
         CancellationToken token = default,
-        bool camouflageActive = false)
+        bool camouflageActive = false,
+        long? publicCinemaMovieCount = null)
     {
         if (camouflageActive) {
+            long displayCount = publicCinemaMovieCount is > 0 ? publicCinemaMovieCount.Value : CamouflageDemoMovieCount;
             return new(
                 true,
                 "Local Media Manager",
                 version,
                 devTag,
-                CamouflageDemoMovieCount,
+                displayCount,
                 0,
                 "",
                 [],

@@ -36,7 +36,7 @@ import type { MediaDirectoryListing, RuntimeStorageInfo } from '@/types/settings
 import { remoteProtocolLabel, type RemoteConnection } from '@/types/remoteStorage'
 
 const blankFolder = (path = ''): LibraryFolderInput => ({ path, includeSubfolders: true, enabled: true, scanMode: 'normal', excludePatterns: [] })
-const blankLibrary = (): LibraryInput => ({ name: '', description: '', enabled: true, folders: [blankFolder()], libraryType: 'Standard', sourceType: 'LocalStorage', storageType: 'local', riskControlEnabled: true, readRemoteNfo: false, networkPolicy: 'direct', scanSchedule: 'manual', storageLayoutMode: 'centralized', autoImportLocalSidecar: false, archiveActorFolderEnabled: false })
+const blankLibrary = (): LibraryInput => ({ name: '', description: '', enabled: true, folders: [blankFolder()], libraryType: 'Standard', sourceType: 'LocalStorage', storageType: 'local', riskControlEnabled: true, readRemoteNfo: false, networkPolicy: 'direct', scanSchedule: 'manual', storageLayoutMode: 'centralized', autoImportLocalSidecar: false, archiveActorFolderEnabled: false, isPublicSpace: false })
 const isCloudLibrary = (library: Pick<MediaLibrary, 'storageType'>) => {
   const storage = (library.storageType ?? 'local').trim().toLowerCase()
   return storage === 'cloud_mount' || storage === 'remote_cloud'
@@ -171,6 +171,7 @@ export default function LibrariesPage() {
     moveExternalSubtitlesToStorage: library.storageType === 'cloud_mount' || library.storageType === 'remote_cloud' || library.libraryType === 'Imported'
       ? false
       : library.moveExternalSubtitlesToStorage === true,
+    isPublicSpace: library.libraryType === 'MovieTmdb' && library.isPublicSpace === true,
     folders: (() => {
       const mapped = library.folders.map(folder => ({ path: folder.path, enabled: true, includeSubfolders: folder.includeSubfolders, scanMode: 'normal' as const, excludePatterns: folder.excludePatterns || [] }))
       if (library.storageType === 'remote_cloud' && mapped.length === 0 && library.remoteRootPath?.trim()) {
@@ -406,10 +407,15 @@ export default function LibrariesPage() {
         }}
       ><CardContent>
         <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'start', gap: { xs: 1, md: 2 }, mb: { xs: 1, md: 2 }, flexWrap: 'wrap' }}>
-          <Box sx={{ display: 'flex', gap: { xs: 1, md: 1.5 }, alignItems: 'center' }}><Box sx={{ width: { xs: 34, md: 46 }, height: { xs: 34, md: 46 }, flexShrink: 0, borderRadius: 2, bgcolor: 'action.hover', display: 'grid', placeItems: 'center' }}><StorageRoundedIcon color="primary" sx={{ fontSize: { xs: 20, md: 24 } }}/></Box><Box sx={{ minWidth: 0 }}><Stack direction="row" spacing={.6} sx={{ alignItems: 'center' }}><Typography variant="h6" sx={{ fontWeight: { xs: 750, md: 800 } }}>{library.name}</Typography>{library.availabilityStatus === 'Offline' && <Tooltip title="上次检查不可访问，请重新扫描或修复远程连接"><Box component="span" sx={{ width: 8, height: 8, borderRadius: '50%', bgcolor: 'error.main', flexShrink: 0 }}/></Tooltip>}</Stack><Typography variant="body2" color="text.secondary">{[library.libraryType === 'Standard' ? '标准影片库' : library.libraryType === 'Imported' ? '只读资料库' : library.libraryType === 'Folder' ? '文件夹媒体库' : '普通媒体库', sourceLabel, library.description?.trim() || '', `${library.movieCount} 部影片`].filter(Boolean).join(' · ')}</Typography></Box></Box>
+          <Box sx={{ display: 'flex', gap: { xs: 1, md: 1.5 }, alignItems: 'center' }}><Box sx={{ width: { xs: 34, md: 46 }, height: { xs: 34, md: 46 }, flexShrink: 0, borderRadius: 2, bgcolor: 'action.hover', display: 'grid', placeItems: 'center' }}><StorageRoundedIcon color="primary" sx={{ fontSize: { xs: 20, md: 24 } }}/></Box><Box sx={{ minWidth: 0 }}><Stack direction="row" spacing={.6} sx={{ alignItems: 'center' }}><Typography variant="h6" sx={{ fontWeight: { xs: 750, md: 800 } }}>{library.name}</Typography>{library.availabilityStatus === 'Offline' && <Tooltip title="上次检查不可访问，请重新扫描或修复远程连接"><Box component="span" sx={{ width: 8, height: 8, borderRadius: '50%', bgcolor: 'error.main', flexShrink: 0 }}/></Tooltip>}</Stack><Typography variant="body2" color="text.secondary">{[library.libraryType === 'Standard' ? '标准影片库' : library.libraryType === 'MovieTmdb' ? '院线电影库' : library.libraryType === 'Imported' ? '只读资料库' : library.libraryType === 'Folder' ? '文件夹媒体库' : '普通媒体库', sourceLabel, library.description?.trim() || '', `${library.movieCount} 部影片`].filter(Boolean).join(' · ')}</Typography></Box></Box>
           <Stack direction="row" spacing={{ xs: 0.65, md: 1 }} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
             <StatusBadge tone={library.enabled ? 'success' : 'neutral'} label={library.enabled ? '已启用' : '已停用'}/>
             <StatusBadge tone={online ? 'success' : 'warning'} label={online ? '在线' : '离线'}/>
+            {library.libraryType === 'MovieTmdb' && library.isPublicSpace && (
+              <Tooltip title="隐私伪装模式未解锁时，将直接展示并播放本库影片">
+                <Chip size="small" variant="outlined" color="info" label="公开库" sx={{ fontWeight: 700 }}/>
+              </Tooltip>
+            )}
             {library.libraryType === 'Standard' && library.effectiveStorageLayoutMode === 'per_movie_folder' && (
               <Chip
                 size="small"
@@ -430,6 +436,30 @@ export default function LibrariesPage() {
                     onClick={() => void scan(library.id, true, true)}
                   >
                     强制刷新云端
+                  </Button>
+                </span>
+              </Tooltip>
+            )}
+            {library.libraryType === 'MovieTmdb' && (
+              <Tooltip title="按片名与年份免 Key 直连豆瓣同步院线资料（内置防风控限速，无结果自动走 Apple iTunes 兜底）">
+                <span>
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    disabled={!library.enabled || library.movieCount === 0 || busy}
+                    onClick={async () => {
+                      setBusy(true)
+                      try {
+                        const result = await bridge.syncLibrary(library.id)
+                        showToast({ message: result.message || '已排队同步院线电影库资料（豆瓣 / Apple iTunes）。', severity: 'info' })
+                      } catch (reason) {
+                        showToast({ message: (reason as Error).message, severity: 'error' })
+                      } finally {
+                        setBusy(false)
+                      }
+                    }}
+                  >
+                    同步资料
                   </Button>
                 </span>
               </Tooltip>
@@ -658,6 +688,7 @@ function normalizeLibraryInput(input: LibraryInput): LibraryInput {
       autoImportLocalSidecar: false,
       archiveActorFolderEnabled: false,
       moveExternalSubtitlesToStorage: false,
+      isPublicSpace: libraryType !== 'Standard' && input.isPublicSpace === true,
     }
   }
   if (folders.length === 0) throw new Error('媒体库至少需要一个来源文件夹。')
@@ -683,6 +714,7 @@ function normalizeLibraryInput(input: LibraryInput): LibraryInput {
     autoImportLocalSidecar: !networkStorage && libraryType !== 'Imported' && input.autoImportLocalSidecar === true,
     archiveActorFolderEnabled: !networkStorage && libraryType === 'Standard' && input.storageLayoutMode === 'per_movie_folder' && input.archiveActorFolderEnabled === true,
     moveExternalSubtitlesToStorage: !networkStorage && libraryType !== 'Imported' && input.moveExternalSubtitlesToStorage === true,
+    isPublicSpace: libraryType !== 'Standard' && input.isPublicSpace === true,
   }
 }
 
@@ -773,6 +805,11 @@ function LibraryEditor({ editor, editorError, busy, fnosManaged, existingMovieCo
       subtitle: networkStorage
         ? '无番号影片目录合集 · 合集卡片浏览 · 主播/主题/AI短剧、剧集 · 详情页可按需截图 · 不同步'
         : '无番号影片目录合集 · 合集卡片浏览 · 主播/主题/AI短剧、剧集 · 仅自动截图 · 不同步',
+    },
+    {
+      value: 'MovieTmdb',
+      title: '院线电影库（配合隐私模式使用）',
+      subtitle: '普通院线电影 · 免配置直连豆瓣、Apple iTunes 同步· 与番号库彻底隔离 · 可设为隐私模式公开库。',
     },
   ]
   const [layoutPreviewAnchor, setLayoutPreviewAnchor] = useState<HTMLElement | null>(null)
@@ -1013,7 +1050,10 @@ function LibraryEditor({ editor, editorError, busy, fnosManaged, existingMovieCo
                 key={option.value}
                 role="radio"
                 aria-checked={selected}
-                onClick={() => updateEditor({ libraryType: option.value })}
+                onClick={() => updateEditor({
+                  libraryType: option.value,
+                  isPublicSpace: option.value === 'MovieTmdb' ? editor.value.isPublicSpace : false,
+                })}
                 sx={theme => ({
                   display: 'flex',
                   flexDirection: 'column',
@@ -1055,6 +1095,25 @@ function LibraryEditor({ editor, editorError, busy, fnosManaged, existingMovieCo
           <Alert severity="info">
             仅只读扫描原目录，原影片不复制、不移动，绝不修改、重命名或删除原目录任何文件；不自动联网同步，匹配到的 .nfo（完整保留手工编辑内容）与海报/背景图/剧照会复制到本软件受控存储目录用于浏览与管理。
           </Alert>
+        )}
+        {editor.value.libraryType === 'MovieTmdb' && (
+          <Box data-guide-target="lib-editor-public-space" sx={{ p: 1.5, borderRadius: 2, border: 1, borderColor: editor.value.isPublicSpace ? 'info.main' : 'divider', bgcolor: theme => editor.value.isPublicSpace ? alpha(theme.palette.info.main, 0.06) : 'transparent' }}>
+            <FormControlLabel
+              sx={{ m: 0 }}
+              control={
+                <Switch
+                  size="small"
+                  color="info"
+                  checked={editor.value.isPublicSpace === true}
+                  onChange={(_, checked) => updateEditor({ isPublicSpace: checked })}
+                />
+              }
+              label={<Typography variant="body2" sx={{ fontWeight: 700 }}>公开库</Typography>}
+            />
+            <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.45, lineHeight: 1.5 }}>
+              未开启时界面展示内置 60 部伪装虚拟电影卡片；开启后去除伪装界面直接展示所选院线电影库（仅未解锁可见，不混入私密库）。
+            </Typography>
+          </Box>
         )}
         {!networkStorage && editor.value.libraryType === 'Standard' && (
           <Box data-guide-target="lib-editor-archive" sx={{ p: 1.5, borderRadius: 2, border: 1, borderColor: 'divider' }}>
@@ -1202,7 +1261,7 @@ function LibraryEditor({ editor, editorError, busy, fnosManaged, existingMovieCo
             )}
           </Box>
         )}
-        {!networkStorage && editor.value.libraryType === 'Standard' && (
+        {!networkStorage && (editor.value.libraryType === 'Standard' || editor.value.libraryType === 'MovieTmdb') && (
           <Box data-guide-target="lib-editor-sidecar" sx={{ p: 1.5, borderRadius: 2, border: 1, borderColor: 'divider' }}>
             <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'minmax(0, 1fr) minmax(0, 1fr)' }, gap: 1.5, alignItems: 'start' }}>
               <Box sx={{ minWidth: 0 }}>

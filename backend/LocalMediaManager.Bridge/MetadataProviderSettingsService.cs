@@ -89,11 +89,13 @@ public sealed record MetadataProviderContext(MetaTubeSettingsDto MetaTube, JavBu
     public int TimeoutSeconds(string provider) =>
         provider.Equals("JavBus", StringComparison.OrdinalIgnoreCase) ? JavBus.TimeoutSeconds
         : provider.Equals("Amane", StringComparison.OrdinalIgnoreCase) ? Amane.TimeoutSeconds
+        : provider.Equals("Douban", StringComparison.OrdinalIgnoreCase) || provider.Equals("iTunes", StringComparison.OrdinalIgnoreCase) ? 20
         : MetaTube.TimeoutSeconds;
 
     public bool DownloadImages(string provider) =>
         provider.Equals("JavBus", StringComparison.OrdinalIgnoreCase) ? JavBus.DownloadImages
         : provider.Equals("Amane", StringComparison.OrdinalIgnoreCase) ? Amane.DownloadImages
+        : provider.Equals("Douban", StringComparison.OrdinalIgnoreCase) || provider.Equals("iTunes", StringComparison.OrdinalIgnoreCase) ? true
         : MetaTube.DownloadImages;
 }
 

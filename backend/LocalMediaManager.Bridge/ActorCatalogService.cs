@@ -1266,6 +1266,16 @@ public sealed class ActorCatalogService(
         return IsShortKanaNoProfileBucketName(name);
     }
 
+    private static string BuildExcludeCinemaAndPublicActorsSql(bool hasSource, bool hasIsPublicSpace)
+    {
+        string clause = string.Empty;
+        if (hasSource)
+            clause += " AND LOWER(COALESCE(a.Source,'')) NOT IN ('douban','itunes','tmdb')";
+        if (hasIsPublicSpace)
+            clause += " AND NOT (EXISTS(SELECT 1 FROM MovieActors pma JOIN MediaFiles pmf ON pmf.MovieId=pma.MovieId JOIN Libraries pl ON pl.Id=pmf.LibraryId WHERE pma.ActorId=a.Id AND pmf.MediaType='Video' AND COALESCE(pl.IsPublicSpace,0)=1) AND NOT EXISTS(SELECT 1 FROM MovieActors pma2 JOIN MediaFiles pmf2 ON pmf2.MovieId=pma2.MovieId LEFT JOIN Libraries pl2 ON pl2.Id=pmf2.LibraryId WHERE pma2.ActorId=a.Id AND pmf2.MediaType='Video' AND COALESCE(pl2.IsPublicSpace,0)=0))";
+        return clause;
+    }
+
     public async Task<EmptyActorCleanPreviewDto> PreviewEmptyActorsCleanAsync(
         bool includeCustom = false,
         bool includeUserEdited = false,
@@ -1307,6 +1317,8 @@ public sealed class ActorCatalogService(
         int protectedSkippedCount = 0;
         var eligibleIds = new List<long>();
 
+        bool hasIsPublicSpace = await ColumnExistsAsync(connection, "Libraries", "IsPublicSpace");
+        string notCinemaOrPublicSql = BuildExcludeCinemaAndPublicActorsSql(hasSource, hasIsPublicSpace);
         await using (var cmd = connection.CreateCommand()) {
             cmd.CommandText = $"""
                 SELECT a.Id, a.Name, {sourceExpr}, a.Alias, {jsonExpr}, {avatarExpr}, COALESCE(a.CreatedAt,''), {favExpr},
@@ -1314,7 +1326,7 @@ public sealed class ActorCatalogService(
                        (SELECT COUNT(*) FROM MovieActors ma JOIN Movies m ON m.Id = ma.MovieId WHERE ma.ActorId = a.Id) AS MovieCnt,
                        a.BirthDate, a.Description, a.HeightCm, a.Cup
                   FROM Actors a
-                 WHERE a.Id > 0
+                 WHERE a.Id > 0 {notCinemaOrPublicSql}
                  ORDER BY a.Id DESC
                 """;
             await using var r = await cmd.ExecuteReaderAsync(token);
@@ -1813,12 +1825,15 @@ public sealed class ActorCatalogService(
         int autoAvatarCount = 0;
         var items = new List<PollutedActorItemDto>();
 
+        bool hasSourceForPollution = await ColumnExistsAsync(connection, "Actors", "Source");
+        bool hasPublicForPollution = await ColumnExistsAsync(connection, "Libraries", "IsPublicSpace");
+        string excludeForPollution = BuildExcludeCinemaAndPublicActorsSql(hasSourceForPollution, hasPublicForPollution);
         await using (var cmd = connection.CreateCommand()) {
             cmd.CommandText = $"""
                 SELECT a.Id, a.Name, a.Alias, a.BirthDate, {debutExpr}, a.Description, {jsonExpr}, {autoAvatarExpr},
                        (SELECT COUNT(*) FROM MovieActors ma JOIN Movies m ON m.Id = ma.MovieId WHERE ma.ActorId = a.Id) AS MovieCnt
                   FROM Actors a
-                 WHERE a.Id > 0
+                 WHERE a.Id > 0 {excludeForPollution}
                  ORDER BY a.Id DESC
                 """;
             await using var r = await cmd.ExecuteReaderAsync(token);
@@ -2641,6 +2656,9 @@ public sealed class ActorCatalogService(
         string genderExpr = hasGender ? "a.Gender" : "NULL";
         string prefix = string.IsNullOrWhiteSpace(bridgeUrl) ? string.Empty : bridgeUrl.TrimEnd('/');
         var actors = new List<DuplicateActorNode>();
+        bool hasSourceForDup = await ColumnExistsAsync(connection, "Actors", "Source");
+        bool hasPublicForDup = await ColumnExistsAsync(connection, "Libraries", "IsPublicSpace");
+        string excludeForDup = BuildExcludeCinemaAndPublicActorsSql(hasSourceForDup, hasPublicForDup);
         await using (var cmd = connection.CreateCommand()) {
             cmd.CommandText = $"""
                 SELECT a.Id, a.Name, COALESCE(a.Alias,''), COALESCE(a.CategoryId,0),
@@ -2649,7 +2667,7 @@ public sealed class ActorCatalogService(
                   FROM Actors a
                   LEFT JOIN MovieActors ma ON ma.ActorId=a.Id
                   LEFT JOIN Movies m ON m.Id=ma.MovieId
-                 WHERE a.Id>0
+                 WHERE a.Id>0 {excludeForDup}
                  GROUP BY a.Id, a.Name, a.Alias, a.CategoryId
                  ORDER BY MovieCount DESC, a.Id ASC
                 """;

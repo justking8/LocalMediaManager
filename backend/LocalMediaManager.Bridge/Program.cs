@@ -454,6 +454,10 @@ builder.Services.AddSingleton<IMetadataProvider>(serviceProvider => new Composit
     serviceProvider.GetRequiredService<IMovieNumberExtractor>(),
     serviceProvider.GetRequiredService<AdaptiveMetadataConcurrency>(),
     serviceProvider.GetRequiredService<AiMetadataService>()));
+builder.Services.AddSingleton(_ => new PublicCinemaService(databasePath));
+builder.Services.AddSingleton<DoubanMovieProvider>();
+builder.Services.AddSingleton<AppleItunesMovieProvider>();
+builder.Services.AddSingleton<CinemaMetadataService>();
 builder.Services.AddSingleton<CandidateCoverPreviewStore>();
 builder.Services.AddSingleton(serviceProvider => new MetadataSyncExecutor(
     databasePath,
@@ -478,7 +482,8 @@ builder.Services.AddSingleton(serviceProvider => new MetadataSyncExecutor(
     actorImageImporter: serviceProvider.GetRequiredService<MovieImageImporter>(),
     coverPreviews: serviceProvider.GetRequiredService<CandidateCoverPreviewStore>(),
     amaneConfigSync: serviceProvider.GetRequiredService<AmaneConfigSyncService>(),
-    ffmpegSettings: serviceProvider.GetRequiredService<FfmpegPluginSettingsService>()));
+    ffmpegSettings: serviceProvider.GetRequiredService<FfmpegPluginSettingsService>(),
+    cinemaService: serviceProvider.GetRequiredService<CinemaMetadataService>()));
 builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<MetadataSyncExecutor>());
 builder.Services.AddSingleton<MetadataSyncAutomationHandler>();
 builder.Services.AddSingleton(serviceProvider => new LibraryScanAutomationHandler(
@@ -695,6 +700,15 @@ app.Use(async (context, next) => {
         || path.Equals("/manifest.webmanifest", StringComparison.OrdinalIgnoreCase)
         || (!path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) && !Path.HasExtension(path));
     bool frontendBundle = spaShell;
+    if (path.StartsWith("/api/public-cinema/", StringComparison.OrdinalIgnoreCase)) {
+        if (!accessLock.IsPublicCinemaAllowed(context)) {
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            await context.Response.WriteAsJsonAsync(new { code = "ACCESS_LOCKED", message = "访问密码锁已开启，请先解锁。" });
+            return;
+        }
+        await next();
+        return;
+    }
     if (publicLockPath || corsPreflight || validTicketRequest || frontendBundle) {
         await next();
         return;
@@ -743,6 +757,9 @@ app.Use(async (context, next) => {
     bool isImageFetch = context.Request.Path.StartsWithSegments("/api/images")
         || context.Request.Path.StartsWithSegments("/api/image-assets")
         || context.Request.Path.StartsWithSegments("/api/covers")
+        || context.Request.Path.StartsWithSegments("/api/public-cinema/images")
+        || context.Request.Path.StartsWithSegments("/api/public-cinema/image-assets")
+        || context.Request.Path.StartsWithSegments("/api/public-cinema/actors")
         || (context.Request.Path.StartsWithSegments("/api/actors") && path.EndsWith("/image", StringComparison.OrdinalIgnoreCase));
     bool isBackgroundFriendlyPoll = (HttpMethods.IsGet(context.Request.Method) && (
             context.Request.Path.Equals("/api/tasks", StringComparison.OrdinalIgnoreCase)
@@ -994,8 +1011,12 @@ app.Use(async (context, next) => {
     }
 });
 
-app.MapGet("/api/access-lock/status", (HttpContext context, AccessLockService service) =>
-    Results.Ok(service.Status(context)));
+app.MapGet("/api/access-lock/status", async (HttpContext context, AccessLockService service, PublicCinemaService publicCinema, CancellationToken token) => {
+    AccessLockStatusDto status = service.Status(context);
+    bool hasPublicCinema = (status.CamouflageEnabled || !status.Locked)
+        && await publicCinema.HasEnabledPublicLibraryAsync(token);
+    return Results.Ok(status with { HasPublicCinemaLibrary = hasPublicCinema });
+});
 app.MapPost("/api/access-lock/unlock", (AccessLockUnlockCommand command, HttpContext context, AccessLockService service) => {
     AccessLockResultDto result = service.Unlock(command, context);
     return result.Success ? Results.Ok(result) : Results.Json(result, statusCode: result.RetryAfterSeconds > 0 ? StatusCodes.Status429TooManyRequests : StatusCodes.Status401Unauthorized);
@@ -1025,6 +1046,137 @@ app.MapPost("/api/access-lock/camouflage", (AccessLockCamouflageCommand command,
     return result.Success ? Results.Ok(result) : Results.Json(result, statusCode: StatusCodes.Status400BadRequest);
 });
 app.MapPost("/api/access-lock/lock", (HttpContext context, AccessLockService service) => Results.Ok(service.Lock(context)));
+
+// Strictly isolated Public Cinema Space read + playback API surface.
+// Allowed only when unlocked OR when CamouflageEnabled is active; every handler
+// independently enforces Libraries.IsEnabled = 1 AND Libraries.IsPublicSpace = 1.
+app.MapGet("/api/public-cinema/overview", async (PublicCinemaService publicCinema, CancellationToken token) =>
+    Results.Ok(await publicCinema.GetOverviewAsync(token)));
+
+app.MapGet("/api/public-cinema/movies", async (string? query, string? genre, long? actorId, long? libraryId,
+    string? resolution, string? sort, int? page, int? pageSize, PublicCinemaService publicCinema, CancellationToken token) =>
+    Results.Ok(await publicCinema.ListMoviesAsync(query, genre, actorId, libraryId, resolution, sort, page ?? 1, pageSize ?? 24, token)));
+
+app.MapGet("/api/public-cinema/movies/{movieId:long}", async (long movieId, PublicCinemaService publicCinema, CancellationToken token) => {
+    PublicCinemaMovieDetailDto? detail = await publicCinema.GetMovieDetailAsync(movieId, token);
+    return detail is null ? Results.NotFound(new { code = "NOT_FOUND", message = "影片不存在。" }) : Results.Ok(detail);
+});
+
+app.MapGet("/api/public-cinema/actors", async (string? query, PublicCinemaService publicCinema, CancellationToken token) =>
+    Results.Ok(await publicCinema.ListActorsAsync(query, token)));
+
+app.MapGet("/api/public-cinema/genres", async (PublicCinemaService publicCinema, CancellationToken token) =>
+    Results.Ok(await publicCinema.ListGenresAsync(token)));
+
+app.MapGet("/api/public-cinema/images/{movieId:long}/primary", async (long movieId, string? variant, string? source,
+    HttpContext context, PublicCinemaService publicCinema, ImageAssetService images, CancellationToken token) => {
+    if (!await publicCinema.IsPublicMovieAsync(movieId, token)) return Results.NotFound();
+    ImageAssetContent? content = await images.ResolveMovieAsync(movieId, variant ?? "original", source, token);
+    return content is null ? Results.NotFound() : CachedImageResult(context, content, longCache: false, accessLockEnabled: true);
+});
+
+app.MapGet("/api/public-cinema/image-assets/{imageId:long}/content", async (long imageId, string? variant,
+    HttpContext context, PublicCinemaService publicCinema, ImageAssetService images, CancellationToken token) => {
+    if (!await publicCinema.IsPublicImageAssetAsync(imageId, token)) return Results.NotFound();
+    ImageAssetContent? content = await images.ResolveAssetAsync(imageId, variant, token);
+    return content is null ? Results.NotFound() : CachedImageResult(context, content, longCache: false, accessLockEnabled: true);
+});
+
+app.MapGet("/api/public-cinema/actors/{actorId:long}/image", async (long actorId, string? variant,
+    HttpContext context, PublicCinemaService publicCinema, ImageAssetService images, CancellationToken token) => {
+    if (!await publicCinema.IsPublicActorAsync(actorId, token)) return Results.NotFound();
+    ImageAssetContent? content = await images.ResolveActorAsync(actorId, variant, token);
+    return content is null ? Results.NotFound() : CachedImageResult(context, content, longCache: false, accessLockEnabled: true);
+});
+
+app.MapGet("/api/public-cinema/movies/{movieId:long}/stream-ticket", async (long movieId, long? mediaFileId,
+    HttpContext context, PublicCinemaService publicCinema, ResourceAccessTicketService tickets,
+    AdaptivePlaybackHlsService adaptiveHls, VideoSubtitleService subtitles,
+    PlaybackSettingsService playbackSettings, CancellationToken token) => {
+    PublicCinemaPlayableFile? file = await publicCinema.ResolvePlayablePublicFileAsync(movieId, mediaFileId, token);
+    if (file is null)
+        return Results.NotFound(new { code = "NOT_FOUND", message = "未找到可播放的公开影片。" });
+
+    PublicCinemaPlaybackPrefsDto publicPrefs = new();
+    try {
+        PlaybackSettingsDto ps = await playbackSettings.ReadAsync(token);
+        publicPrefs = new(
+            ps.SeekForwardSeconds,
+            ps.SeekBackwardSeconds,
+            ps.DefaultMuted,
+            ps.RememberVolume,
+            ps.Volume,
+            ps.PlaybackRate,
+            ps.RememberProgress,
+            ps.SubtitleFontSize,
+            ps.DefaultMode);
+    } catch { }
+
+    ResourceAccessTicket streamTicket = tickets.Issue(file.MediaFileId);
+    string escapedTicket = Uri.EscapeDataString(streamTicket.Token);
+    var subtitleTracks = new List<PublicCinemaSubtitleTrackDto>();
+    try {
+        VideoSubtitleListDto subList = await subtitles.ListAsync(movieId, file.MediaFileId, token);
+        if (subList.Items.Count > 0) {
+            ResourceAccessTicket subTicket = tickets.Issue(movieId, "subtitle", TimeSpan.FromMinutes(30), "subtitle");
+            string escapedSubTicket = Uri.EscapeDataString(subTicket.Token);
+            foreach (VideoSubtitleTrackDto track in subList.Items) {
+                subtitleTracks.Add(new(
+                    track.Index,
+                    track.Label,
+                    track.Language,
+                    track.Format,
+                    $"/api/videos/{movieId}/subtitles/{track.Index}/content?mediaFileId={file.MediaFileId}&ticket={escapedSubTicket}"));
+            }
+        }
+    } catch { }
+
+    if (file.IsRemoteCloud) {
+        return Results.Ok(new PublicCinemaStreamTicketDto(
+            streamTicket.Token,
+            streamTicket.ExpiresAt,
+            $"/api/media/{file.MediaFileId}/stream?ticket={escapedTicket}",
+            "direct",
+            null,
+            null,
+            0,
+            null,
+            file.ResolutionHeight > 0 ? file.ResolutionHeight : null,
+            true,
+            file.MediaFileId,
+            subtitleTracks,
+            publicPrefs));
+    }
+
+    if (string.IsNullOrWhiteSpace(file.FilePath) || !File.Exists(file.FilePath) || !IsVideoFile(file.FilePath))
+        return Results.NotFound(new { code = "LOCAL_FILE_MISSING", message = "影片文件当前不可访问，请检查存储目录连接。" });
+
+    tickets.SetStreamFile(streamTicket.Token, file.MediaFileId, file.FilePath, VideoContentType(file.FilePath));
+    PlaybackPlanDto plan = new("direct", 0, null, false, true);
+    try { plan = await adaptiveHls.ProbePlaybackPlanAsync(file.FilePath, token, context.Request.Headers.UserAgent.ToString()); } catch { }
+    int resolvedHeight = file.ResolutionHeight > 0 ? file.ResolutionHeight : (plan.VideoHeight ?? 0);
+    string hlsBase = $"/api/videos/{movieId}/media-files/{file.MediaFileId}/stream/hls/index.m3u8";
+    string streamBase = BuildStreamEndpointPath($"/api/videos/{movieId}/media-files/{file.MediaFileId}/stream", file.FilePath);
+    return Results.Ok(new PublicCinemaStreamTicketDto(
+        streamTicket.Token,
+        streamTicket.ExpiresAt,
+        $"{streamBase}?ticket={escapedTicket}",
+        plan.Mode,
+        plan.Mode is not ("direct" or "direct-stream") ? $"{hlsBase}?ticket={escapedTicket}" : null,
+        $"{hlsBase}?ticket={escapedTicket}&mode=transcode",
+        plan.DurationSeconds,
+        plan.RepairReason,
+        resolvedHeight > 0 ? resolvedHeight : null,
+        false,
+        file.MediaFileId,
+        subtitleTracks,
+        publicPrefs));
+});
+
+app.MapPost("/api/public-cinema/hls/stop", (PlaybackHlsStopCommand? command, AdaptivePlaybackHlsService adaptiveHls, CompatVideoStreamService compatStream) => {
+    int stopped = adaptiveHls.StopSessions(command?.Ticket) + compatStream.StopSessions(command?.Ticket);
+    return Results.Ok(new { stopped });
+});
 app.MapGet("/api/settings/direct-web", (DirectWebAccessService service) => Results.Ok(service.Status()));
 app.MapPut("/api/settings/direct-web", (DirectWebAccessUpdateCommand command, DirectWebAccessService service) =>
     Results.Ok(service.SetEnabled(command.Enabled)));
@@ -1459,6 +1611,11 @@ app.MapPost("/api/libraries", async (LibraryCommand command, LibraryWorkflowServ
     Results.Ok(await service.CreateLibraryAsync(command)));
 app.MapPut("/api/libraries/{libraryId:long}", async (long libraryId, LibraryCommand command, LibraryWorkflowService service) =>
     Results.Ok(await service.UpdateLibraryAsync(libraryId, command)));
+app.MapPut("/api/libraries/{libraryId:long}/public-space", async (long libraryId, LibraryPublicSpaceCommand command, LibraryWorkflowService service, DashboardSnapshotService dashboards, CancellationToken token) => {
+    LibraryMutationResult result = await service.SetLibraryPublicSpaceAsync(libraryId, command.IsPublicSpace, token);
+    dashboards.Invalidate();
+    return Results.Ok(result);
+});
 app.MapGet("/api/libraries/{libraryId:long}/delete-preview", async (long libraryId, LibraryWorkflowService service) =>
     Results.Ok(await service.PreviewDeleteLibraryAsync(libraryId)));
 app.MapPost("/api/libraries/{libraryId:long}/delete", async (long libraryId, LibraryDeleteCommand command, LibraryWorkflowService service) =>
@@ -1780,12 +1937,20 @@ app.MapPost("/api/extension/token/reset", async (ExtensionIntegrationService ser
     Results.Ok(await service.ResetTokenAsync(token)));
 app.MapPut("/api/extension/enabled", async (ExtensionToggleCommand command, ExtensionIntegrationService service, CancellationToken token) =>
     Results.Ok(await service.SetEnabledAsync(command?.Enabled ?? true, token)));
-app.MapGet("/api/extension/ping", async (HttpContext context, AccessLockService accessLock, ExtensionIntegrationService service, CancellationToken token) =>
-    Results.Ok(await service.ReadPingAsync(
+app.MapGet("/api/extension/ping", async (HttpContext context, AccessLockService accessLock, ExtensionIntegrationService service, PublicCinemaService publicCinema, CancellationToken token) => {
+    bool camouflageActive = accessLock.IsExtensionCamouflageActive(context);
+    long? publicCount = null;
+    if (camouflageActive && await publicCinema.HasEnabledPublicLibraryAsync(token)) {
+        long count = await publicCinema.CountPublicMoviesAsync(token);
+        if (count > 0) publicCount = count;
+    }
+    return Results.Ok(await service.ReadPingAsync(
         ProductVersion.Current,
         devBuildTag ?? "",
         token,
-        camouflageActive: accessLock.IsExtensionCamouflageActive(context))));
+        camouflageActive: camouflageActive,
+        publicCinemaMovieCount: publicCount));
+});
 app.MapPost("/api/extension/sync-site-cookie", async (ExtensionSyncSiteCookieCommand command, ExtensionIntegrationService service, CancellationToken token) => {
     try { return Results.Ok(await service.SyncSiteCookieAsync(command, token)); }
     catch (ArgumentException error) { return Results.BadRequest(new { message = error.Message }); }
@@ -2127,9 +2292,11 @@ app.MapGet("/api/videos/cards", async (string? ids) => {
 });
 
 app.MapGet("/api/videos/{movieId:long}", async (long movieId, IMovieNumberExtractor extractor) => {
-    if (!File.Exists(databasePath)) return Results.NotFound();
+    if (!File.Exists(databasePath)) return Results.NotFound(new { code = "DATABASE_UNAVAILABLE", message = "找不到数据库。" });
     MovieDetailDto? detail = await ProductReader.ReadMovieAsync(databasePath, bridgeUrl, movieId, extractor);
-    return detail is null ? Results.NotFound() : Results.Ok(detail);
+    return detail is null
+        ? Results.NotFound(new { code = "MOVIE_NOT_FOUND", message = "影片不存在或已被删除。" })
+        : Results.Ok(detail);
 });
 app.MapPost("/api/videos/{movieId:long}/probe-media-files", async (long movieId, ImageGenerationTaskService generator, CancellationToken token) => {
     if (!File.Exists(databasePath)) return Results.NotFound();
@@ -2852,8 +3019,8 @@ app.MapDelete("/api/videos/{movieId:long}/subtitles/{fileName}", async (long mov
     return Results.Ok(updated);
 });
 
-app.MapGet("/api/videos/{movieId:long}/subtitles/search", async (long movieId, SubtitleCatSyncService subtitleSync, CancellationToken token) =>
-    Results.Ok(await subtitleSync.SearchMovieSubtitlesAsync(movieId, token)));
+app.MapGet("/api/videos/{movieId:long}/subtitles/search", async (long movieId, string? query, SubtitleCatSyncService subtitleSync, CancellationToken token) =>
+    Results.Ok(await subtitleSync.SearchMovieSubtitlesAsync(movieId, token, query)));
 
 app.MapPost("/api/videos/{movieId:long}/subtitles/download", async (long movieId, SubtitleDownloadCommand command, SubtitleCatSyncService subtitleSync, CancellationToken token) =>
     Results.Ok(await subtitleSync.DownloadCandidateAsync(movieId, command, token)));

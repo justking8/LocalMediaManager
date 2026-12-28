@@ -44,6 +44,7 @@
   ],
   "comparisonAliasRules": [
     { "id": "LuxuProviderAlias", "pattern": "(?i)^259(?<code>LUXU-\\d{3,6})$", "replacement": "${code}" },
-    { "id": "DtslProviderAlias", "pattern": "(?i)^224(?<code>DTSL-\\d{2,12})$", "replacement": "${code}" }
+    { "id": "DtslProviderAlias", "pattern": "(?i)^224(?<code>DTSL-\\d{2,12})$", "replacement": "${code}" },
+    { "id": "ThreeDsvrProviderAlias", "pattern": "(?i)^3(?<code>DSVR-\\d{2,12})$", "replacement": "${code}" }
   ]
 }

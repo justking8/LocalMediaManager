@@ -28,6 +28,10 @@ public sealed record ProviderMetadata(
     IReadOnlyList<MetadataImage>? FallbackImages = null)
 {
     public bool CacheHit { get; init; }
+    public int? TmdbId { get; init; }
+    public string? TmdbMediaType { get; init; }
+    public IReadOnlyDictionary<string, int>? ActorTmdbIds { get; init; }
+    public IReadOnlyDictionary<string, int>? ActorGenders { get; init; }
 }
 
 internal static class MetadataRatingNormalizer
@@ -44,6 +48,7 @@ internal static class MetadataRatingNormalizer
         string lower = siteOrUrl.Trim().ToLowerInvariant();
         if (lower.Contains("javlibrary", StringComparison.Ordinal)
             || lower.Contains("imdb", StringComparison.Ordinal)
+            || lower.Contains("douban", StringComparison.Ordinal)
             || lower.Contains("tmdb", StringComparison.Ordinal))
             return false;
         return FivePointSites.Any(token => lower.Contains(token, StringComparison.Ordinal));
@@ -2100,6 +2105,8 @@ internal static class JavBusCode
     {
         string a = Normalize(left);
         string b = Normalize(right);
+        a = MovieNumberFallback.StripKnownCrossSiteAliasPrefix(a) ?? a;
+        b = MovieNumberFallback.StripKnownCrossSiteAliasPrefix(b) ?? b;
         if (CompareUncensoredDateCodes(a, b) is bool uncensoredMatch)
             return uncensoredMatch;
         if (Comparable(a).Equals(Comparable(b), StringComparison.OrdinalIgnoreCase)) return true;

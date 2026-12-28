@@ -46,7 +46,8 @@ public sealed record CodeCheckItemDto(
     bool IsUncensored = false,
     bool Is4k = false,
     string? MosaicEdition = null,
-    string? ResolutionLabel = null);
+    string? ResolutionLabel = null,
+    IReadOnlyList<string>? LibraryNames = null);
 
 public sealed record CodeCheckResponseDto(
     IReadOnlyList<CodeCheckItemDto> Items,
@@ -545,6 +546,8 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
         var resolutionRankByMovie = new Dictionary<long, (int Rank, string Label)>();
         var movieCodesById = new Dictionary<long, string>();
         var movieGenresById = new Dictionary<long, string[]>();
+        var libraryNamesByMovie = new Dictionary<long, List<string>>();
+        var actorsByMovie = new Dictionary<long, List<string>>();
         foreach (KeyValuePair<string, (long Id, double? Rating, string Title)> kv in ownedByNorm)
             movieCodesById.TryAdd(kv.Value.Id, kv.Key);
         foreach (KeyValuePair<string, (long Id, double? Rating, string Title, string Norm)> kv in ownedByCompact)
@@ -622,17 +625,43 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
                     }
                 }
             }
+            if (await SqlitePriority.TableExistsAsync(conn, "MovieActors", token)
+                && await SqlitePriority.TableExistsAsync(conn, "Actors", token)) {
+                await using SqliteCommand aq = conn.CreateCommand();
+                aq.CommandText = """
+                    SELECT ma.MovieId, COALESCE(a.Name, '')
+                      FROM MovieActors ma
+                      JOIN Actors a ON a.Id = ma.ActorId
+                     WHERE ma.MovieId IN (SELECT value FROM json_each($ids))
+                     ORDER BY ma.MovieId, ma.SortOrder, ma.ActorId
+                    """;
+                aq.Parameters.AddWithValueSafe("$ids", idsJson);
+                await using SqliteDataReader ar = await aq.ExecuteReaderAsync(token);
+                while (await ar.ReadAsync(token)) {
+                    long mid = ar.GetInt64(0);
+                    string actorName = ar.IsDBNull(1) ? "" : ar.GetString(1).Trim();
+                    if (actorName.Length == 0) continue;
+                    if (!actorsByMovie.TryGetValue(mid, out var actorList)) actorsByMovie[mid] = actorList = [];
+                    if (!actorList.Contains(actorName, StringComparer.OrdinalIgnoreCase))
+                        actorList.Add(actorName);
+                }
+            }
             if (await SqlitePriority.TableExistsAsync(conn, "MediaFiles", token)) {
                 bool hasWidthCol = await SqlitePriority.ColumnExistsAsync(conn, "MediaFiles", "ResolutionWidth", token);
                 bool hasFilePathCol = await SqlitePriority.ColumnExistsAsync(conn, "MediaFiles", "FilePath", token);
-                string widthExpr = hasWidthCol ? "COALESCE(ResolutionWidth, 0)" : "0";
-                string pathExpr = hasFilePathCol ? "COALESCE(FilePath, '')" : "''";
+                bool hasLibrariesTable = await SqlitePriority.TableExistsAsync(conn, "Libraries", token);
+                string widthExpr = hasWidthCol ? "COALESCE(mf.ResolutionWidth, 0)" : "0";
+                string pathExpr = hasFilePathCol ? "COALESCE(mf.FilePath, '')" : "''";
+                string libJoin = hasLibrariesTable ? "LEFT JOIN Libraries l ON l.Id = mf.LibraryId" : "";
+                string libNameExpr = hasLibrariesTable ? "COALESCE(l.Name, '')" : "''";
                 await using SqliteCommand fq = conn.CreateCommand();
                 fq.CommandText = $"""
-                    SELECT MovieId, MediaType, COALESCE(FileName,''), {pathExpr}, {widthExpr}, COALESCE(ResolutionHeight, 0)
-                      FROM MediaFiles
-                     WHERE MovieId IN (SELECT value FROM json_each($ids))
-                       AND COALESCE(ExistsState,'') <> 'Missing'
+                    SELECT mf.MovieId, mf.MediaType, COALESCE(mf.FileName,''), {pathExpr}, {widthExpr}, COALESCE(mf.ResolutionHeight, 0), {libNameExpr}
+                      FROM MediaFiles mf
+                      {libJoin}
+                     WHERE mf.MovieId IN (SELECT value FROM json_each($ids))
+                       AND COALESCE(mf.ExistsState,'') <> 'Missing'
+                     ORDER BY COALESCE(mf.IsPrimary, 0) DESC, mf.Id ASC
                     """;
                 fq.Parameters.AddWithValueSafe("$ids", idsJson);
                 await using SqliteDataReader fr = await fq.ExecuteReaderAsync(token);
@@ -643,11 +672,17 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
                     string filePath = fr.IsDBNull(3) ? "" : fr.GetString(3);
                     int width = fr.IsDBNull(4) ? 0 : fr.GetInt32(4);
                     int height = fr.IsDBNull(5) ? 0 : fr.GetInt32(5);
+                    string libName = fr.IsDBNull(6) ? "" : fr.GetString(6).Trim();
                     if (mediaType.Equals("Subtitle", StringComparison.OrdinalIgnoreCase)) {
                         subMovies.Add(mid);
                         continue;
                     }
                     if (!mediaType.Equals("Video", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (libName.Length > 0) {
+                        if (!libraryNamesByMovie.TryGetValue(mid, out var libList)) libraryNamesByMovie[mid] = libList = [];
+                        if (!libList.Contains(libName, StringComparer.OrdinalIgnoreCase))
+                            libList.Add(libName);
+                    }
 
                     string? parentDir = null;
                     if (!string.IsNullOrWhiteSpace(filePath)) {
@@ -687,6 +722,21 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
         string? ResolveResolutionLabel(long movieId) =>
             resolutionRankByMovie.TryGetValue(movieId, out var r) ? r.Label : null;
 
+        string? ResolveActors(long movieId) =>
+            actorsByMovie.TryGetValue(movieId, out var actorList) && actorList.Count > 0
+                ? string.Join("、", actorList)
+                : null;
+
+        string? ResolveLibraryName(long movieId) =>
+            libraryNamesByMovie.TryGetValue(movieId, out var libList) && libList.Count > 0
+                ? libList[0]
+                : null;
+
+        IReadOnlyList<string>? ResolveLibraryNames(long movieId) =>
+            libraryNamesByMovie.TryGetValue(movieId, out var libList) && libList.Count > 0
+                ? libList.ToArray()
+                : null;
+
         // 2. Load matching deleted history records
         var deletedByNorm = new Dictionary<string, DeletedMovieHistoryItemDto>(StringComparer.OrdinalIgnoreCase);
         var deletedByCompact = new Dictionary<string, DeletedMovieHistoryItemDto>(StringComparer.OrdinalIgnoreCase);
@@ -722,11 +772,14 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
                 string mosaic = ResolveMosaicEdition(ownedExact.Id);
                 string? resLabel = ResolveResolutionLabel(ownedExact.Id);
                 results.Add(new(raw, norm, "owned", MovieId: ownedExact.Id, Rating: ownedExact.Rating, Title: ownedExact.Title,
+                    Actors: ResolveActors(ownedExact.Id),
+                    LibraryName: ResolveLibraryName(ownedExact.Id),
                     HasSubtitle: subMovies.Contains(ownedExact.Id),
                     IsUncensored: mosaic == "无码",
                     Is4k: resLabel == "4K" || fourKMovies.Contains(ownedExact.Id),
                     MosaicEdition: mosaic,
-                    ResolutionLabel: resLabel));
+                    ResolutionLabel: resLabel,
+                    LibraryNames: ResolveLibraryNames(ownedExact.Id)));
                 continue;
             }
             if (!strictUncensored && ownedByCompact.TryGetValue(compact, out var ownedFuzzy)) {
@@ -734,21 +787,26 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
                 string mosaic = ResolveMosaicEdition(ownedFuzzy.Id);
                 string? resLabel = ResolveResolutionLabel(ownedFuzzy.Id);
                 results.Add(new(raw, norm, "owned", MovieId: ownedFuzzy.Id, Rating: ownedFuzzy.Rating, Title: ownedFuzzy.Title,
+                    Actors: ResolveActors(ownedFuzzy.Id),
+                    LibraryName: ResolveLibraryName(ownedFuzzy.Id),
                     HasSubtitle: subMovies.Contains(ownedFuzzy.Id),
                     IsUncensored: mosaic == "无码",
                     Is4k: resLabel == "4K" || fourKMovies.Contains(ownedFuzzy.Id),
                     MosaicEdition: mosaic,
-                    ResolutionLabel: resLabel));
+                    ResolutionLabel: resLabel,
+                    LibraryNames: ResolveLibraryNames(ownedFuzzy.Id)));
                 continue;
             }
             if (deletedByNorm.TryGetValue(norm, out var delExact)) {
                 deletedCount++;
-                results.Add(new(raw, norm, "deleted", Title: delExact.Title, Actors: delExact.Actors, DeletedAt: delExact.DeletedAt, LastRating: delExact.LastRating, Reason: delExact.Reason, LibraryName: delExact.LibraryName));
+                results.Add(new(raw, norm, "deleted", Title: delExact.Title, Actors: delExact.Actors, DeletedAt: delExact.DeletedAt, LastRating: delExact.LastRating, Reason: delExact.Reason, LibraryName: delExact.LibraryName,
+                    LibraryNames: !string.IsNullOrWhiteSpace(delExact.LibraryName) ? [delExact.LibraryName] : null));
                 continue;
             }
             if (!strictUncensored && deletedByCompact.TryGetValue(compact, out var delFuzzy)) {
                 deletedCount++;
-                results.Add(new(raw, norm, "deleted", Title: delFuzzy.Title, Actors: delFuzzy.Actors, DeletedAt: delFuzzy.DeletedAt, LastRating: delFuzzy.LastRating, Reason: delFuzzy.Reason, LibraryName: delFuzzy.LibraryName));
+                results.Add(new(raw, norm, "deleted", Title: delFuzzy.Title, Actors: delFuzzy.Actors, DeletedAt: delFuzzy.DeletedAt, LastRating: delFuzzy.LastRating, Reason: delFuzzy.Reason, LibraryName: delFuzzy.LibraryName,
+                    LibraryNames: !string.IsNullOrWhiteSpace(delFuzzy.LibraryName) ? [delFuzzy.LibraryName] : null));
                 continue;
             }
             notOwnedCount++;

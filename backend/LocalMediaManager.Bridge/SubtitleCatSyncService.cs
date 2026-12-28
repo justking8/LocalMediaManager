@@ -178,29 +178,50 @@ public sealed class SubtitleCatSyncService(
             : new(taskId, "Cancelled", "字幕同步任务已停止。");
     }
 
-    public async Task<SubtitleSearchResultDto> SearchMovieSubtitlesAsync(long movieId, CancellationToken token)
+    public async Task<SubtitleSearchResultDto> SearchMovieSubtitlesAsync(long movieId, CancellationToken token, string? customQuery = null)
     {
-        (string code, bool isStandard) = await ReadMovieCodeAsync(movieId, token);
-        string normalized = NormalizeStandardCode(code);
+        MovieSubtitleLookupInfo info = await ReadMovieLookupInfoAsync(movieId, token);
         string lang = await ReadPreferredLanguageAsync(token);
         string langLabel = LanguageDisplayLabel(lang);
-        if (string.IsNullOrWhiteSpace(normalized)) {
-            return new(movieId, code, [], $"当前影片无有效标准番号，仅支持标准番号检索{langLabel}字幕。");
+        string trimmedCustom = (customQuery ?? string.Empty).Trim();
+
+        bool cinemaMode = info.IsCinemaMovie || (!info.IsStandard && !string.IsNullOrWhiteSpace(trimmedCustom));
+        if (!info.IsStandard && !info.IsCinemaMovie) {
+            return new(movieId, info.Code, [], "当前影片所在媒体库不支持在线字幕检索（仅标准影片库与院线电影库支持）。");
         }
-        if (!isStandard) {
-            return new(movieId, normalized, [], "当前影片不在标准库中，仅支持标准库影片检索字幕。");
+
+        string effectiveQuery;
+        bool strictCodeMatch;
+        if (info.IsCinemaMovie) {
+            effectiveQuery = !string.IsNullOrWhiteSpace(trimmedCustom)
+                ? trimmedCustom
+                : BuildCinemaSubtitleQuery(info.Title, info.OriginalTitle, info.ReleaseDate);
+            if (string.IsNullOrWhiteSpace(effectiveQuery))
+                return new(movieId, string.Empty, [], $"当前影片缺少片名，请先输入片名再搜索{langLabel}字幕。");
+            strictCodeMatch = false;
+        } else if (!string.IsNullOrWhiteSpace(trimmedCustom)) {
+            string normalizedCustom = NormalizeStandardCode(trimmedCustom);
+            effectiveQuery = !string.IsNullOrWhiteSpace(normalizedCustom) ? normalizedCustom : trimmedCustom;
+            strictCodeMatch = !string.IsNullOrWhiteSpace(normalizedCustom);
+        } else {
+            string normalized = NormalizeStandardCode(info.Code);
+            if (string.IsNullOrWhiteSpace(normalized)) {
+                return new(movieId, info.Code, [], $"当前影片无有效标准番号，仅支持标准番号检索{langLabel}字幕。");
+            }
+            effectiveQuery = normalized;
+            strictCodeMatch = true;
         }
 
         try {
-            IReadOnlyList<SubtitleSearchCandidateDto> candidates = await SearchSubtitleCatAsync(normalized, lang, token);
+            IReadOnlyList<SubtitleSearchCandidateDto> candidates = await SearchSubtitleCatAsync(effectiveQuery, lang, token, strictCodeMatch);
             string? notice = candidates.Count == 0
-                ? $"未在 SubtitleCat 找到 {normalized} 的{langLabel}字幕。"
+                ? $"未在 SubtitleCat 找到「{effectiveQuery}」的{langLabel}字幕{(cinemaMode ? "（可尝试切换英文原名或精简关键词后重新搜索）" : "")}。"
                 : null;
-            return new(movieId, normalized, candidates, notice);
+            return new(movieId, effectiveQuery, candidates, notice);
         } catch (OperationCanceledException) {
             throw;
         } catch (Exception ex) {
-            return new(movieId, normalized, [], $"检索 SubtitleCat 失败：{FormatFriendlyNetworkError(ex)}（请确认外网代理可用）");
+            return new(movieId, effectiveQuery, [], $"检索 SubtitleCat 失败：{FormatFriendlyNetworkError(ex)}（请确认外网代理可用）");
         }
     }
 
@@ -211,14 +232,17 @@ public sealed class SubtitleCatSyncService(
         if (!IsAllowedSubtitleCatUrl(command.DownloadUrl))
             throw new ArgumentException("仅允许从 SubtitleCat 官方域名下载字幕。");
 
-        (string code, _) = await ReadMovieCodeAsync(movieId, token);
-        string normalized = NormalizeStandardCode(code);
+        MovieSubtitleLookupInfo info = await ReadMovieLookupInfoAsync(movieId, token);
+        string normalized = NormalizeStandardCode(info.Code);
         string lang = await ReadPreferredLanguageAsync(token);
         byte[] content = await FetchSubtitleBytesAsync(command.DownloadUrl, token);
         if (!LooksLikeValidSubtitleContent(content))
             throw new InvalidOperationException("下载到的内容不是有效的字幕文件（可能被来源限流或文件无效）。");
 
-        string fallbackName = string.IsNullOrWhiteSpace(normalized) ? $"subtitle.{lang}.srt" : $"{normalized}.{lang}.srt";
+        string fallbackStem = !string.IsNullOrWhiteSpace(normalized)
+            ? normalized
+            : SanitizeSubtitleStem(info.Title, movieId);
+        string fallbackName = $"{fallbackStem}.{lang}.srt";
         string fileName = NormalizeDownloadFileName(command.FileName, fallbackName);
 
         await using var stream = new MemoryStream(content, writable: false);
@@ -579,21 +603,23 @@ public sealed class SubtitleCatSyncService(
 
     private sealed class RateLimitPauseException(string message) : Exception(message);
 
-    private async Task<IReadOnlyList<SubtitleSearchCandidateDto>> SearchSubtitleCatAsync(string normalizedCode, string lang, CancellationToken token)
+    private async Task<IReadOnlyList<SubtitleSearchCandidateDto>> SearchSubtitleCatAsync(string query, string lang, CancellationToken token, bool strictCodeMatch = true)
     {
         ProviderNetworkSettingsDto network = await ResolveNetworkAsync(token);
-        string searchUrl = $"{SubtitleCatOrigin}/index.php?search={Uri.EscapeDataString(normalizedCode)}";
+        string searchUrl = $"{SubtitleCatOrigin}/index.php?search={Uri.EscapeDataString(query)}";
         string searchHtml = await GetHtmlWithRetryAsync(network, searchUrl, token);
-        IReadOnlyList<(string DetailUrl, string Title)> detailMatches = ParseSearchResultsHtml(searchHtml, normalizedCode);
+        IReadOnlyList<(string DetailUrl, string Title)> detailMatches = strictCodeMatch
+            ? ParseSearchResultsHtml(searchHtml, query)
+            : ParseCinemaSearchResultsHtml(searchHtml, query);
         if (detailMatches.Count == 0) return [];
 
         var results = new List<SubtitleSearchCandidateDto>();
         var seenUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach ((string detailUrl, string title) in detailMatches.Take(3)) {
+        foreach ((string detailUrl, string title) in detailMatches.Take(strictCodeMatch ? 3 : 5)) {
             token.ThrowIfCancellationRequested();
             try {
                 string detailHtml = await GetHtmlWithRetryAsync(network, detailUrl, token);
-                IReadOnlyList<SubtitleSearchCandidateDto> found = ParseDetailLanguageLinksHtml(detailHtml, detailUrl, title, normalizedCode, lang);
+                IReadOnlyList<SubtitleSearchCandidateDto> found = ParseDetailLanguageLinksHtml(detailHtml, detailUrl, title, query, lang);
                 foreach (SubtitleSearchCandidateDto item in found) {
                     if (seenUrls.Add(item.DownloadUrl))
                         results.Add(item);
@@ -607,6 +633,46 @@ public sealed class SubtitleCatSyncService(
             }
         }
         return results;
+    }
+
+    internal static IReadOnlyList<(string DetailUrl, string Title)> ParseCinemaSearchResultsHtml(string html, string query)
+    {
+        if (string.IsNullOrWhiteSpace(html) || string.IsNullOrWhiteSpace(query)) return [];
+        string[] queryTokens = Regex.Matches(query, @"[\p{IsCJKUnifiedIdeographs}]{2,}|[A-Za-z0-9]{2,}")
+            .Select(m => m.Value.ToLowerInvariant())
+            .Where(t => t is not ("the" or "and" or "for" or "with" or "from" or "movie" or "film" or "1080p" or "2160p" or "720p"))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        var scored = new List<(string DetailUrl, string Title, int Score)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (Match m in SearchLinkRegex.Matches(html)) {
+            string href = m.Groups["href"].Value.Trim();
+            string rawTitle = WebUtility.HtmlDecode(HtmlTagRegex.Replace(m.Groups["text"].Value, " ")).Trim();
+            if (string.IsNullOrWhiteSpace(href)) continue;
+
+            string probeText = $"{rawTitle} {Path.GetFileNameWithoutExtension(href)}".ToLowerInvariant();
+            int score = 0;
+            if (queryTokens.Length == 0) {
+                score = 1;
+            } else {
+                foreach (string tok in queryTokens) {
+                    if (probeText.Contains(tok, StringComparison.OrdinalIgnoreCase)) score++;
+                }
+                if (score == 0) continue;
+            }
+
+            string fullUrl = href.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                ? href
+                : $"{SubtitleCatOrigin}/{(href.StartsWith('/') ? href[1..] : href)}";
+            if (seen.Add(fullUrl))
+                scored.Add((fullUrl, string.IsNullOrWhiteSpace(rawTitle) ? query : rawTitle, score));
+        }
+        return scored
+            .OrderByDescending(x => x.Score)
+            .Take(8)
+            .Select(x => (x.DetailUrl, x.Title))
+            .ToList();
     }
 
     internal static IReadOnlyList<(string DetailUrl, string Title)> ParseSearchResultsHtml(string html, string normalizedCode)
@@ -1061,29 +1127,61 @@ public sealed class SubtitleCatSyncService(
         } catch { }
     }
 
-    private async Task<(string Code, bool IsStandard)> ReadMovieCodeAsync(long movieId, CancellationToken token)
+    private sealed record MovieSubtitleLookupInfo(string Code, string Title, string OriginalTitle, string ReleaseDate, bool IsStandard, bool IsCinemaMovie);
+
+    private async Task<MovieSubtitleLookupInfo> ReadMovieLookupInfoAsync(long movieId, CancellationToken token)
     {
-        if (!File.Exists(databasePath)) return ("", false);
+        if (!File.Exists(databasePath)) return new("", "", "", "", false, false);
         await using SqliteConnection db = await SqlitePriority.OpenAsync(databasePath, SqliteOpenMode.ReadOnly, token);
         bool hasIsFolder = await SqlitePriority.ColumnExistsAsync(db, "Libraries", "IsFolder", token);
+        bool hasIsTmdbMovie = await SqlitePriority.ColumnExistsAsync(db, "Libraries", "IsTmdbMovie", token);
+        bool hasOriginalTitle = await SqlitePriority.ColumnExistsAsync(db, "Movies", "OriginalTitle", token);
         string isFolderExpr = hasIsFolder ? "COALESCE(l.IsFolder, 0)" : "0";
+        string cinemaExpr = hasIsTmdbMovie
+            ? "EXISTS(SELECT 1 FROM MediaFiles mf JOIN Libraries l ON l.Id = mf.LibraryId WHERE mf.MovieId = m.Id AND COALESCE(l.IsTmdbMovie, 0) = 1)"
+            : "0";
+        string originalTitleExpr = hasOriginalTitle ? "COALESCE(m.OriginalTitle, '')" : "''";
         await using SqliteCommand cmd = db.CreateCommand();
         cmd.CommandText = $"""
             SELECT COALESCE(m.Code, ''),
+                   COALESCE(m.Title, ''),
+                   {originalTitleExpr},
+                   COALESCE(m.ReleaseDate, ''),
                    EXISTS(
                        SELECT 1 FROM MediaFiles mf
                          JOIN Libraries l ON l.Id = mf.LibraryId
                         WHERE mf.MovieId = m.Id
                           AND COALESCE(l.LibraryType, 'Standard') = 'Standard'
                           AND {isFolderExpr} = 0
-                   )
+                   ),
+                   {cinemaExpr}
               FROM Movies m
              WHERE m.Id = $id
             """;
         cmd.Parameters.AddWithValueSafe("$id", movieId);
         await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(token);
-        if (!await reader.ReadAsync(token)) return ("", false);
-        return (reader.GetString(0), reader.GetInt64(1) == 1);
+        if (!await reader.ReadAsync(token)) return new("", "", "", "", false, false);
+        return new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
+            reader.GetInt64(4) == 1, reader.GetInt64(5) == 1);
+    }
+
+    internal static string BuildCinemaSubtitleQuery(string? title, string? originalTitle, string? releaseDate)
+    {
+        string baseTitle = !string.IsNullOrWhiteSpace(originalTitle)
+            ? originalTitle.Trim()
+            : (title ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(baseTitle)) return string.Empty;
+        Match yearMatch = Regex.Match(releaseDate ?? string.Empty, @"(19|20)\d{2}");
+        if (yearMatch.Success && !baseTitle.Contains(yearMatch.Value, StringComparison.Ordinal))
+            return $"{baseTitle} {yearMatch.Value}";
+        return baseTitle;
+    }
+
+    private static string SanitizeSubtitleStem(string? title, long movieId)
+    {
+        string clean = Regex.Replace((title ?? string.Empty).Trim(), @"[\\/:*?""<>|\r\n]+", " ").Trim();
+        if (clean.Length > 60) clean = clean[..60].Trim();
+        return string.IsNullOrWhiteSpace(clean) ? $"movie-{movieId}" : clean;
     }
 
     private static string NormalizeStandardCode(string? raw)

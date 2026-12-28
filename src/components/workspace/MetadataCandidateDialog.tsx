@@ -118,6 +118,8 @@ export function MetadataCandidateDialog({
   open,
   movieId,
   initialCode,
+  initialTitle,
+  isTmdbMovie = false,
   originalFileName,
   onClose,
   onApplied,
@@ -125,11 +127,13 @@ export function MetadataCandidateDialog({
   open: boolean
   movieId: number
   initialCode?: string
+  initialTitle?: string
+  isTmdbMovie?: boolean
   originalFileName?: string
   onClose: () => void
   onApplied: (result: ScanLaunchResult) => void
 }) {
-  const [query, setQuery] = useState(initialCode || '')
+  const [query, setQuery] = useState(isTmdbMovie ? (initialTitle || '') : (initialCode || ''))
   const [source, setSource] = useState<string>('')
   const [overwrite, setOverwrite] = useState(true)
   const [loading, setLoading] = useState(false)
@@ -146,13 +150,13 @@ export function MetadataCandidateDialog({
   const cleanQuery = query.trim().toUpperCase()
 
   const suggestions = useMemo(
-    () => buildCandidateCodeSuggestions({
+    () => isTmdbMovie ? [] : buildCandidateCodeSuggestions({
       currentCode: initialCode,
       queryCode: query,
       originalFileName: displayFileName,
       serverSuggestions,
     }),
-    [initialCode, query, displayFileName, serverSuggestions],
+    [isTmdbMovie, initialCode, query, displayFileName, serverSuggestions],
   )
 
   const firstAlternativeSuggestion = useMemo(
@@ -163,7 +167,7 @@ export function MetadataCandidateDialog({
   const runSearch = async (targetQuery: string, targetSource: string) => {
     const clean = targetQuery.trim()
     if (!clean) {
-      setError('请输入要搜索的番号。')
+      setError(isTmdbMovie ? '请输入要搜索的电影片名（可附年份）。' : '请输入要搜索的番号。')
       return
     }
     const seq = ++searchSeqRef.current
@@ -189,9 +193,10 @@ export function MetadataCandidateDialog({
 
   useEffect(() => {
     if (!open) return
-    const nextCode = (initialCode || '').trim()
-    setQuery(nextCode)
-    setSource('')
+    const nextQuery = isTmdbMovie ? (initialTitle || '').trim() : (initialCode || '').trim()
+    const nextSource = ''
+    setQuery(nextQuery)
+    setSource(nextSource)
     setOverwrite(true)
     setError('')
     setWarnings([])
@@ -200,11 +205,11 @@ export function MetadataCandidateDialog({
     setServerSuggestions([])
     setAmaneEnabled(false)
     setApplyingKey('')
-    if (nextCode) {
-      void runSearch(nextCode, '')
+    if (nextQuery) {
+      void runSearch(nextQuery, nextSource)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, movieId, initialCode, originalFileName])
+  }, [open, movieId, initialCode, initialTitle, isTmdbMovie, originalFileName])
 
   const applyCandidate = async (candidate: MetadataCandidate) => {
     const key = `${candidate.source}:${candidate.provider}:${candidate.externalId}`
@@ -254,7 +259,9 @@ export function MetadataCandidateDialog({
       <DialogTitle sx={{ pb: 1 }}>
         <Typography variant="h6" component="div" sx={{ fontWeight: 750 }}>选择候选元数据匹配</Typography>
         <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.25 }}>
-          对照原始文件名，点选建议番号或手输搜索；个人评分与自定义标签始终受保护
+          {isTmdbMovie
+            ? '对照原始文件名，输入电影中英文片名或年份搜索豆瓣 / Apple iTunes 候选；个人评分与自定义标签始终受保护'
+            : '对照原始文件名，点选建议番号或手输搜索；个人评分与自定义标签始终受保护'}
         </Typography>
       </DialogTitle>
       <DialogContent dividers>
@@ -276,12 +283,12 @@ export function MetadataCandidateDialog({
             }}
           >
             <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center', flexShrink: 0 }}>
-              <Typography variant="caption" color="text.secondary">当前番号</Typography>
+              <Typography variant="caption" color="text.secondary">{isTmdbMovie ? '当前片名' : '当前番号'}</Typography>
               <Chip
                 size="small"
                 variant="outlined"
-                label={(initialCode || '').trim() || '未识别'}
-                sx={{ fontFamily: 'monospace', fontWeight: 700, bgcolor: 'background.paper' }}
+                label={isTmdbMovie ? ((initialTitle || '').trim() || '未命名') : ((initialCode || '').trim() || '未识别')}
+                sx={{ fontFamily: isTmdbMovie ? undefined : 'monospace', fontWeight: 700, bgcolor: 'background.paper' }}
               />
             </Stack>
             <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center', minWidth: 0, flex: 1 }}>
@@ -305,9 +312,9 @@ export function MetadataCandidateDialog({
               <TextField
                 size="small"
                 fullWidth
-                label="搜索番号"
+                label={isTmdbMovie ? '搜索电影片名（可附年份）' : '搜索番号'}
                 value={query}
-                placeholder="例如 VEMA-172 / STARS-210 / FOCS-020"
+                placeholder={isTmdbMovie ? '例如 星际穿越 2014 / Interstellar' : '例如 VEMA-172 / STARS-210 / FOCS-020'}
                 onChange={(event) => setQuery(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter') {
@@ -315,25 +322,44 @@ export function MetadataCandidateDialog({
                     void runSearch(query, source)
                   }
                 }}
-                slotProps={{ htmlInput: { style: { fontFamily: 'monospace' } } }}
+                slotProps={{ htmlInput: { style: { fontFamily: isTmdbMovie ? undefined : 'monospace' } } }}
               />
-              <TextField
-                select
-                size="small"
-                label="来源"
-                value={source}
-                onChange={(event) => {
-                  const nextSource = event.target.value
-                  setSource(nextSource)
-                  if (query.trim()) void runSearch(query, nextSource)
-                }}
-                sx={{ minWidth: { sm: 175 }, flexShrink: 0 }}
-              >
-                <MenuItem value="">全部搜索源 (MT+JB)</MenuItem>
-                <MenuItem value="MetaTube">仅 MetaTube</MenuItem>
-                <MenuItem value="JavBus">仅 JavBus</MenuItem>
-                <MenuItem value="Amane">仅 Amane（直连同步）</MenuItem>
-              </TextField>
+              {isTmdbMovie ? (
+                <TextField
+                  select
+                  size="small"
+                  label="来源"
+                  value={source}
+                  onChange={(event) => {
+                    const nextSource = event.target.value
+                    setSource(nextSource)
+                    if (query.trim()) void runSearch(query, nextSource)
+                  }}
+                  sx={{ minWidth: { sm: 195 }, flexShrink: 0 }}
+                >
+                  <MenuItem value="">豆瓣优先 (iTunes 兜底)</MenuItem>
+                  <MenuItem value="Douban">仅豆瓣</MenuItem>
+                  <MenuItem value="iTunes">仅 Apple iTunes</MenuItem>
+                </TextField>
+              ) : (
+                <TextField
+                  select
+                  size="small"
+                  label="来源"
+                  value={source}
+                  onChange={(event) => {
+                    const nextSource = event.target.value
+                    setSource(nextSource)
+                    if (query.trim()) void runSearch(query, nextSource)
+                  }}
+                  sx={{ minWidth: { sm: 175 }, flexShrink: 0 }}
+                >
+                  <MenuItem value="">全部搜索源 (MT+JB)</MenuItem>
+                  <MenuItem value="MetaTube">仅 MetaTube</MenuItem>
+                  <MenuItem value="JavBus">仅 JavBus</MenuItem>
+                  <MenuItem value="Amane">仅 Amane（直连同步）</MenuItem>
+                </TextField>
+              )}
               <Button
                 variant="contained"
                 startIcon={<SearchRoundedIcon/>}

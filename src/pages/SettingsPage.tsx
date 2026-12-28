@@ -118,7 +118,7 @@ type Category = (typeof categories)[number][0]
 
 const SETTING_SEARCH_KEYWORDS: Record<Category, string> = {
   general: '常规 外观 主题 背景色 强调色 影院 浅色 暖白 蓝调 深色 语言 托盘 封面方向 瀑布流 分页 卡片大小 图片来源 展示墙',
-  security: '安全 隐私 密码锁 访问密码 密保 门禁 自动锁定 30分钟 伪装 模式 共用设备 错误提醒 独立网页 直连 47832',
+  security: '安全 隐私 密码锁 访问密码 密保 门禁 自动锁定 30分钟 伪装 模式 公开库 院线电影 错误提醒 独立网页 直连 47832',
   dataServer: '数据服务器 远程连接 NAS 局域网 端口 地址',
   playback: '播放器 核显 VAAPI 硬件加速 软解 清晰度 720p 原画 转码 字幕 字号 音量 倍速 快进 PotPlayer VLC 外置',
   plugins: '插件 浏览器 扩展 Chrome Edge Cookie 配对 代理 proxy socks5 http Amane MetaTube JavBus FFmpeg 刮削 同步',
@@ -174,11 +174,11 @@ const hasTextualChange = (before: unknown, after: unknown): boolean => {
   }
   return false
 }
-function SettingRow({ label, description, helpTip, helpHeading, control }: { label: string; description?: string; helpTip?: string; helpHeading?: string; control: ReactNode }) {
+function SettingRow({ label, description, helpTip, helpHeading, control, wideControl }: { label: string; description?: string; helpTip?: string; helpHeading?: string; control: ReactNode; wideControl?: boolean }) {
   return <Box sx={{
     display: { xs: 'flex', md: 'grid' },
     flexWrap: { xs: 'wrap', md: 'nowrap' },
-    gridTemplateColumns: { md: 'minmax(0,1fr) minmax(220px, 48%)' },
+    gridTemplateColumns: { md: wideControl ? 'minmax(110px, auto) minmax(0, 1fr)' : 'minmax(0,1fr) minmax(220px, 48%)' },
     columnGap: { xs: 1.25, md: 2 },
     rowGap: { xs: 0.65, md: 0 },
     alignItems: 'center',
@@ -186,7 +186,7 @@ function SettingRow({ label, description, helpTip, helpHeading, control }: { lab
     py: { xs: 0.65, md: 0.5 },
     minWidth: 0,
   }}>
-    <Box sx={{ flex: { xs: '1 1 165px', md: 'initial' }, minWidth: 0 }}>
+    <Box sx={{ flex: { xs: wideControl ? '1 1 100%' : '1 1 165px', md: 'initial' }, minWidth: 0 }}>
       <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, flexWrap: 'wrap' }}>
         <Typography variant="body2" sx={{ fontWeight: { xs: 600, md: 700 } }}>{label}</Typography>
         {helpTip && <HelpTip heading={helpHeading} title={helpTip}/>}
@@ -194,10 +194,10 @@ function SettingRow({ label, description, helpTip, helpHeading, control }: { lab
       {description && <Typography variant="caption" color="text.secondary" sx={{ display: 'block', lineHeight: 1.35 }}>{description}</Typography>}
     </Box>
     <Box sx={{
-      flex: { xs: '0 0 auto', md: 'initial' },
+      flex: { xs: wideControl ? '1 1 100%' : '0 0 auto', md: 'initial' },
       maxWidth: '100%',
       justifySelf: { md: 'end' },
-      width: { xs: 'auto', md: '100%' },
+      width: { xs: wideControl ? '100%' : 'auto', md: '100%' },
       minWidth: 0,
       display: 'flex',
       alignItems: 'center',
@@ -4483,9 +4483,10 @@ function DataSection({ overview, dataBackup, setDataBackup, system, setSystem, b
         <SettingRow label="保留数量" description="自动备份最多保留的份数。" control={<Box sx={{ width: { xs: 'auto', sm: 220 }, minWidth: { xs: 156, sm: 220 } }}><SegmentedControl label="" value={String(dataBackup.retentionCount)} options={[5, 10, 20].map(item => ({ value: String(item), label: String(item) }))} onChange={next => setDataBackup({ ...dataBackup, retentionCount: Number(next) as DataBackupSettings['retentionCount'] })}/></Box>}/>
         <SettingRow
           label="备份目录"
+          wideControl
           helpHeading="备份目录说明"
           helpTip={remoteServerMode ? '选择后保存会启动后台迁移任务，流式 SHA-256 校验复制旧目录中已有的 .zip 备份（不删旧文件），完成后自动切换目录并弹窗提示，同时通知 fnOS 挂载 /backup-storage。' : '选择后保存会启动后台迁移任务，流式 SHA-256 校验复制旧目录中已有的 .zip 备份（不删旧文件），完成后自动切换目录并弹窗提示。'}
-          control={<Stack direction="row" spacing={1} sx={{ width: { xs: '100%', sm: 500 }, alignItems: 'center' }}><TextField size="small" fullWidth label="备份目录" disabled={backupMigrationActive} value={visibleBackupDirectory || (backupDirectory ? '正在读取目录名称…' : '未返回')} slotProps={{ input: { readOnly: true } }}/><Button variant="outlined" disabled={backupMigrationActive} startIcon={backupMigrationActive ? <CircularProgress size={14} color="inherit" /> : undefined} onClick={chooseBackupDirectory} sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}>{backupMigrationActive ? (backupMigration && backupMigration.progress > 0 ? `正在迁移中 ${Math.round(backupMigration.progress)}%` : '正在迁移中…') : '选择'}</Button><Button variant="text" disabled={backupMigrationActive} onClick={() => setDataBackup({ ...dataBackup, backupDirectory: '' })} sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}>默认</Button></Stack>}
+          control={<Stack direction="row" spacing={1} sx={{ width: '100%', alignItems: 'center' }}><TextField size="small" fullWidth label="备份目录" disabled={backupMigrationActive} value={visibleBackupDirectory || (backupDirectory ? '正在读取目录名称…' : '未返回')} slotProps={{ input: { readOnly: true }, htmlInput: { title: visibleBackupDirectory || backupDirectory || '' } }} sx={{ flex: 1, minWidth: 0 }}/><Button variant="outlined" disabled={backupMigrationActive} startIcon={backupMigrationActive ? <CircularProgress size={14} color="inherit" /> : undefined} onClick={chooseBackupDirectory} sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}>{backupMigrationActive ? (backupMigration && backupMigration.progress > 0 ? `正在迁移中 ${Math.round(backupMigration.progress)}%` : '正在迁移中…') : '选择'}</Button><Button variant="text" disabled={backupMigrationActive} onClick={() => setDataBackup({ ...dataBackup, backupDirectory: '' })} sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}>默认</Button></Stack>}
         />
         {backupMigrationActive && backupMigration && (
           <Alert
@@ -4643,7 +4644,7 @@ function RuntimeLogsSection({ fnosManaged }: { fnosManaged?: boolean }) {
   return <SurfaceSection
     title="运行日志"
     titleExtra={<HelpTip heading="日志包范围与隐私脱敏" title={'一键导出日志包包含完整排障诊断信息：系统与代理/AI 脱敏摘要、后端运行日志、4xx/慢请求摘要、桌面端部署日志、Docker 刮削器状态与最近 150 行日志、网盘/远程故障日志、最近 30 条失败任务日志与前端超时/异常缓冲。\n绝不打包数据库、原始影片或图片，并自动剔除密码、Token、Cookie、API Key、代理账密与签名直链参数。'} />}
-    description="常开滚动日志（≤20 MB），排障可一键导出脱敏日志包。"
+    description="滚动日志（≤20 MB），排障可一键导出脱敏日志包。"
   >
     <Stack spacing={1.75}>
       <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, minmax(0, 1fr))' }, gap: 1 }}>

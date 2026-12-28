@@ -3,6 +3,7 @@ import type { GuideDiagramKind } from '@/components/GuideVisualDiagram'
 import { GUIDE_BUTTON_CARDS, GUIDE_OPS_SECTION } from './featureGuideButtonTables'
 import type { GuideRealCase } from './featureGuideCases'
 import { GUIDE_HEALTH_SECTION } from './featureGuideHealthTopic'
+import { GUIDE_PRIVACY_CINEMA_SECTION } from './featureGuidePrivacyTopic'
 import { GUIDE_TROUBLESHOOTING_SECTION } from './featureGuideTroubleshooting'
 
 export interface GuideButtonChip {
@@ -56,6 +57,7 @@ export interface FeatureGuideSection {
 }
 
 export const GUIDE_HOT_TAGS: Array<{ label: string; query: string }> = [
+  { label: '隐私模式与院线库', query: '隐私伪装模式' },
   { label: '常见报错排障', query: '报错' },
   { label: '浏览器插件', query: '浏览器插件' },
   { label: '一键部署 Docker', query: 'Docker' },
@@ -315,28 +317,29 @@ export const FEATURE_GUIDE_SECTIONS: FeatureGuideSection[] = [
     id: 'libraries',
     group: 'nav',
     title: '媒体库',
-    subtitle: '4 种媒体库精准分工、自动归档、单演员二级目录与只读保护。',
+    subtitle: '5 种媒体库精准分工、院线电影库、自动归档、单演员二级目录与只读保护。',
     cards: [
       {
         id: 'lib-types',
-        title: '4 种媒体库类型对比与选型指南',
+        title: '5 种媒体库类型对比与选型指南',
         badge: '核心概念',
         entry: '侧边栏 → 媒体库 → 新建 / 编辑媒体库',
         route: '/libraries',
         guideOpenEditor: 'new',
         guideTarget: 'lib-editor-types',
-        guideTip: '已为你打开「新建媒体库」弹窗，高亮区域就是 4 种媒体库类型选择卡！',
+        guideTip: '已为你打开「新建媒体库」弹窗，高亮区域就是 5 种媒体库类型选择卡！',
         diagram: 'lib-type-explorer',
         description: '先在下方选好你的「来源类型」，再点击任意媒体库卡片，直接对比实际行为与原片保护规则。',
         steps: [
           '有番号影片用「标准影片库」，已由 Emby / MDCX / Kodi 整理好的本地盘用「只读资料库」。',
           '无番号单部视频用「普通媒体库」，主播 / 主题 / AI 短剧 / 分季合集用「文件夹媒体库」。',
+          '普通院线电影用「院线电影库（配合隐私模式使用）」：免配置直连豆瓣、Apple iTunes 同步，与番号库彻底隔离，且是唯一支持设为「公开库」的类型（详见专题「隐私模式与院线电影」）。',
         ],
         faqs: [
           { q: '为什么网盘来源里不能选「只读资料库」？', a: '只读资料库需要把原目录的 .nfo 与大量剧照复制到本地存储，网盘高频读取极易触发风控，因此仅开放本地磁盘 / NAS 本地使用。' },
           { q: '建错媒体库类型能直接改吗？', a: '可以在卡片点「⋮ → 编辑媒体库」修改类型，但建议不同类型内容按文件夹分开建库，避免普通视频误触发番号刮削。' },
         ],
-        keywords: ['Standard', 'Imported', 'Local', 'Folder', '只读', '标准', '普通', '文件夹'],
+        keywords: ['Standard', 'Imported', 'Local', 'Folder', 'MovieTmdb', '只读', '标准', '普通', '文件夹', '院线电影库'],
       },
       {
         id: 'lib-archive-actor',
@@ -660,19 +663,19 @@ export const FEATURE_GUIDE_SECTIONS: FeatureGuideSection[] = [
       },
       {
         id: 'sec-lock-direct',
-        title: '安全与隐私：密码锁、共用设备伪装模式、错密提醒与飞牛 47832 直连',
+        title: '安全与隐私：密码锁、隐私伪装模式、错密提醒与飞牛 47832 直连',
         entry: '设置 → 安全与隐私',
         route: '/settings?section=security',
         guideTarget: 'settings-access-lock',
-        guideTip: '这里集中管理访问密码锁、共用设备隐私伪装模式、无操作 30 分钟自动锁定与飞牛 47832 独立网页直连。',
-        description: '多人共用电脑或局域网时，可在「安全与隐私」开启独立访问密码锁与共用设备伪装模式：支持单独修改密码或密保、密码错误尝试提醒、关页必锁与 30 分钟无操作自动锁；飞牛 FPK 版另支持零重启开关 47832 独立直连端口。',
+        guideTip: '这里集中管理访问密码锁、隐私伪装模式、公开电影库、无操作 30 分钟自动锁定与飞牛 47832 独立网页直连。',
+        description: '可在「安全与隐私」开启独立访问密码锁与隐私伪装模式：支持单独修改密码或密保、密码错误尝试提醒、关页必锁与 30 分钟无操作自动锁；飞牛 FPK 版另支持零重启开关 47832 独立直连端口。',
         steps: [
           '开启密码锁后，侧边栏顶部会出现快捷锁定图标；点击「修改密码或密保」可按需仅改密码或仅改密保，「关闭密码锁」走独立确认弹窗；离开期间若有人输错密码，下次本人解锁时会收到一次性安全提醒。',
-          '「共用设备隐私伪装模式」开启前会弹出确认引导：未解锁时展示内置 60 部经典影片（同款吸顶筛选与分页布局）并彻底隐藏设置、指南、反馈与管理菜单（后端真库仍全返 401）；在伪装界面中 2 秒内连点左上角 LMM 图标 3 下即可唤出密码框解锁，极端情况删除 access-lock.json 可彻底恢复。',
-          '浏览器插件与各版本影响范围：未解锁时 LMM 浏览器插件弹窗同步只显示「本地媒体库：60 部影片」，不暴露真实片库数、已删记录与站点域名；Windows 安装版/便携版（本机及远程连 NAS）、飞牛 fnOS（:5666 / :47832）与通用 Docker 网页端（PC 与手机端）均生效，且网页端不同设备的浏览器会话互相独立，手机解锁不会放行共用电脑浏览器。',
+          '「隐私伪装模式」与「公开电影库」：未开启公开电影库时，界面展示内置 60 部伪装虚拟电影卡片；在「媒体库」新建「院线电影库（配合隐私模式使用）」（免 Key 直连豆瓣 + Apple iTunes 兜底）并开启「公开库」后，未解锁时去除伪装界面直接展示并内置播放所选院线电影库（仅未解锁可见，不混入私密库）；无论哪种模式，未解锁时始终隐藏设置、指南、反馈与所有管理菜单（私密库全返 401），2 秒内连点左上角 LMM 图标 3 下即可唤出密码框解锁。',
+          '浏览器插件与各版本影响范围：未解锁时 LMM 浏览器插件弹窗同步仅显示公开库/伪装库影片数，不暴露真实私密片库数、已删记录与站点域名；Windows 安装版/便携版（本机及远程连 NAS）、飞牛 fnOS（:5666 / :47832）与通用 Docker 网页端（PC 与手机端）均生效，且网页端不同设备的浏览器会话互相独立，手机解锁不会放行其他电脑浏览器。',
           '「无操作 30 分钟自动锁定」默认开启（播放中不计时）；飞牛 47832 独立直连仅在飞牛 FPK 环境下显示且默认关闭（fail-closed），开启后可用独立浏览器标签全屏访问。',
         ],
-        keywords: ['安全与隐私', '密码锁', '隐私', '伪装模式', '共用设备', '错密提醒', '47832', '直连', '锁定', '自动锁定', '无操作', '密保'],
+        keywords: ['安全与隐私', '密码锁', '隐私', '伪装模式', '公开空间', '公开库', '公开电影库', '院线电影库', '豆瓣', 'iTunes', '错密提醒', '47832', '直连', '锁定', '自动锁定', '无操作', '密保'],
       },
       {
         id: 'set-playback',
@@ -737,7 +740,7 @@ export const FEATURE_GUIDE_SECTIONS: FeatureGuideSection[] = [
           '安装与原地升级：打开 Chrome / Edge 扩展管理开启「开发者模式」，将发布包附带的 LMM-Browser-Extension-<版本>.zip 直接拖入页面即可安装；后续新版直接拖入覆盖升级，已配对配置自动保留。',
           '全端一键配对：网页端（含飞牛 :5666 与 :47832 独立网页）安装后自动零点击静默配对；Windows 桌面端（本机与远程连 NAS）点「一键连接浏览器插件」自动唤起系统浏览器经 60 秒一次性安全票据 1 秒完成配对（主力浏览器非默认浏览器时可用「复制一键配对码」兜底）。',
           '列表页与详情页查重：在 JavBus 与 LTXLib 列表/详情页自动标注「已入库」（含「有码 / 无码 / 破解」版本标与暖金星级评分，如 5★）、「可替换」（库内有码而破解站有破解版）与「已删除」，配自然影院暗幕（悬停恢复原图），未入库影片可点「+ 记入已删除」一步登记。',
-          '一键同步 5 站 Cookie 与隐私保护：打开 JavBus / JavDB / JavLibrary / DMM / FC2 时点插件图标即可一键同步当前站点 Cookie 到 LMM 并下发至 Amane；扩展描述彻底中性化且不注入日常网页右键菜单，避免在共用电脑上暴露痕迹。',
+          '一键同步 5 站 Cookie 与隐私保护：打开 JavBus / JavDB / JavLibrary / DMM / FC2 时点插件图标即可一键同步当前站点 Cookie 到 LMM 并下发至 Amane；扩展描述彻底中性化且不注入日常网页右键菜单，避免在日常浏览时暴露痕迹。',
         ],
         faqs: [
           { q: '以后升级新版浏览器插件，需要重新配对或会多出两个插件吗？', a: '不会。插件已锁定固定扩展 ID，直接拖入新版 .zip 或覆盖原解压目录即可原地升级，已连接的服务地址、Token 与自定义镜像域名全部保留。' },
@@ -1124,6 +1127,7 @@ export const FEATURE_GUIDE_SECTIONS: FeatureGuideSection[] = [
       GUIDE_BUTTON_CARDS.cloudButtons,
     ],
   },
+  GUIDE_PRIVACY_CINEMA_SECTION,
   GUIDE_OPS_SECTION,
   GUIDE_HEALTH_SECTION,
   GUIDE_TROUBLESHOOTING_SECTION,

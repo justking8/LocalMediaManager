@@ -134,23 +134,37 @@ public sealed class MovieNumberExtractor : IMovieNumberExtractor
 
         // Some providers keep a numeric studio prefix in their external ID or omit
         // a FANZA/site numeric prefix from the canonical code. Require explicit
-        // providerExternalId corroboration for either form.
+        // providerExternalId corroboration for either one-sided form.
         if (string.IsNullOrWhiteSpace(providerExternalId))
             return false;
-        Match prefixed = Regex.Match(left, @"^\d{2,4}(?<canonical>[A-Z]{2,12}-\d{1,12})$",
+        Match leftPrefixed = Regex.Match(left, @"^\d{2,4}(?<canonical>[A-Z]{2,12}-\d{1,12})$",
             RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2));
-        if (!prefixed.Success) return false;
-        string canonical = prefixed.Groups["canonical"].Value;
-        if (!canonical.Equals(right, StringComparison.OrdinalIgnoreCase)
-            && !AreCanonicallyEquivalent(canonical, right))
+        Match rightPrefixed = Regex.Match(right, @"^\d{2,4}(?<canonical>[A-Z]{2,12}-\d{1,12})$",
+            RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2));
+        string prefixedSide;
+        string canonical;
+        string bareSide;
+        if (leftPrefixed.Success && !rightPrefixed.Success) {
+            prefixedSide = left;
+            canonical = leftPrefixed.Groups["canonical"].Value;
+            bareSide = right;
+        } else if (rightPrefixed.Success && !leftPrefixed.Success) {
+            prefixedSide = right;
+            canonical = rightPrefixed.Groups["canonical"].Value;
+            bareSide = left;
+        } else {
+            return false;
+        }
+        if (!canonical.Equals(bareSide, StringComparison.OrdinalIgnoreCase)
+            && !AreCanonicallyEquivalent(canonical, bareSide))
             return false;
 
         string ext = NormalizeExternalIdForComparison(providerExternalId);
-        if (Comparable(expected).Equals(Comparable(ext), StringComparison.OrdinalIgnoreCase)
+        if (Comparable(prefixedSide).Equals(Comparable(ext), StringComparison.OrdinalIgnoreCase)
             || Comparable(canonical).Equals(Comparable(ext), StringComparison.OrdinalIgnoreCase))
             return true;
         string normalizedExt = ComparisonCode(ext);
-        return AreCanonicallyEquivalent(left, normalizedExt)
+        return AreCanonicallyEquivalent(prefixedSide, normalizedExt)
             || AreCanonicallyEquivalent(canonical, normalizedExt);
     }
 
@@ -397,6 +411,16 @@ public static partial class MovieNumberFallback
         return match.Success ? match.Groups["canonical"].Value : null;
     }
 
+    /// <summary>Known single-digit cross-site studio prefixes that identify the exact same title
+    /// across sites (for example JavBus uses 3DSVR-1532 while JavDB/DMM uses DSVR-1532).</summary>
+    public static string? StripKnownCrossSiteAliasPrefix(string? code)
+    {
+        if (string.IsNullOrWhiteSpace(code)) return null;
+        string clean = code.Trim().ToUpperInvariant();
+        Match match = KnownCrossSiteAliasPrefixPattern().Match(clean);
+        return match.Success ? match.Groups["canonical"].Value : null;
+    }
+
     public static string? TrimSingleLeadingZeroFiveDigit(string? code)
     {
         if (string.IsNullOrWhiteSpace(code)) return null;
@@ -421,7 +445,7 @@ public static partial class MovieNumberFallback
         }
 
         Add(primary);
-        string? stripped = StripNumericStudioPrefix(primary);
+        string? stripped = StripNumericStudioPrefix(primary) ?? StripKnownCrossSiteAliasPrefix(primary);
         if (!string.IsNullOrWhiteSpace(stripped)) {
             Add(stripped);
             Add(TrimSingleLeadingZeroFiveDigit(stripped));
@@ -487,6 +511,9 @@ public static partial class MovieNumberFallback
 
     [GeneratedRegex(@"^\d{2,4}(?<canonical>[A-Z]{2,12}-\d{2,12})$", RegexOptions.CultureInvariant)]
     private static partial Regex NumericStudioPrefixPattern();
+
+    [GeneratedRegex(@"^3(?<canonical>DSVR-?\d{2,12})$", RegexOptions.CultureInvariant)]
+    private static partial Regex KnownCrossSiteAliasPrefixPattern();
 
     [GeneratedRegex(@"^(?<prefix>(?:\d{2,4})?[A-Z]{2,12})-(?<digits>0\d{4})$", RegexOptions.CultureInvariant)]
     private static partial Regex FiveDigitZeroPaddedPattern();

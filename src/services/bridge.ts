@@ -757,7 +757,7 @@ export const bridge = {
   sidecarImportStatus: (taskId: number, signal?: AbortSignal) => request<import('@/types/media').SidecarImportTaskStatus>(`/api/metadata/sidecar-import/${taskId}`, undefined, true, bridgeRequestTimeoutMs, signal),
   cancelSidecarImport: (taskId: number) => request<TaskMutationResult>(`/api/metadata/sidecar-import/${taskId}/cancel`, { method: 'POST' }),
   enqueueWebEnrich: (movieIds: number[], skipAttempted = false) => request<{ count: number; taskIds: number[]; message: string; skippedAttempted?: number }>('/api/metadata/web-enrich', { method: 'POST', body: JSON.stringify({ movieIds, skipAttempted }) }),
-  syncMovie: (id: number, source?: 'Amane' | 'MetaTube' | 'JavBus', deepRetry = false) => {
+  syncMovie: (id: number, source?: 'Amane' | 'MetaTube' | 'JavBus' | 'Douban' | 'iTunes', deepRetry = false) => {
     const query = new URLSearchParams()
     if (source) query.set('source', source)
     if (deepRetry) query.set('deepRetry', 'true')
@@ -784,6 +784,7 @@ export const bridge = {
   mediaDirectories: (path = '/media') => request<MediaDirectoryListing>(`/api/media-directories?${new URLSearchParams({ path })}`),
   createLibrary: (value: LibraryInput) => request<LibraryMutationResult>('/api/libraries', { method: 'POST', body: JSON.stringify(value) }),
   updateLibrary: (libraryId: number, value: LibraryInput) => request<LibraryMutationResult>(`/api/libraries/${libraryId}`, { method: 'PUT', body: JSON.stringify(value) }),
+  setLibraryPublicSpace: (libraryId: number, isPublicSpace: boolean) => request<LibraryMutationResult>(`/api/libraries/${libraryId}/public-space`, { method: 'PUT', body: JSON.stringify({ isPublicSpace }) }),
   previewDeleteLibrary: (libraryId: number) => request<LibraryDeletePreview>(`/api/libraries/${libraryId}/delete-preview`),
   deleteLibrary: (libraryId: number, confirmationToken: string, removeExclusiveMovies = false) => request<LibraryMutationResult>(`/api/libraries/${libraryId}/delete`, { method: 'POST', body: JSON.stringify({ confirmationToken, removeExclusiveMovies }) }),
   libraryIgnoredPaths: (libraryId: number) => request<import('@/types/media').LibraryIgnoredPaths>(`/api/libraries/${libraryId}/ignored-paths`),
@@ -791,6 +792,7 @@ export const bridge = {
   previewLibraryMissingCleanup: (libraryId: number) => request<LibraryMissingCleanupPreview>(`/api/libraries/${libraryId}/missing-cleanup-preview`),
   cleanupLibraryMissing: (libraryId: number, confirmationToken: string) => request<LibraryMissingCleanupResult>(`/api/libraries/${libraryId}/missing-cleanup`, { method: 'POST', body: JSON.stringify({ confirmationToken }) }),
   scanLibrary: (libraryId: number, fullScan = false, autoSync = true, forceRefresh = false) => request<ScanLaunchResult>(`/api/libraries/${libraryId}/scan`, { method: 'POST', body: JSON.stringify({ fullScan, autoSync, forceRefresh }) }),
+  syncLibrary: (libraryId: number) => request<{ count: number; message: string }>('/api/videos/library/sync', { method: 'POST', body: JSON.stringify({ libraryId }) }),
   scanAllLibraries: (fullScan = false, autoSync = true, forceRefresh = false) => request<ScanLaunchResult>('/api/libraries/scan-all', { method: 'POST', body: JSON.stringify({ fullScan, autoSync, forceRefresh }) }),
   storageLayoutOnboarding: () => request<StorageLayoutOnboardingStatus>('/api/settings/storage-layout/onboarding', undefined, true, 15_000, undefined, false),
   previewStorageLayoutMigration: (command: { libraryId: number; targetMode: 'centralized' | 'per_movie_folder'; includeVideos?: boolean }) =>
@@ -1022,8 +1024,11 @@ export const bridge = {
     const query = mediaFileId && mediaFileId > 0 ? `?mediaFileId=${mediaFileId}` : ''
     return request<VideoSubtitleList>(`/api/videos/${dataId}/subtitles/${encodeURIComponent(fileName)}${query}`, { method: 'DELETE' })
   },
-  searchMovieSubtitles: (dataId: number) =>
-    request<SubtitleSearchResult>(`/api/videos/${dataId}/subtitles/search`, undefined, true, 45_000, undefined, false),
+  searchMovieSubtitles: (dataId: number, query?: string) => {
+    const trimmed = query?.trim()
+    const suffix = trimmed ? `?${new URLSearchParams({ query: trimmed })}` : ''
+    return request<SubtitleSearchResult>(`/api/videos/${dataId}/subtitles/search${suffix}`, undefined, true, 45_000, undefined, false)
+  },
   downloadMovieSubtitle: (dataId: number, payload: { downloadUrl: string; fileName?: string; mediaFileId?: number }) =>
     request<VideoSubtitleList>(`/api/videos/${dataId}/subtitles/download`, { method: 'POST', body: JSON.stringify(payload) }, true, 60_000),
   previewBatchSubtitles: (payload?: { movieIds?: number[]; libraryId?: number }) =>
@@ -1306,6 +1311,67 @@ export const bridge = {
       dispatch(cachedSessionToken)
       return
     }
+    void sessionToken().then(token => dispatch(token)).catch(() => undefined)
+  },
+  resolvePublicCinemaUrl: (relativePath?: string | null) => {
+    if (!relativePath) return ''
+    if (/^https?:\/\//i.test(relativePath)) return relativePath
+    return `${serverOrigin()}${relativePath.startsWith('/') ? relativePath : `/${relativePath}`}`
+  },
+  publicCinemaOverview: (signal?: AbortSignal) =>
+    request<import('@/types/media').PublicCinemaOverview>('/api/public-cinema/overview', undefined, true, bridgeRequestTimeoutMs, signal, false),
+  publicCinemaMovies: (params: {
+    query?: string
+    genre?: string
+    actorId?: number
+    libraryId?: number
+    resolution?: string
+    sort?: string
+    page?: number
+    pageSize?: number
+  }, signal?: AbortSignal) => {
+    const qs = new URLSearchParams()
+    if (params.query?.trim()) qs.set('query', params.query.trim())
+    if (params.genre && params.genre !== 'all') qs.set('genre', params.genre)
+    if (params.actorId) qs.set('actorId', String(params.actorId))
+    if (params.libraryId) qs.set('libraryId', String(params.libraryId))
+    if (params.resolution && params.resolution !== 'all') qs.set('resolution', params.resolution)
+    if (params.sort) qs.set('sort', params.sort)
+    if (params.page) qs.set('page', String(params.page))
+    if (params.pageSize) qs.set('pageSize', String(params.pageSize))
+    return request<import('@/types/media').PublicCinemaMoviePage>(`/api/public-cinema/movies?${qs}`, undefined, true, bridgeRequestTimeoutMs, signal, false)
+  },
+  publicCinemaMovie: (movieId: number, signal?: AbortSignal) =>
+    request<import('@/types/media').PublicCinemaMovieDetail>(`/api/public-cinema/movies/${movieId}`, undefined, true, bridgeRequestTimeoutMs, signal, false),
+  publicCinemaActors: (query?: string, signal?: AbortSignal) => {
+    const qs = query?.trim() ? `?query=${encodeURIComponent(query.trim())}` : ''
+    return request<import('@/types/media').PublicCinemaActor[]>(`/api/public-cinema/actors${qs}`, undefined, true, bridgeRequestTimeoutMs, signal, false)
+  },
+  publicCinemaGenres: (signal?: AbortSignal) =>
+    request<import('@/types/media').PublicCinemaGenre[]>('/api/public-cinema/genres', undefined, true, bridgeRequestTimeoutMs, signal, false),
+  publicCinemaStreamTicket: (movieId: number, mediaFileId?: number, signal?: AbortSignal) => {
+    const qs = mediaFileId ? `?mediaFileId=${mediaFileId}` : ''
+    return request<import('@/types/media').PublicCinemaStreamTicket>(`/api/public-cinema/movies/${movieId}/stream-ticket${qs}`, undefined, true, 30_000, signal, false)
+  },
+  publicCinemaStopHls: (ticket?: string) => {
+    const body = JSON.stringify({ ticket: ticket?.trim() || null })
+    const dispatch = (session?: string) => {
+      try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+        if (session) headers['X-LMM-Session'] = session
+        void fetch(`${serverOrigin()}/api/public-cinema/hls/stop`, {
+          method: 'POST',
+          headers,
+          body,
+          keepalive: true,
+        }).catch(() => undefined)
+      } catch { /* ignore */ }
+    }
+    if (clientRuntime?.serverMode === 'Remote' || !isDesktopClient()) {
+      dispatch(cachedSessionToken || import.meta.env.VITE_LMM_BRIDGE_TOKEN || '')
+      return
+    }
+    if (cachedSessionToken) { dispatch(cachedSessionToken); return }
     void sessionToken().then(token => dispatch(token)).catch(() => undefined)
   },
 }

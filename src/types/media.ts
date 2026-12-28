@@ -262,9 +262,10 @@ export interface MediaLibrary {
   autoImportLocalSidecar?: boolean
   archiveActorFolderEnabled?: boolean
   moveExternalSubtitlesToStorage?: boolean
+  isPublicSpace?: boolean
 }
 
-export type LibraryType = 'Standard' | 'Local' | 'Folder' | 'Imported'
+export type LibraryType = 'Standard' | 'Local' | 'Folder' | 'Imported' | 'MovieTmdb'
 export type LibrarySourceType = 'LocalStorage' | 'RemoteMount'
 export type LibraryAvailabilityStatus = 'Online' | 'Offline'
 
@@ -378,9 +379,143 @@ export interface LibraryInput {
   autoImportLocalSidecar?: boolean
   archiveActorFolderEnabled?: boolean
   moveExternalSubtitlesToStorage?: boolean
+  isPublicSpace?: boolean
 }
 
 export interface LibraryMutationResult extends MutationResult { id: number }
+
+export interface PublicCinemaLibrarySummary {
+  id: number
+  name: string
+  movieCount: number
+}
+
+export interface PublicCinemaMovieCard {
+  id: number
+  title: string
+  originalTitle?: string | null
+  releaseDate?: string | null
+  year?: number | null
+  durationSeconds: number
+  rating: number
+  resolutionLabel: string
+  fileSizeBytes: number
+  genres: string[]
+  director?: string | null
+  hasCover: boolean
+  coverUrl?: string | null
+  fanartUrl?: string | null
+  tmdbId?: number | null
+  playable: boolean
+}
+
+export interface PublicCinemaOverview {
+  hasPublicLibrary: boolean
+  movieCount: number
+  actorCount: number
+  genreCount: number
+  libraries: PublicCinemaLibrarySummary[]
+  recentMovies: PublicCinemaMovieCard[]
+}
+
+export interface PublicCinemaMoviePage {
+  items: PublicCinemaMovieCard[]
+  total: number
+  page: number
+  pageSize: number
+  availableGenres: string[]
+  libraries: PublicCinemaLibrarySummary[]
+}
+
+export interface PublicCinemaActor {
+  id: number
+  name: string
+  movieCount: number
+  hasAvatar: boolean
+  avatarUrl?: string | null
+}
+
+export interface PublicCinemaGenre {
+  name: string
+  movieCount: number
+}
+
+export interface PublicCinemaMediaFile {
+  id: number
+  fileName: string
+  extension: string
+  fileSizeBytes: number
+  resolutionLabel: string
+  durationSeconds: number
+  isPrimary: boolean
+  isRemoteCloud: boolean
+}
+
+export interface PublicCinemaStill {
+  id: number
+  type: string
+  url: string
+}
+
+export interface PublicCinemaMovieDetail {
+  id: number
+  title: string
+  originalTitle?: string | null
+  releaseDate?: string | null
+  year?: number | null
+  durationSeconds: number
+  rating: number
+  description?: string | null
+  director?: string | null
+  studio?: string | null
+  series?: string | null
+  country?: string | null
+  tmdbId?: number | null
+  resolutionLabel: string
+  fileSizeBytes: number
+  hasCover: boolean
+  coverUrl?: string | null
+  fanartUrl?: string | null
+  genres: string[]
+  actors: PublicCinemaActor[]
+  stills: PublicCinemaStill[]
+  mediaFiles: PublicCinemaMediaFile[]
+}
+
+export interface PublicCinemaSubtitleTrack {
+  index: number
+  label: string
+  language: string
+  format: string
+  url: string
+}
+
+export interface PublicCinemaPlaybackPrefs {
+  seekForwardSeconds: number
+  seekBackwardSeconds: number
+  defaultMuted: boolean
+  rememberVolume: boolean
+  volume: number
+  playbackRate: number
+  rememberProgress: boolean
+  subtitleFontSize: number
+  defaultMode: 'floating' | 'fullscreen' | string
+}
+export interface PublicCinemaStreamTicket {
+  token: string
+  expiresAt: string
+  url: string
+  playbackMode: string
+  hlsUrl?: string | null
+  transcodeHlsUrl?: string | null
+  durationSeconds: number
+  repairReason?: string | null
+  videoHeight?: number | null
+  isRemoteCloud: boolean
+  mediaFileId: number
+  subtitles: PublicCinemaSubtitleTrack[]
+  playbackPrefs?: PublicCinemaPlaybackPrefs | null
+}
 export interface LibraryIgnoredPaths {
   libraryId: number
   count: number
@@ -1065,9 +1200,12 @@ export interface CodeCheckItem {
   lastRating?: number | null
   reason?: string | null
   libraryName?: string | null
+  libraryNames?: string[] | null
   hasSubtitle?: boolean
   isUncensored?: boolean
   is4k?: boolean
+  mosaicEdition?: '无码' | '破解' | '有码' | null
+  resolutionLabel?: '4K' | '2K' | '1080P' | '720P' | '标清' | null
 }
 export interface CodeCheckResponse {
   items: CodeCheckItem[]

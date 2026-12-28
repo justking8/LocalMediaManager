@@ -2,17 +2,18 @@ import ArrowBackRoundedIcon from '@mui/icons-material/ArrowBackRounded'
 import CloseRoundedIcon from '@mui/icons-material/CloseRounded'
 import CropLandscapeRoundedIcon from '@mui/icons-material/CropLandscapeRounded'
 import CropPortraitRoundedIcon from '@mui/icons-material/CropPortraitRounded'
+import DarkModeRoundedIcon from '@mui/icons-material/DarkModeRounded'
 import FavoriteBorderRoundedIcon from '@mui/icons-material/FavoriteBorderRounded'
-import HomeRoundedIcon from '@mui/icons-material/HomeRounded'
-import LocalOfferRoundedIcon from '@mui/icons-material/LocalOfferRounded'
+import FavoriteRoundedIcon from '@mui/icons-material/FavoriteRounded'
+import LightModeRoundedIcon from '@mui/icons-material/LightModeRounded'
 import MenuRoundedIcon from '@mui/icons-material/MenuRounded'
-import MovieRoundedIcon from '@mui/icons-material/MovieRounded'
-import PeopleRoundedIcon from '@mui/icons-material/PeopleRounded'
 import PlayArrowRoundedIcon from '@mui/icons-material/PlayArrowRounded'
 import SearchRoundedIcon from '@mui/icons-material/SearchRounded'
 import {
   Alert,
   AppBar,
+  BottomNavigation,
+  BottomNavigationAction,
   Box,
   Button,
   Card,
@@ -20,6 +21,7 @@ import {
   CardContent,
   Checkbox,
   Chip,
+  CircularProgress,
   Dialog,
   DialogContent,
   DialogTitle,
@@ -33,6 +35,7 @@ import {
   ListItemIcon,
   ListItemText,
   MenuItem,
+  OutlinedInput,
   Pagination,
   Paper,
   Select,
@@ -41,18 +44,89 @@ import {
   ToggleButton,
   ToggleButtonGroup,
   Toolbar,
+  Tooltip,
   Typography,
   useMediaQuery,
 } from '@mui/material'
 import { alpha, useTheme } from '@mui/material/styles'
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { BrandMark } from '@/components/BrandMark'
+import { NavActorsIcon, NavFavoritesIcon, NavHistoryIcon, NavMoviesIcon } from '@/components/NavIcons'
+import { PublicCinemaPlayerDialog } from '@/components/PublicCinemaPlayerDialog'
 import { buildInfo } from '@/buildInfo'
 import { accessLock, type AccessLockResult, type AccessLockStatus } from '@/services/accessLock'
+import { bridge } from '@/services/bridge'
+import { useColorMode } from '@/themes/ThemeContext'
+import type {
+  PublicCinemaActor,
+  PublicCinemaMovieCard,
+  PublicCinemaMovieDetail,
+  PublicCinemaMoviePage,
+  PublicCinemaOverview,
+} from '@/types/media'
 
-type CamoSection = 'home' | 'media' | 'actors' | 'tags' | 'favorites'
+type CamoSection = 'media' | 'actors' | 'favorites' | 'history'
 type CamoOrientation = 'portrait' | 'landscape'
-type CamoSort = 'rating' | 'year' | 'title' | 'size'
+type CamoSort = 'rating' | 'year' | 'newest' | 'title' | 'size'
+
+const PUBLIC_FAVORITES_STORAGE_KEY = 'lmm.publicCinema.favorites.v1'
+const PUBLIC_RECENT_STORAGE_KEY = 'lmm.publicCinema.recent.v1'
+const DEMO_RECENT_STORAGE_KEY = 'lmm.publicCinema.demoRecent.v1'
+
+function readStoredPublicCards(key: string): PublicCinemaMovieCard[] {
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.filter((x): x is PublicCinemaMovieCard => Boolean(x && typeof x.id === 'number')) : []
+  } catch {
+    return []
+  }
+}
+
+function writeStoredPublicCards(key: string, items: PublicCinemaMovieCard[]) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(items.slice(0, 60)))
+  } catch { /* ignore storage quota */ }
+}
+
+function readStoredIds(key: string): number[] {
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.filter((x): x is number => typeof x === 'number') : []
+  } catch {
+    return []
+  }
+}
+
+function writeStoredIds(key: string, ids: number[]) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(ids.slice(0, 60)))
+  } catch { /* ignore */ }
+}
+
+function detailToPublicCard(detail: PublicCinemaMovieDetail): PublicCinemaMovieCard {
+  return {
+    id: detail.id,
+    title: detail.title,
+    originalTitle: detail.originalTitle,
+    releaseDate: detail.releaseDate,
+    year: detail.year,
+    durationSeconds: detail.durationSeconds,
+    rating: detail.rating,
+    resolutionLabel: detail.resolutionLabel,
+    fileSizeBytes: detail.fileSizeBytes,
+    genres: detail.genres,
+    director: detail.director,
+    hasCover: detail.hasCover,
+    coverUrl: detail.coverUrl,
+    fanartUrl: detail.fanartUrl,
+    tmdbId: detail.tmdbId,
+    playable: detail.mediaFiles.length > 0,
+  }
+}
 
 interface DemoMovie {
   id: number
@@ -221,16 +295,6 @@ const DEMO_TAGS: readonly { name: string; count: number }[] = (() => {
     .map(([name, count]) => ({ name, count }))
 })()
 
-const PAGE_SIZE = 24
-
-const NAV_ITEMS: ReadonlyArray<{ key: CamoSection; label: string; icon: React.ReactNode }> = [
-  { key: 'home', label: '首页', icon: <HomeRoundedIcon fontSize="small"/> },
-  { key: 'media', label: '影片墙', icon: <MovieRoundedIcon fontSize="small"/> },
-  { key: 'actors', label: '演员', icon: <PeopleRoundedIcon fontSize="small"/> },
-  { key: 'tags', label: '标签', icon: <LocalOfferRoundedIcon fontSize="small"/> },
-  { key: 'favorites', label: '收藏', icon: <FavoriteBorderRoundedIcon fontSize="small"/> },
-]
-
 function readInitialOrientation(): CamoOrientation {
   try {
     const raw = window.localStorage.getItem('lmm.movieWallDisplay')
@@ -241,6 +305,22 @@ function readInitialOrientation(): CamoOrientation {
     }
   } catch { /* ignore */ }
   return 'portrait'
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return ''
+  const gb = bytes / (1024 * 1024 * 1024)
+  if (gb >= 1) return `${gb.toFixed(1)} GB`
+  return `${Math.max(1, Math.round(bytes / (1024 * 1024)))} MB`
+}
+
+function formatDurationMin(seconds: number): string {
+  if (!seconds || seconds <= 0) return ''
+  return `${Math.max(1, Math.round(seconds / 60))} 分钟`
+}
+
+function paletteForId(id: number): [string, string, string] {
+  return PALETTES[Math.abs(id) % PALETTES.length]
 }
 
 function DemoPosterSvg({
@@ -294,6 +374,139 @@ function DemoPosterSvg({
   )
 }
 
+function PublicPosterImage({
+  movie,
+  orientation,
+}: {
+  movie: PublicCinemaMovieCard
+  orientation: CamoOrientation
+}) {
+  const [failed, setFailed] = useState(false)
+  const portrait = orientation === 'portrait'
+  const rawUrl = portrait ? movie.coverUrl : (movie.fanartUrl || movie.coverUrl)
+  const imgUrl = !failed && rawUrl ? bridge.resolvePublicCinemaUrl(rawUrl) : ''
+  const colors = paletteForId(movie.id)
+
+  return (
+    <Box
+      sx={{
+        position: 'relative',
+        width: '100%',
+        aspectRatio: portrait ? '2 / 3' : '3 / 2',
+        overflow: 'hidden',
+        background: `linear-gradient(135deg, ${colors[0]} 0%, ${colors[1]} 58%, ${colors[2]} 100%)`,
+      }}
+    >
+      {imgUrl ? (
+        <Box
+          component="img"
+          src={imgUrl}
+          alt={movie.title}
+          loading="lazy"
+          onError={() => setFailed(true)}
+          sx={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+        />
+      ) : (
+        <Box sx={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', p: 1.5, background: 'linear-gradient(180deg, transparent 20%, rgba(0,0,0,0.45) 100%)' }}>
+          <Typography variant="subtitle1" sx={{ color: '#fff', fontWeight: 800, lineHeight: 1.25, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+            {movie.title}
+          </Typography>
+          {movie.originalTitle && movie.originalTitle !== movie.title && (
+            <Typography variant="caption" noWrap sx={{ color: 'rgba(255,255,255,0.75)', mt: 0.25 }}>
+              {movie.originalTitle}
+            </Typography>
+          )}
+        </Box>
+      )}
+      {movie.resolutionLabel && (
+        <Box
+          sx={{
+            position: 'absolute',
+            top: 8,
+            left: 8,
+            px: 0.75,
+            py: 0.2,
+            borderRadius: 1,
+            bgcolor: 'rgba(15,23,42,0.68)',
+            color: '#fff',
+            fontSize: '0.68rem',
+            fontWeight: 700,
+            backdropFilter: 'blur(4px)',
+          }}
+        >
+          {movie.resolutionLabel}
+        </Box>
+      )}
+      {movie.rating > 0 && (
+        <Box
+          sx={{
+            position: 'absolute',
+            top: 8,
+            right: 8,
+            px: 0.75,
+            py: 0.2,
+            borderRadius: 1,
+            bgcolor: 'rgba(245,158,11,0.92)',
+            color: '#111827',
+            fontSize: '0.68rem',
+            fontWeight: 800,
+          }}
+        >
+          ★ {movie.rating.toFixed(1)}
+        </Box>
+      )}
+    </Box>
+  )
+}
+
+function PublicActorAvatar({ actor }: { actor: PublicCinemaActor }) {
+  const [failed, setFailed] = useState(false)
+  const imgUrl = !failed && actor.avatarUrl ? bridge.resolvePublicCinemaUrl(actor.avatarUrl) : ''
+  const colors = paletteForId(actor.id)
+  return (
+    <Box
+      sx={{
+        aspectRatio: '4 / 5',
+        display: 'grid',
+        placeItems: 'center',
+        position: 'relative',
+        overflow: 'hidden',
+        background: `linear-gradient(145deg, ${colors[0]} 0%, ${colors[1]} 65%, ${colors[2]} 100%)`,
+      }}
+    >
+      {imgUrl ? (
+        <Box
+          component="img"
+          src={imgUrl}
+          alt={actor.name}
+          loading="lazy"
+          onError={() => setFailed(true)}
+          sx={{ width: '100%', height: '100%', objectFit: 'cover', objectPosition: 'center top', display: 'block' }}
+        />
+      ) : (
+        <Typography sx={{ fontSize: '2.4rem', fontWeight: 800, color: 'rgba(255,255,255,0.9)', userSelect: 'none' }}>
+          {actor.name.slice(0, 1)}
+        </Typography>
+      )}
+      <Box
+        sx={{
+          position: 'absolute',
+          inset: 'auto 0 0 0',
+          px: 1.25,
+          py: 0.95,
+          background: 'linear-gradient(180deg, transparent 0%, rgba(0,0,0,0.78) 100%)',
+          color: '#fff',
+        }}
+      >
+        <Typography variant="body2" noWrap sx={{ fontWeight: 700, fontSize: '0.84rem' }}>{actor.name}</Typography>
+        <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.8)', display: 'block' }}>
+          {actor.movieCount} 部作品
+        </Typography>
+      </Box>
+    </Box>
+  )
+}
+
 export default function CamouflageWorkspace({
   status,
   onUnlocked,
@@ -302,18 +515,109 @@ export default function CamouflageWorkspace({
   onUnlocked: (remembered: boolean, result: AccessLockResult) => void
 }) {
   const theme = useTheme()
+  const { mode, setMode } = useColorMode()
   const isMobile = useMediaQuery(theme.breakpoints.down('md'))
   const mainRef = useRef<HTMLDivElement | null>(null)
+  const gridContainerRef = useRef<HTMLDivElement | null>(null)
+
+  // Dynamic column count via ResizeObserver so every full page fills complete rows with zero partial tail.
+  const [gridWidth, setGridWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? Math.max(320, window.innerWidth - 260) : 1200,
+  )
+  const [orientation, setOrientation] = useState<CamoOrientation>(readInitialOrientation)
+
+  useEffect(() => {
+    const node = gridContainerRef.current ?? mainRef.current
+    if (!node) return
+    const measure = () => {
+      const next = Math.floor(node.clientWidth)
+      if (next > 0) setGridWidth(next)
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure)
+      return () => window.removeEventListener('resize', measure)
+    }
+    const observer = new ResizeObserver(() => measure())
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [isMobile])
+
+  const { columns, pageSize } = useMemo(() => {
+    const gap = 14
+    if (isMobile) {
+      const cols = orientation === 'portrait' ? 2 : 1
+      return { columns: cols, pageSize: cols * (orientation === 'portrait' ? 6 : 5) }
+    }
+    const minCardWidth = orientation === 'portrait' ? 185 : 290
+    const cols = Math.max(orientation === 'portrait' ? 2 : 1, Math.floor((gridWidth + gap) / (minCardWidth + gap)))
+    const rows = orientation === 'portrait' ? 3 : 4
+    return { columns: cols, pageSize: cols * rows }
+  }, [gridWidth, isMobile, orientation])
+
+  const cardGridSx = useMemo(() => ({
+    display: 'grid',
+    gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
+    gap: 1.75,
+  }), [columns])
+
+  // Real Public Cinema Space state (active automatically when enabled public library has movies)
+  const [publicOverview, setPublicOverview] = useState<PublicCinemaOverview | null>(null)
+  const [publicProbeDone, setPublicProbeDone] = useState(!status.hasPublicCinemaLibrary)
+  const realPublicMode = Boolean(publicOverview?.hasPublicLibrary && publicOverview.movieCount > 0)
+
   const [section, setSection] = useState<CamoSection>('media')
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [activeTag, setActiveTag] = useState('')
   const [activeActor, setActiveActor] = useState('')
-  const [resolutionFilter, setResolutionFilter] = useState<'all' | '4K' | '1080P'>('all')
+  const [activeActorId, setActiveActorId] = useState<number | null>(null)
+  const [activeLibraryId, setActiveLibraryId] = useState<number | 'all'>('all')
+  const [resolutionFilter, setResolutionFilter] = useState<'all' | '4K' | '1080P' | '720P'>('all')
   const [sortBy, setSortBy] = useState<CamoSort>('rating')
-  const [orientation, setOrientation] = useState<CamoOrientation>(readInitialOrientation)
   const [page, setPage] = useState(1)
-  const [selectedMovie, setSelectedMovie] = useState<DemoMovie | null>(null)
+
+  // Real public space data
+  const [publicPageData, setPublicPageData] = useState<PublicCinemaMoviePage | null>(null)
+  const [publicLoading, setPublicLoading] = useState(false)
+  const [publicActors, setPublicActors] = useState<PublicCinemaActor[]>([])
+  const [publicFavorites, setPublicFavorites] = useState<PublicCinemaMovieCard[]>(() => readStoredPublicCards(PUBLIC_FAVORITES_STORAGE_KEY))
+  const [publicRecent, setPublicRecent] = useState<PublicCinemaMovieCard[]>(() => readStoredPublicCards(PUBLIC_RECENT_STORAGE_KEY))
+  const [demoRecentIds, setDemoRecentIds] = useState<number[]>(() => readStoredIds(DEMO_RECENT_STORAGE_KEY))
+  const [selectedPublicMovieId, setSelectedPublicMovieId] = useState<number | null>(null)
+  const [selectedPublicDetail, setSelectedPublicDetail] = useState<PublicCinemaMovieDetail | null>(null)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [selectedPlayFileId, setSelectedPlayFileId] = useState<number | undefined>(undefined)
+  const [playerOpen, setPlayerOpen] = useState(false)
+  const [stillPreviewUrl, setStillPreviewUrl] = useState<string>('')
+
+  const togglePublicFavorite = (detail: PublicCinemaMovieDetail) => {
+    setPublicFavorites(prev => {
+      const exists = prev.some(item => item.id === detail.id)
+      const next = exists ? prev.filter(item => item.id !== detail.id) : [detailToPublicCard(detail), ...prev]
+      writeStoredPublicCards(PUBLIC_FAVORITES_STORAGE_KEY, next)
+      return next
+    })
+  }
+
+  const recordPublicRecent = (detail: PublicCinemaMovieDetail) => {
+    setPublicRecent(prev => {
+      const next = [detailToPublicCard(detail), ...prev.filter(item => item.id !== detail.id)].slice(0, 48)
+      writeStoredPublicCards(PUBLIC_RECENT_STORAGE_KEY, next)
+      return next
+    })
+  }
+
+  const recordDemoRecent = (movieId: number) => {
+    setDemoRecentIds(prev => {
+      const next = [movieId, ...prev.filter(id => id !== movieId)].slice(0, 48)
+      writeStoredIds(DEMO_RECENT_STORAGE_KEY, next)
+      return next
+    })
+  }
+
+  // Demo fallback selection
+  const [selectedDemoMovie, setSelectedDemoMovie] = useState<DemoMovie | null>(null)
   const [playFailed, setPlayFailed] = useState(false)
 
   // Hidden unlock dialog triggered by 3 rapid clicks on top-left BrandMark within 2 seconds
@@ -327,6 +631,92 @@ export default function CamouflageWorkspace({
   const [confirmPassword, setConfirmPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [unlockError, setUnlockError] = useState('')
+
+  // Probe public cinema overview on mount when server indicates a public library exists
+  useEffect(() => {
+    if (!status.hasPublicCinemaLibrary) {
+      setPublicOverview(null)
+      setPublicProbeDone(true)
+      return
+    }
+    const controller = new AbortController()
+    bridge.publicCinemaOverview(controller.signal)
+      .then(ov => {
+        if (!controller.signal.aborted) {
+          setPublicOverview(ov)
+          setPublicProbeDone(true)
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setPublicOverview(null)
+          setPublicProbeDone(true)
+        }
+      })
+    return () => controller.abort()
+  }, [status.hasPublicCinemaLibrary])
+
+  // Fetch real public movies whenever filter / page / dynamic pageSize changes
+  useEffect(() => {
+    if (!realPublicMode) return
+    if (section !== 'media') return
+    const controller = new AbortController()
+    setPublicLoading(true)
+    const apiSort = sortBy === 'size' ? 'duration' : sortBy
+    bridge.publicCinemaMovies({
+      query: searchQuery || undefined,
+      genre: activeTag || undefined,
+      actorId: activeActorId ?? undefined,
+      libraryId: activeLibraryId === 'all' ? undefined : activeLibraryId,
+      resolution: resolutionFilter === 'all' ? undefined : resolutionFilter,
+      sort: apiSort,
+      page,
+      pageSize,
+    }, controller.signal)
+      .then(data => {
+        if (!controller.signal.aborted) setPublicPageData(data)
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!controller.signal.aborted) setPublicLoading(false)
+      })
+    return () => controller.abort()
+  }, [realPublicMode, section, searchQuery, activeTag, activeActorId, activeLibraryId, resolutionFilter, sortBy, page, pageSize])
+
+  // Fetch real public actors on demand
+  useEffect(() => {
+    if (!realPublicMode) return
+    if (section !== 'actors') return
+    const controller = new AbortController()
+    bridge.publicCinemaActors(searchQuery || undefined, controller.signal)
+      .then(items => { if (!controller.signal.aborted) setPublicActors(items) })
+      .catch(() => undefined)
+    return () => controller.abort()
+  }, [realPublicMode, section, searchQuery])
+
+  // Fetch real public movie detail when selected
+  useEffect(() => {
+    if (!realPublicMode || !selectedPublicMovieId) {
+      setSelectedPublicDetail(null)
+      return
+    }
+    const controller = new AbortController()
+    setDetailLoading(true)
+    bridge.publicCinemaMovie(selectedPublicMovieId, controller.signal)
+      .then(detail => {
+        if (!controller.signal.aborted) {
+          setSelectedPublicDetail(detail)
+          setSelectedPlayFileId(detail.mediaFiles[0]?.id)
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setSelectedPublicDetail(null)
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setDetailLoading(false)
+      })
+    return () => controller.abort()
+  }, [realPublicMode, selectedPublicMovieId])
 
   const scrollMainTop = () => {
     if (mainRef.current) mainRef.current.scrollTo({ top: 0, behavior: 'smooth' })
@@ -350,18 +740,32 @@ export default function CamouflageWorkspace({
       return
     }
     if (recent.length === 1) {
-      setSelectedMovie(null)
-      setSection('home')
+      setSelectedDemoMovie(null)
+      setSelectedPublicMovieId(null)
+      setSection('media')
       setActiveTag('')
       setActiveActor('')
+      setActiveActorId(null)
       setPage(1)
       setMobileDrawerOpen(false)
     }
   }
 
-  const filteredMovies = useMemo(() => {
+  const navItems: Array<{ key: CamoSection; label: string; icon: React.ReactNode }> = [
+    { key: 'media', label: '影片墙', icon: <NavMoviesIcon/> },
+    { key: 'actors', label: '演员', icon: <NavActorsIcon/> },
+    { key: 'favorites', label: '收藏', icon: <NavFavoritesIcon/> },
+    { key: 'history', label: '最近播放', icon: <NavHistoryIcon/> },
+  ]
+
+  // Demo catalog filtering + dynamic column-aligned pagination
+  const filteredDemoMovies = useMemo(() => {
+    if (realPublicMode) return []
     const q = searchQuery.trim().toLowerCase()
-    const items = CAMOUFLAGE_DEMO_MOVIES.filter(movie => {
+    const baseList = section === 'history'
+      ? demoRecentIds.map(id => CAMOUFLAGE_DEMO_MOVIES.find(m => m.id === id)).filter((m): m is DemoMovie => Boolean(m))
+      : CAMOUFLAGE_DEMO_MOVIES
+    const items = baseList.filter(movie => {
       if (section === 'favorites' && !movie.favorite) return false
       if (activeTag && !movie.tags.includes(activeTag)) return false
       if (activeActor && movie.director !== activeActor && !movie.cast.includes(activeActor)) return false
@@ -373,20 +777,39 @@ export default function CamouflageWorkspace({
         || movie.cast.some(c => c.toLowerCase().includes(q))
         || movie.tags.some(t => t.toLowerCase().includes(q))
     })
+    if (section === 'history') return items
     return [...items].sort((a, b) => {
-      if (sortBy === 'year') return b.year - a.year || b.rating - a.rating
+      if (sortBy === 'year' || sortBy === 'newest') return b.year - a.year || b.rating - a.rating
       if (sortBy === 'title') return a.title.localeCompare(b.title, 'zh-CN')
       if (sortBy === 'size') return b.sizeGb - a.sizeGb
       return b.rating - a.rating || b.year - a.year
     })
-  }, [section, searchQuery, activeTag, activeActor, resolutionFilter, sortBy])
+  }, [realPublicMode, section, demoRecentIds, searchQuery, activeTag, activeActor, resolutionFilter, sortBy])
 
-  const totalPages = Math.max(1, Math.ceil(filteredMovies.length / PAGE_SIZE))
-  const safePage = Math.min(page, totalPages)
-  const pagedMovies = useMemo(
-    () => filteredMovies.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
-    [filteredMovies, safePage],
+  const filteredPublicLocalMovies = useMemo(() => {
+    if (!realPublicMode || (section !== 'favorites' && section !== 'history')) return []
+    const sourceList = section === 'favorites' ? publicFavorites : publicRecent
+    const q = searchQuery.trim().toLowerCase()
+    return sourceList.filter(movie => {
+      if (activeTag && !movie.genres.includes(activeTag)) return false
+      if (resolutionFilter !== 'all' && movie.resolutionLabel !== resolutionFilter) return false
+      if (!q) return true
+      return movie.title.toLowerCase().includes(q)
+        || (movie.originalTitle?.toLowerCase().includes(q) ?? false)
+        || (movie.director?.toLowerCase().includes(q) ?? false)
+        || movie.genres.some(g => g.toLowerCase().includes(q))
+    })
+  }, [realPublicMode, section, publicFavorites, publicRecent, searchQuery, activeTag, resolutionFilter])
+
+  const demoTotalPages = Math.max(1, Math.ceil(filteredDemoMovies.length / pageSize))
+  const safeDemoPage = Math.min(page, demoTotalPages)
+  const pagedDemoMovies = useMemo(
+    () => filteredDemoMovies.slice((safeDemoPage - 1) * pageSize, safeDemoPage * pageSize),
+    [filteredDemoMovies, safeDemoPage, pageSize],
   )
+
+  const publicTotalPages = Math.max(1, Math.ceil((publicPageData?.total ?? 0) / pageSize))
+  const safePublicPage = Math.min(page, publicTotalPages)
 
   const submitUnlock = async () => {
     if (!password) {
@@ -420,28 +843,31 @@ export default function CamouflageWorkspace({
     }
   }
 
-  const openMovie = (movie: DemoMovie) => {
+  const openDemoMovie = (movie: DemoMovie) => {
     setPlayFailed(false)
-    setSelectedMovie(movie)
+    setSelectedDemoMovie(movie)
+    scrollMainTop()
+  }
+
+  const openPublicMovie = (movieId: number) => {
+    setSelectedPublicMovieId(movieId)
     scrollMainTop()
   }
 
   const navigateSection = (next: CamoSection) => {
-    setSelectedMovie(null)
+    setSelectedDemoMovie(null)
+    setSelectedPublicMovieId(null)
     setSection(next)
     setActiveTag('')
     setActiveActor('')
+    setActiveActorId(null)
     setResolutionFilter('all')
     setPage(1)
     setMobileDrawerOpen(false)
     scrollMainTop()
   }
 
-  const cardGridSx = orientation === 'portrait'
-    ? { display: 'grid', gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', sm: 'repeat(auto-fill, minmax(185px, 1fr))' }, gap: 1.75 }
-    : { display: 'grid', gridTemplateColumns: { xs: 'repeat(1, minmax(0, 1fr))', sm: 'repeat(auto-fill, minmax(290px, 1fr))' }, gap: 1.75 }
-
-  const renderMovieCard = (movie: DemoMovie) => (
+  const renderDemoMovieCard = (movie: DemoMovie) => (
     <Card
       key={movie.id}
       variant="outlined"
@@ -456,7 +882,7 @@ export default function CamouflageWorkspace({
         },
       }}
     >
-      <CardActionArea onClick={() => openMovie(movie)}>
+      <CardActionArea onClick={() => openDemoMovie(movie)}>
         <DemoPosterSvg movie={movie} orientation={orientation}/>
         <CardContent sx={{ px: 1.25, py: 1, '&:last-child': { pb: 1 } }}>
           <Typography variant="body2" noWrap sx={{ fontWeight: 700, fontSize: '0.86rem', lineHeight: 1.35 }}>
@@ -469,6 +895,42 @@ export default function CamouflageWorkspace({
             <Typography variant="caption" color="text.secondary" sx={{ fontVariantNumeric: 'tabular-nums', flexShrink: 0 }}>
               {movie.sizeGb.toFixed(1)} GB
             </Typography>
+          </Box>
+        </CardContent>
+      </CardActionArea>
+    </Card>
+  )
+
+  const renderPublicMovieCard = (movie: PublicCinemaMovieCard) => (
+    <Card
+      key={movie.id}
+      variant="outlined"
+      sx={{
+        borderRadius: 2,
+        overflow: 'hidden',
+        transition: 'transform 160ms ease, border-color 160ms ease, box-shadow 160ms ease',
+        '&:hover': {
+          transform: 'translateY(-2px)',
+          borderColor: 'primary.main',
+          boxShadow: t => `0 8px 22px ${alpha(t.palette.common.black, t.palette.mode === 'dark' ? 0.35 : 0.1)}`,
+        },
+      }}
+    >
+      <CardActionArea onClick={() => openPublicMovie(movie.id)}>
+        <PublicPosterImage movie={movie} orientation={orientation}/>
+        <CardContent sx={{ px: 1.25, py: 1, '&:last-child': { pb: 1 } }}>
+          <Typography variant="body2" noWrap sx={{ fontWeight: 700, fontSize: '0.86rem', lineHeight: 1.35 }}>
+            {movie.title}
+          </Typography>
+          <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, mt: 0.35 }}>
+            <Typography variant="caption" color="text.secondary" noWrap sx={{ fontVariantNumeric: 'tabular-nums' }}>
+              {[movie.year ? String(movie.year) : '', formatDurationMin(movie.durationSeconds)].filter(Boolean).join(' · ') || '普通电影'}
+            </Typography>
+            {movie.fileSizeBytes > 0 && (
+              <Typography variant="caption" color="text.secondary" sx={{ fontVariantNumeric: 'tabular-nums', flexShrink: 0 }}>
+                {formatBytes(movie.fileSizeBytes)}
+              </Typography>
+            )}
           </Box>
         </CardContent>
       </CardActionArea>
@@ -495,59 +957,101 @@ export default function CamouflageWorkspace({
       </Box>
       <Divider/>
       <Box sx={{ px: 1.25, pt: 1.25 }}>
-        <TextField
+        <OutlinedInput
           size="small"
           fullWidth
           placeholder="全局搜索 ( / )"
           value={searchQuery}
+          inputProps={{ 'aria-label': '全局搜索' }}
           onChange={event => {
             setSearchQuery(event.target.value)
-            setSelectedMovie(null)
+            setSelectedDemoMovie(null)
+            setSelectedPublicMovieId(null)
             setPage(1)
-            if (section !== 'media' && section !== 'favorites') setSection('media')
+            if (section === 'actors') setSection('media')
           }}
-          slotProps={{
-            input: {
-              startAdornment: (
-                <InputAdornment position="start">
-                  <SearchRoundedIcon fontSize="small" sx={{ color: 'text.secondary' }}/>
-                </InputAdornment>
-              ),
-            },
-          }}
+          startAdornment={
+            <InputAdornment position="start">
+              <SearchRoundedIcon fontSize="small"/>
+            </InputAdornment>
+          }
+          endAdornment={searchQuery ? (
+            <InputAdornment position="end">
+              <IconButton size="small" edge="end" aria-label="清空搜索" onClick={() => { setSearchQuery(''); setPage(1) }}>
+                <CloseRoundedIcon sx={{ fontSize: 16 }}/>
+              </IconButton>
+            </InputAdornment>
+          ) : undefined}
         />
       </Box>
       <Box sx={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
         <List sx={{ px: 1.1, py: 1 }}>
-          {NAV_ITEMS.map(item => (
+          {navItems.map(item => (
             <ListItemButton
               key={item.key}
-              selected={!selectedMovie && section === item.key}
+              selected={!selectedDemoMovie && !selectedPublicMovieId && section === item.key}
               onClick={() => navigateSection(item.key)}
-              sx={{ borderRadius: 1.75, mb: 0.35, py: 0.85 }}
+              sx={t => {
+                const dark = t.palette.mode === 'dark'
+                return {
+                  position: 'relative',
+                  borderRadius: 2.25,
+                  mb: 0.45,
+                  py: 0.82,
+                  px: 1.25,
+                  '&:hover': { transform: 'translateX(2px)' },
+                  '&.Mui-selected': {
+                    bgcolor: alpha(t.palette.primary.main, dark ? 0.18 : 0.11),
+                    color: 'primary.main',
+                    '& .MuiListItemText-primary': { fontWeight: 750 },
+                    '&::before': {
+                      content: '""',
+                      position: 'absolute',
+                      left: -4,
+                      top: 7,
+                      bottom: 7,
+                      width: 3.5,
+                      borderRadius: 99,
+                      bgcolor: 'primary.main',
+                      boxShadow: dark ? `0 0 10px ${alpha(t.palette.primary.main, 0.65)}` : 'none',
+                    },
+                  },
+                  '&.Mui-selected:hover': { bgcolor: alpha(t.palette.primary.main, dark ? 0.24 : 0.16) },
+                  '@media (prefers-reduced-motion: reduce)': { transition: 'none', '&:hover': { transform: 'none' } },
+                }
+              }}
             >
-              <ListItemIcon sx={{ minWidth: 34, color: !selectedMovie && section === item.key ? 'primary.main' : 'text.secondary' }}>
-                {item.icon}
-              </ListItemIcon>
-              <ListItemText
-                primary={item.label}
-                slotProps={{ primary: { variant: 'body2', sx: { fontWeight: !selectedMovie && section === item.key ? 700 : 500 } } }}
-              />
+              <ListItemIcon sx={{ minWidth: 34 }}>{item.icon}</ListItemIcon>
+              <ListItemText primary={item.label}/>
             </ListItemButton>
           ))}
         </List>
       </Box>
       <Divider/>
-      <Box sx={{ px: 2, py: 1.25, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+      <Box sx={{ px: 1.75, py: 1.1, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1 }}>
         <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', fontVariantNumeric: 'tabular-nums' }}>
           LMM {buildInfo.version}{buildInfo.devTag ? ` ${buildInfo.devTag}` : ''}
         </Typography>
-        <Typography variant="caption" sx={{ fontWeight: 600, color: 'success.main' }}>
-          在线
-        </Typography>
+        <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center' }}>
+          <Tooltip title={mode === 'dark' ? '切换浅色外观' : '切换深色外观'}>
+            <IconButton
+              size="small"
+              aria-label={mode === 'dark' ? '切换浅色外观' : '切换深色外观'}
+              onClick={() => setMode(mode === 'dark' ? 'light' : 'dark')}
+              sx={{ color: 'text.secondary' }}
+            >
+              {mode === 'dark' ? <LightModeRoundedIcon sx={{ fontSize: 16 }}/> : <DarkModeRoundedIcon sx={{ fontSize: 16 }}/>}
+            </IconButton>
+          </Tooltip>
+          <Typography variant="caption" sx={{ fontWeight: 600, color: 'success.main' }}>
+            在线
+          </Typography>
+        </Stack>
       </Box>
     </Box>
   )
+
+  const inDetailView = Boolean(selectedPublicMovieId || selectedDemoMovie)
 
   return (
     <Box sx={{ display: 'flex', minHeight: '100vh', bgcolor: 'background.default', color: 'text.primary' }}>
@@ -613,394 +1117,711 @@ export default function CamouflageWorkspace({
           minWidth: 0,
           px: { xs: 1.5, md: 2.25 },
           pt: isMobile ? 7.5 : 0,
-          pb: 4,
+          pb: isMobile ? 9 : 4,
         }}
       >
-        {/* Full-Width Movie Detail View (matches MovieDetailPage ambient hero) */}
-        {selectedMovie ? (
-          <Stack spacing={2.5} sx={{ pt: 2 }}>
-            <Box>
-              <Button
-                size="small"
-                variant="outlined"
-                color="inherit"
-                startIcon={<ArrowBackRoundedIcon/>}
-                onClick={() => setSelectedMovie(null)}
-                sx={{ borderColor: 'divider', borderRadius: 2 }}
-              >
-                返回{section === 'favorites' ? '收藏' : '影片墙'}
-              </Button>
-            </Box>
-            <Paper
-              variant="outlined"
-              sx={{
-                position: 'relative',
-                overflow: 'hidden',
-                borderRadius: 3,
-                p: { xs: 2, md: 3 },
-                background: t => `linear-gradient(135deg, ${alpha(selectedMovie.colors[1], t.palette.mode === 'dark' ? 0.32 : 0.14)} 0%, ${alpha(t.palette.background.paper, 0.94)} 68%)`,
-              }}
-            >
-              <Stack direction={{ xs: 'column', md: 'row' }} spacing={3} sx={{ alignItems: { md: 'flex-start' } }}>
-                <Box sx={{ width: { xs: 190, sm: 220, md: 240 }, flexShrink: 0, borderRadius: 2.25, overflow: 'hidden', border: 1, borderColor: 'divider', boxShadow: 4 }}>
-                  <DemoPosterSvg movie={selectedMovie} orientation="portrait"/>
-                </Box>
-                <Stack spacing={1.75} sx={{ flex: 1, minWidth: 0 }}>
-                  <Box>
-                    <Typography variant="h4" sx={{ fontWeight: 850, letterSpacing: '-0.02em', lineHeight: 1.2 }}>
-                      {selectedMovie.title}
-                    </Typography>
-                    <Typography variant="subtitle1" color="text.secondary" sx={{ mt: 0.35 }}>
-                      {selectedMovie.enTitle}
-                    </Typography>
-                  </Box>
-                  <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
-                    <Chip size="small" color="warning" label={`★ ${selectedMovie.rating.toFixed(1)}`} sx={{ fontWeight: 800 }}/>
-                    <Chip size="small" variant="outlined" label={`${selectedMovie.year} 年`}/>
-                    <Chip size="small" variant="outlined" label={`${selectedMovie.runtimeMin} 分钟`}/>
-                    <Chip size="small" variant="outlined" label={selectedMovie.resolution}/>
-                    <Chip size="small" variant="outlined" label={`${selectedMovie.sizeGb.toFixed(1)} GB`}/>
-                  </Stack>
-                  <Stack direction="row" spacing={1.25} sx={{ alignItems: 'center', pt: 0.5, flexWrap: 'wrap' }}>
-                    <Button
-                      variant="contained"
-                      startIcon={<PlayArrowRoundedIcon/>}
-                      onClick={() => setPlayFailed(true)}
-                      sx={{ flexShrink: 0, whiteSpace: 'nowrap', borderRadius: 2, px: 2.5 }}
-                    >
-                      播放
-                    </Button>
-                    {playFailed && (
-                      <Typography
-                        variant="caption"
+        <Box ref={gridContainerRef} sx={{ width: '100%', minWidth: 0 }}>
+          {!publicProbeDone ? (
+            <Stack sx={{ py: 12, alignItems: 'center', justifyContent: 'center' }} spacing={1.5}>
+              <CircularProgress size={28}/>
+              <Typography variant="caption" color="text.secondary">正在加载影音库…</Typography>
+            </Stack>
+          ) : realPublicMode && selectedPublicMovieId ? (
+            /* Real Public Cinema Movie Detail View */
+            <Stack spacing={2.5} sx={{ pt: 2 }}>
+              <Box>
+                <Button
+                  size="small"
+                  variant="outlined"
+                  color="inherit"
+                  startIcon={<ArrowBackRoundedIcon/>}
+                  onClick={() => setSelectedPublicMovieId(null)}
+                  sx={{ borderColor: 'divider', borderRadius: 2 }}
+                >
+                  返回影片墙
+                </Button>
+              </Box>
+              {detailLoading || !selectedPublicDetail ? (
+                <Stack sx={{ py: 10, alignItems: 'center' }}><CircularProgress size={28}/></Stack>
+              ) : (
+                <>
+                  <Paper
+                    variant="outlined"
+                    sx={{
+                      position: 'relative',
+                      overflow: 'hidden',
+                      borderRadius: 3,
+                      p: { xs: 2, md: 3 },
+                      background: t => `linear-gradient(135deg, ${alpha(paletteForId(selectedPublicDetail.id)[1], t.palette.mode === 'dark' ? 0.28 : 0.12)} 0%, ${alpha(t.palette.background.paper, 0.95)} 70%)`,
+                    }}
+                  >
+                    {selectedPublicDetail.fanartUrl && (
+                      <Box
+                        component="img"
+                        src={bridge.resolvePublicCinemaUrl(selectedPublicDetail.fanartUrl)}
+                        alt=""
+                        aria-hidden
                         sx={{
-                          px: 1.5,
-                          py: 0.65,
-                          borderRadius: 1.5,
-                          border: 1,
-                          borderColor: 'divider',
-                          color: 'text.secondary',
-                          bgcolor: t => alpha(t.palette.background.paper, 0.72),
-                        }}
-                      >
-                        连接失败
-                      </Typography>
-                    )}
-                  </Stack>
-                  <Typography variant="body1" sx={{ lineHeight: 1.75, maxWidth: 820 }}>
-                    {selectedMovie.summary}
-                  </Typography>
-                  <Divider/>
-                  <Stack spacing={1}>
-                    <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
-                      <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700, minWidth: 44 }}>导演</Typography>
-                      <Chip
-                        size="small"
-                        variant="outlined"
-                        clickable
-                        label={selectedMovie.director}
-                        onClick={() => {
-                          setSelectedMovie(null)
-                          setActiveActor(selectedMovie.director)
-                          setSection('media')
-                          setPage(1)
+                          position: 'absolute',
+                          inset: 0,
+                          width: '100%',
+                          height: '100%',
+                          objectFit: 'cover',
+                          opacity: theme.palette.mode === 'dark' ? 0.18 : 0.1,
+                          filter: 'blur(18px)',
+                          transform: 'scale(1.08)',
+                          pointerEvents: 'none',
                         }}
                       />
+                    )}
+                    <Stack direction={{ xs: 'column', md: 'row' }} spacing={3} sx={{ position: 'relative', zIndex: 1, alignItems: { md: 'flex-start' } }}>
+                      <Box sx={{ width: { xs: 190, sm: 220, md: 240 }, flexShrink: 0, borderRadius: 2.25, overflow: 'hidden', border: 1, borderColor: 'divider', boxShadow: 4 }}>
+                        <PublicPosterImage
+                          movie={{
+                            id: selectedPublicDetail.id,
+                            title: selectedPublicDetail.title,
+                            originalTitle: selectedPublicDetail.originalTitle,
+                            releaseDate: selectedPublicDetail.releaseDate,
+                            year: selectedPublicDetail.year,
+                            durationSeconds: selectedPublicDetail.durationSeconds,
+                            rating: selectedPublicDetail.rating,
+                            resolutionLabel: selectedPublicDetail.resolutionLabel,
+                            fileSizeBytes: selectedPublicDetail.fileSizeBytes,
+                            genres: selectedPublicDetail.genres,
+                            director: selectedPublicDetail.director,
+                            hasCover: selectedPublicDetail.hasCover,
+                            coverUrl: selectedPublicDetail.coverUrl,
+                            fanartUrl: selectedPublicDetail.fanartUrl,
+                            tmdbId: selectedPublicDetail.tmdbId,
+                            playable: selectedPublicDetail.mediaFiles.length > 0,
+                          }}
+                          orientation="portrait"
+                        />
+                      </Box>
+                      <Stack spacing={1.75} sx={{ flex: 1, minWidth: 0 }}>
+                        <Box>
+                          <Typography variant="h4" sx={{ fontWeight: 850, letterSpacing: '-0.02em', lineHeight: 1.2 }}>
+                            {selectedPublicDetail.title}
+                          </Typography>
+                          {selectedPublicDetail.originalTitle && selectedPublicDetail.originalTitle !== selectedPublicDetail.title && (
+                            <Typography variant="subtitle1" color="text.secondary" sx={{ mt: 0.35 }}>
+                              {selectedPublicDetail.originalTitle}
+                            </Typography>
+                          )}
+                        </Box>
+                        <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
+                          {selectedPublicDetail.rating > 0 && (
+                            <Chip size="small" color="warning" label={`★ ${selectedPublicDetail.rating.toFixed(1)}`} sx={{ fontWeight: 800 }}/>
+                          )}
+                          {selectedPublicDetail.year && <Chip size="small" variant="outlined" label={`${selectedPublicDetail.year} 年`}/>}
+                          {selectedPublicDetail.durationSeconds > 0 && <Chip size="small" variant="outlined" label={formatDurationMin(selectedPublicDetail.durationSeconds)}/>}
+                          {selectedPublicDetail.resolutionLabel && <Chip size="small" variant="outlined" label={selectedPublicDetail.resolutionLabel}/>}
+                          {selectedPublicDetail.fileSizeBytes > 0 && <Chip size="small" variant="outlined" label={formatBytes(selectedPublicDetail.fileSizeBytes)}/>}
+                          {selectedPublicDetail.country && <Chip size="small" variant="outlined" label={selectedPublicDetail.country}/>}
+                        </Stack>
+                        <Stack direction="row" spacing={1.25} useFlexGap sx={{ alignItems: 'center', pt: 0.5, flexWrap: 'wrap' }}>
+                          <Button
+                            variant="contained"
+                            size="medium"
+                            startIcon={<PlayArrowRoundedIcon/>}
+                            disabled={selectedPublicDetail.mediaFiles.length === 0}
+                            onClick={() => {
+                              recordPublicRecent(selectedPublicDetail)
+                              setPlayerOpen(true)
+                            }}
+                            sx={{ flexShrink: 0, whiteSpace: 'nowrap', borderRadius: 2, px: 2.75 }}
+                          >
+                            立即播放
+                          </Button>
+                          <Button
+                            variant={publicFavorites.some(f => f.id === selectedPublicDetail.id) ? 'contained' : 'outlined'}
+                            color={publicFavorites.some(f => f.id === selectedPublicDetail.id) ? 'error' : 'inherit'}
+                            size="medium"
+                            startIcon={publicFavorites.some(f => f.id === selectedPublicDetail.id) ? <FavoriteRoundedIcon/> : <FavoriteBorderRoundedIcon/>}
+                            onClick={() => togglePublicFavorite(selectedPublicDetail)}
+                            sx={{ flexShrink: 0, whiteSpace: 'nowrap', borderRadius: 2, borderColor: 'divider' }}
+                          >
+                            {publicFavorites.some(f => f.id === selectedPublicDetail.id) ? '已收藏' : '收藏'}
+                          </Button>
+                          {selectedPublicDetail.mediaFiles.length > 1 && (
+                            <Select
+                              size="small"
+                              value={selectedPlayFileId ?? selectedPublicDetail.mediaFiles[0]?.id ?? ''}
+                              onChange={e => setSelectedPlayFileId(Number(e.target.value))}
+                              sx={{ minWidth: 160, fontSize: '0.82rem' }}
+                            >
+                              {selectedPublicDetail.mediaFiles.map((file, idx) => (
+                                <MenuItem key={file.id} value={file.id}>
+                                  {file.fileName || `版本 ${idx + 1}`} ({file.resolutionLabel})
+                                </MenuItem>
+                              ))}
+                            </Select>
+                          )}
+                        </Stack>
+                        {selectedPublicDetail.description && (
+                          <Typography variant="body1" sx={{ lineHeight: 1.75, maxWidth: 840 }}>
+                            {selectedPublicDetail.description}
+                          </Typography>
+                        )}
+                        <Divider/>
+                        <Stack spacing={1}>
+                          {selectedPublicDetail.director && (
+                            <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
+                              <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700, minWidth: 48 }}>导演</Typography>
+                              <Chip size="small" variant="outlined" label={selectedPublicDetail.director}/>
+                            </Stack>
+                          )}
+                          {selectedPublicDetail.studio && (
+                            <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
+                              <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700, minWidth: 48 }}>制片</Typography>
+                              <Chip size="small" variant="outlined" label={selectedPublicDetail.studio}/>
+                            </Stack>
+                          )}
+                          {selectedPublicDetail.series && (
+                            <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
+                              <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700, minWidth: 48 }}>系列</Typography>
+                              <Chip size="small" variant="outlined" label={selectedPublicDetail.series}/>
+                            </Stack>
+                          )}
+                          {selectedPublicDetail.genres.length > 0 && (
+                            <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
+                              <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700, minWidth: 48 }}>类型</Typography>
+                              {selectedPublicDetail.genres.map(g => (
+                                <Chip
+                                  key={g}
+                                  size="small"
+                                  clickable
+                                  label={g}
+                                  onClick={() => {
+                                    setSelectedPublicMovieId(null)
+                                    setActiveTag(g)
+                                    setSection('media')
+                                    setPage(1)
+                                  }}
+                                />
+                              ))}
+                            </Stack>
+                          )}
+                        </Stack>
+                      </Stack>
                     </Stack>
+                  </Paper>
+
+                  {selectedPublicDetail.actors.length > 0 && (
+                    <Stack spacing={1.25}>
+                      <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>演职员</Typography>
+                      <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'repeat(3, minmax(0, 1fr))', sm: 'repeat(auto-fill, minmax(132px, 1fr))' }, gap: 1.5 }}>
+                        {selectedPublicDetail.actors.map(actor => (
+                          <Card key={actor.id} variant="outlined" sx={{ borderRadius: 2, overflow: 'hidden' }}>
+                            <CardActionArea onClick={() => {
+                              setSelectedPublicMovieId(null)
+                              setActiveActorId(actor.id)
+                              setActiveActor(actor.name)
+                              setSection('media')
+                              setPage(1)
+                            }}>
+                              <PublicActorAvatar actor={actor}/>
+                            </CardActionArea>
+                          </Card>
+                        ))}
+                      </Box>
+                    </Stack>
+                  )}
+
+                  {selectedPublicDetail.stills.length > 0 && (
+                    <Stack spacing={1.25}>
+                      <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>剧照与画面</Typography>
+                      <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', sm: 'repeat(auto-fill, minmax(220px, 1fr))' }, gap: 1.25 }}>
+                        {selectedPublicDetail.stills.map(still => {
+                          const url = bridge.resolvePublicCinemaUrl(still.url)
+                          return (
+                            <Box
+                              key={still.id}
+                              component="img"
+                              src={url}
+                              alt="剧照"
+                              loading="lazy"
+                              onClick={() => setStillPreviewUrl(url)}
+                              sx={{
+                                width: '100%',
+                                aspectRatio: '16 / 9',
+                                objectFit: 'cover',
+                                borderRadius: 2,
+                                cursor: 'pointer',
+                                border: 1,
+                                borderColor: 'divider',
+                                transition: 'transform 160ms ease',
+                                '&:hover': { transform: 'scale(1.02)' },
+                              }}
+                            />
+                          )
+                        })}
+                      </Box>
+                    </Stack>
+                  )}
+                </>
+              )}
+            </Stack>
+          ) : selectedDemoMovie ? (
+            /* Demo 60-Movie Fallback Detail View */
+            <Stack spacing={2.5} sx={{ pt: 2 }}>
+              <Box>
+                <Button
+                  size="small"
+                  variant="outlined"
+                  color="inherit"
+                  startIcon={<ArrowBackRoundedIcon/>}
+                  onClick={() => setSelectedDemoMovie(null)}
+                  sx={{ borderColor: 'divider', borderRadius: 2 }}
+                >
+                  返回{section === 'favorites' ? '收藏' : '影片墙'}
+                </Button>
+              </Box>
+              <Paper
+                variant="outlined"
+                sx={{
+                  position: 'relative',
+                  overflow: 'hidden',
+                  borderRadius: 3,
+                  p: { xs: 2, md: 3 },
+                  background: t => `linear-gradient(135deg, ${alpha(selectedDemoMovie.colors[1], t.palette.mode === 'dark' ? 0.32 : 0.14)} 0%, ${alpha(t.palette.background.paper, 0.94)} 68%)`,
+                }}
+              >
+                <Stack direction={{ xs: 'column', md: 'row' }} spacing={3} sx={{ alignItems: { md: 'flex-start' } }}>
+                  <Box sx={{ width: { xs: 190, sm: 220, md: 240 }, flexShrink: 0, borderRadius: 2.25, overflow: 'hidden', border: 1, borderColor: 'divider', boxShadow: 4 }}>
+                    <DemoPosterSvg movie={selectedDemoMovie} orientation="portrait"/>
+                  </Box>
+                  <Stack spacing={1.75} sx={{ flex: 1, minWidth: 0 }}>
+                    <Box>
+                      <Typography variant="h4" sx={{ fontWeight: 850, letterSpacing: '-0.02em', lineHeight: 1.2 }}>
+                        {selectedDemoMovie.title}
+                      </Typography>
+                      <Typography variant="subtitle1" color="text.secondary" sx={{ mt: 0.35 }}>
+                        {selectedDemoMovie.enTitle}
+                      </Typography>
+                    </Box>
                     <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
-                      <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700, minWidth: 44 }}>主演</Typography>
-                      {selectedMovie.cast.map(person => (
+                      <Chip size="small" color="warning" label={`★ ${selectedDemoMovie.rating.toFixed(1)}`} sx={{ fontWeight: 800 }}/>
+                      <Chip size="small" variant="outlined" label={`${selectedDemoMovie.year} 年`}/>
+                      <Chip size="small" variant="outlined" label={`${selectedDemoMovie.runtimeMin} 分钟`}/>
+                      <Chip size="small" variant="outlined" label={selectedDemoMovie.resolution}/>
+                      <Chip size="small" variant="outlined" label={`${selectedDemoMovie.sizeGb.toFixed(1)} GB`}/>
+                    </Stack>
+                    <Stack direction="row" spacing={1.25} sx={{ alignItems: 'center', pt: 0.5, flexWrap: 'wrap' }}>
+                      <Button
+                        variant="contained"
+                        startIcon={<PlayArrowRoundedIcon/>}
+                        onClick={() => {
+                          recordDemoRecent(selectedDemoMovie.id)
+                          setPlayFailed(true)
+                        }}
+                        sx={{ flexShrink: 0, whiteSpace: 'nowrap', borderRadius: 2, px: 2.5 }}
+                      >
+                        播放
+                      </Button>
+                      {playFailed && (
+                        <Typography
+                          variant="caption"
+                          sx={{
+                            px: 1.5,
+                            py: 0.65,
+                            borderRadius: 1.5,
+                            border: 1,
+                            borderColor: 'divider',
+                            color: 'text.secondary',
+                            bgcolor: t => alpha(t.palette.background.paper, 0.72),
+                          }}
+                        >
+                          连接失败
+                        </Typography>
+                      )}
+                    </Stack>
+                    <Typography variant="body1" sx={{ lineHeight: 1.75, maxWidth: 820 }}>
+                      {selectedDemoMovie.summary}
+                    </Typography>
+                    <Divider/>
+                    <Stack spacing={1}>
+                      <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
+                        <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700, minWidth: 44 }}>导演</Typography>
                         <Chip
-                          key={person}
                           size="small"
                           variant="outlined"
                           clickable
-                          label={person}
+                          label={selectedDemoMovie.director}
                           onClick={() => {
-                            setSelectedMovie(null)
-                            setActiveActor(person)
+                            setSelectedDemoMovie(null)
+                            setActiveActor(selectedDemoMovie.director)
                             setSection('media')
                             setPage(1)
                           }}
                         />
-                      ))}
-                    </Stack>
-                    <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
-                      <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700, minWidth: 44 }}>类型</Typography>
-                      {selectedMovie.tags.map(tag => (
-                        <Chip
-                          key={tag}
-                          size="small"
-                          clickable
-                          label={tag}
-                          onClick={() => {
-                            setSelectedMovie(null)
-                            setActiveTag(tag)
-                            setSection('media')
-                            setPage(1)
-                          }}
-                        />
-                      ))}
+                      </Stack>
+                      <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
+                        <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700, minWidth: 44 }}>主演</Typography>
+                        {selectedDemoMovie.cast.map(person => (
+                          <Chip
+                            key={person}
+                            size="small"
+                            variant="outlined"
+                            clickable
+                            label={person}
+                            onClick={() => {
+                              setSelectedDemoMovie(null)
+                              setActiveActor(person)
+                              setSection('media')
+                              setPage(1)
+                            }}
+                          />
+                        ))}
+                      </Stack>
+                      <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
+                        <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700, minWidth: 44 }}>类型</Typography>
+                        {selectedDemoMovie.tags.map(tag => (
+                          <Chip
+                            key={tag}
+                            size="small"
+                            clickable
+                            label={tag}
+                            onClick={() => {
+                              setSelectedDemoMovie(null)
+                              setActiveTag(tag)
+                              setSection('media')
+                              setPage(1)
+                            }}
+                          />
+                        ))}
+                      </Stack>
                     </Stack>
                   </Stack>
                 </Stack>
-              </Stack>
-            </Paper>
-          </Stack>
-        ) : (
-          <>
-            {section === 'home' && (
-              <Stack spacing={2.5} sx={{ pt: 2.25 }}>
-                <Box>
-                  <Typography variant="h5" sx={{ fontWeight: 800 }}>首页</Typography>
-                  <Typography variant="body2" color="text.secondary">
-                    本地影音库 · 共收录 {CAMOUFLAGE_DEMO_MOVIES.length} 部影片与纪录片
-                  </Typography>
-                </Box>
-                <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'repeat(2, 1fr)', sm: 'repeat(4, 1fr)' }, gap: 1.5 }}>
-                  {[
-                    { label: '全部影片', value: String(CAMOUFLAGE_DEMO_MOVIES.length) },
-                    { label: '影人档案', value: String(DEMO_PEOPLE.length) },
-                    { label: '4K 超清', value: String(CAMOUFLAGE_DEMO_MOVIES.filter(m => m.resolution === '4K').length) },
-                    { label: '我的收藏', value: String(CAMOUFLAGE_DEMO_MOVIES.filter(m => m.favorite).length) },
-                  ].map(card => (
-                    <Paper key={card.label} variant="outlined" sx={{ p: 2, borderRadius: 2.25 }}>
-                      <Typography variant="caption" color="text.secondary">{card.label}</Typography>
-                      <Typography variant="h5" sx={{ fontWeight: 800, mt: 0.5, fontVariantNumeric: 'tabular-nums' }}>{card.value}</Typography>
-                    </Paper>
-                  ))}
-                </Box>
-                <Stack spacing={1.25}>
-                  <Stack direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between' }}>
-                    <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>高分精选</Typography>
-                    <Button size="small" onClick={() => navigateSection('media')}>查看全部 {CAMOUFLAGE_DEMO_MOVIES.length} 部</Button>
-                  </Stack>
-                  <Box sx={cardGridSx}>
-                    {CAMOUFLAGE_DEMO_MOVIES.slice(0, 12).map(renderMovieCard)}
+              </Paper>
+            </Stack>
+          ) : !inDetailView && (
+            <>
+              {section === 'actors' && (
+                <Stack spacing={2} sx={{ pt: 2.25 }}>
+                  <Box>
+                    <Typography variant="h5" sx={{ fontWeight: 800 }}>演员</Typography>
+                    <Typography variant="body2" color="text.secondary">
+                      共 {realPublicMode ? publicActors.length : DEMO_PEOPLE.length} 位影人 · 点击查看关联影片
+                    </Typography>
                   </Box>
-                </Stack>
-              </Stack>
-            )}
-
-            {section === 'actors' && (
-              <Stack spacing={2} sx={{ pt: 2.25 }}>
-                <Box>
-                  <Typography variant="h5" sx={{ fontWeight: 800 }}>演员</Typography>
-                  <Typography variant="body2" color="text.secondary">
-                    共 {DEMO_PEOPLE.length} 位影人 · 点击查看关联影片
-                  </Typography>
-                </Box>
-                <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', sm: 'repeat(auto-fill, minmax(168px, 1fr))' }, gap: 1.75 }}>
-                  {DEMO_PEOPLE.map(person => (
-                    <Card
-                      key={person.name}
-                      variant="outlined"
-                      sx={{
-                        borderRadius: 2.25,
-                        overflow: 'hidden',
-                        transition: 'transform 160ms ease, border-color 160ms ease',
-                        '&:hover': { transform: 'translateY(-2px)', borderColor: 'primary.main' },
-                      }}
-                    >
-                      <CardActionArea
-                        onClick={() => {
-                          setActiveActor(person.name)
-                          setSection('media')
-                          setPage(1)
+                  <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', sm: 'repeat(auto-fill, minmax(168px, 1fr))' }, gap: 1.75 }}>
+                    {realPublicMode ? publicActors.map(actor => (
+                      <Card
+                        key={actor.id}
+                        variant="outlined"
+                        sx={{
+                          borderRadius: 2.25,
+                          overflow: 'hidden',
+                          transition: 'transform 160ms ease, border-color 160ms ease',
+                          '&:hover': { transform: 'translateY(-2px)', borderColor: 'primary.main' },
                         }}
                       >
-                        <Box
-                          sx={{
-                            aspectRatio: '4 / 5',
-                            display: 'grid',
-                            placeItems: 'center',
-                            position: 'relative',
-                            background: `linear-gradient(145deg, ${person.colors[0]} 0%, ${person.colors[1]} 65%, ${person.colors[2]} 100%)`,
+                        <CardActionArea
+                          onClick={() => {
+                            setActiveActorId(actor.id)
+                            setActiveActor(actor.name)
+                            setSection('media')
+                            setPage(1)
                           }}
                         >
-                          <Typography sx={{ fontSize: '2.5rem', fontWeight: 800, color: 'rgba(255,255,255,0.9)', userSelect: 'none' }}>
-                            {person.name.slice(0, 1)}
-                          </Typography>
+                          <PublicActorAvatar actor={actor}/>
+                        </CardActionArea>
+                      </Card>
+                    )) : DEMO_PEOPLE.map(person => (
+                      <Card
+                        key={person.name}
+                        variant="outlined"
+                        sx={{
+                          borderRadius: 2.25,
+                          overflow: 'hidden',
+                          transition: 'transform 160ms ease, border-color 160ms ease',
+                          '&:hover': { transform: 'translateY(-2px)', borderColor: 'primary.main' },
+                        }}
+                      >
+                        <CardActionArea
+                          onClick={() => {
+                            setActiveActor(person.name)
+                            setSection('media')
+                            setPage(1)
+                          }}
+                        >
                           <Box
                             sx={{
-                              position: 'absolute',
-                              inset: 'auto 0 0 0',
-                              px: 1.25,
-                              py: 1,
-                              background: 'linear-gradient(180deg, transparent 0%, rgba(0,0,0,0.72) 100%)',
-                              color: '#fff',
+                              aspectRatio: '4 / 5',
+                              display: 'grid',
+                              placeItems: 'center',
+                              position: 'relative',
+                              background: `linear-gradient(145deg, ${person.colors[0]} 0%, ${person.colors[1]} 65%, ${person.colors[2]} 100%)`,
                             }}
                           >
-                            <Typography variant="body2" noWrap sx={{ fontWeight: 700, fontSize: '0.84rem' }}>{person.name}</Typography>
-                            <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.8)', display: 'block' }}>
-                              {person.role} · {person.count} 部作品
+                            <Typography sx={{ fontSize: '2.5rem', fontWeight: 800, color: 'rgba(255,255,255,0.9)', userSelect: 'none' }}>
+                              {person.name.slice(0, 1)}
                             </Typography>
+                            <Box
+                              sx={{
+                                position: 'absolute',
+                                inset: 'auto 0 0 0',
+                                px: 1.25,
+                                py: 1,
+                                background: 'linear-gradient(180deg, transparent 0%, rgba(0,0,0,0.72) 100%)',
+                                color: '#fff',
+                              }}
+                            >
+                              <Typography variant="body2" noWrap sx={{ fontWeight: 700, fontSize: '0.84rem' }}>{person.name}</Typography>
+                              <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.8)', display: 'block' }}>
+                                {person.role} · {person.count} 部作品
+                              </Typography>
+                            </Box>
                           </Box>
-                        </Box>
-                      </CardActionArea>
-                    </Card>
-                  ))}
-                </Box>
-              </Stack>
-            )}
+                        </CardActionArea>
+                      </Card>
+                    ))}
+                  </Box>
+                </Stack>
+              )}
 
-            {section === 'tags' && (
-              <Stack spacing={2} sx={{ pt: 2.25 }}>
-                <Box>
-                  <Typography variant="h5" sx={{ fontWeight: 800 }}>标签</Typography>
-                  <Typography variant="body2" color="text.secondary">
-                    共 {DEMO_TAGS.length} 个分类标签 · 点击直达影片墙筛选
-                  </Typography>
-                </Box>
-                <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', sm: 'repeat(auto-fill, minmax(190px, 1fr))' }, gap: 1.5 }}>
-                  {DEMO_TAGS.map((tag, idx) => (
-                    <Paper
-                      key={tag.name}
-                      variant="outlined"
-                      onClick={() => {
-                        setActiveTag(tag.name)
-                        setSection('media')
-                        setPage(1)
-                      }}
-                      sx={{
-                        p: 2,
-                        borderRadius: 2.25,
-                        cursor: 'pointer',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 1,
-                        borderLeft: 4,
-                        borderLeftColor: PALETTES[idx % PALETTES.length][1],
-                        '&:hover': { borderColor: 'primary.main', borderLeftColor: 'primary.main' },
-                      }}
-                    >
-                      <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>{tag.name}</Typography>
-                      <Chip size="small" label={`${tag.count} 部`} sx={{ fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}/>
-                    </Paper>
-                  ))}
-                </Box>
-              </Stack>
-            )}
-
-            {(section === 'media' || section === 'favorites') && (
-              <Box sx={{ minWidth: 0 }}>
-                {/* Real MovieWall-style Sticky Top Filter Toolbar */}
-                <Paper
-                  variant="outlined"
-                  sx={{
-                    position: 'sticky',
-                    top: isMobile ? 48 : 0,
-                    zIndex: 10,
-                    px: 1.25,
-                    py: 0.75,
-                    borderRadius: '0 0 14px 14px',
-                    borderTopColor: 'transparent',
-                    mb: 1.5,
-                    width: '100%',
-                    boxSizing: 'border-box',
-                    bgcolor: t => t.palette.mode === 'dark' ? 'rgba(19,24,35,.95)' : 'rgba(255,255,255,.97)',
-                    backdropFilter: 'blur(12px)',
-                    WebkitBackdropFilter: 'blur(12px)',
-                  }}
-                >
-                  <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
-                    <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
-                      <Typography variant="subtitle2" sx={{ fontWeight: 800, px: 0.5 }}>
-                        {section === 'favorites' ? '我的收藏' : '影片墙'}
-                      </Typography>
-                      <Typography variant="caption" color="text.secondary" sx={{ fontVariantNumeric: 'tabular-nums' }}>
-                        共 {filteredMovies.length} 部
-                      </Typography>
-                      {activeTag && (
-                        <Chip size="small" color="primary" label={`类型：${activeTag}`} onDelete={() => { setActiveTag(''); setPage(1) }}/>
-                      )}
-                      {activeActor && (
-                        <Chip size="small" color="primary" label={`影人：${activeActor}`} onDelete={() => { setActiveActor(''); setPage(1) }}/>
-                      )}
-                    </Stack>
-
-                    <Stack direction="row" spacing={0.85} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
-                      <Select
-                        size="small"
-                        value={activeTag || '__all__'}
-                        onChange={e => { setActiveTag(e.target.value === '__all__' ? '' : String(e.target.value)); setPage(1) }}
-                        sx={{ minWidth: 108, fontSize: '0.78rem', '& .MuiSelect-select': { py: 0.55 } }}
-                      >
-                        <MenuItem value="__all__">全部类型</MenuItem>
-                        {DEMO_TAGS.map(t => <MenuItem key={t.name} value={t.name}>{t.name} ({t.count})</MenuItem>)}
-                      </Select>
-                      <Select
-                        size="small"
-                        value={resolutionFilter}
-                        onChange={e => { setResolutionFilter(e.target.value as 'all' | '4K' | '1080P'); setPage(1) }}
-                        sx={{ minWidth: 92, fontSize: '0.78rem', '& .MuiSelect-select': { py: 0.55 } }}
-                      >
-                        <MenuItem value="all">全部画质</MenuItem>
-                        <MenuItem value="4K">4K 超清</MenuItem>
-                        <MenuItem value="1080P">1080P</MenuItem>
-                      </Select>
-                      <Select
-                        size="small"
-                        value={sortBy}
-                        onChange={e => { setSortBy(e.target.value as CamoSort); setPage(1) }}
-                        sx={{ minWidth: 108, fontSize: '0.78rem', '& .MuiSelect-select': { py: 0.55 } }}
-                      >
-                        <MenuItem value="rating">评分最高</MenuItem>
-                        <MenuItem value="year">年份最新</MenuItem>
-                        <MenuItem value="size">文件大小</MenuItem>
-                        <MenuItem value="title">片名排序</MenuItem>
-                      </Select>
-                      <ToggleButtonGroup
-                        size="small"
-                        exclusive
-                        value={orientation}
-                        onChange={(_, next: CamoOrientation | null) => { if (next) setOrientation(next) }}
-                        aria-label="卡片方向"
-                      >
-                        <ToggleButton value="portrait" sx={{ py: 0.4, px: 0.85 }} title="竖屏海报">
-                          <CropPortraitRoundedIcon fontSize="small"/>
-                        </ToggleButton>
-                        <ToggleButton value="landscape" sx={{ py: 0.4, px: 0.85 }} title="横屏大卡">
-                          <CropLandscapeRoundedIcon fontSize="small"/>
-                        </ToggleButton>
-                      </ToggleButtonGroup>
-                    </Stack>
-                  </Stack>
-                </Paper>
-
-                {pagedMovies.length === 0 ? (
-                  <Paper variant="outlined" sx={{ p: 6, textAlign: 'center', borderRadius: 2.25 }}>
-                    <Typography variant="body2" color="text.secondary">没有找到匹配的影片。</Typography>
-                  </Paper>
-                ) : (
-                  <>
-                    <Box sx={cardGridSx}>
-                      {pagedMovies.map(renderMovieCard)}
-                    </Box>
-                    {totalPages > 1 && (
-                      <Stack direction="row" sx={{ justifyContent: 'center', mt: 3 }}>
-                        <Paper variant="outlined" sx={{ px: 1.5, py: 0.75, borderRadius: 99, display: 'inline-flex', alignItems: 'center', gap: 1.25 }}>
-                          <Pagination
-                            size="small"
-                            color="primary"
-                            count={totalPages}
-                            page={safePage}
-                            onChange={(_, nextPage) => { setPage(nextPage); scrollMainTop() }}
-                          />
-                          <Typography variant="caption" color="text.secondary" sx={{ pr: 0.5, fontVariantNumeric: 'tabular-nums' }}>
-                            第 {safePage} / {totalPages} 页
-                          </Typography>
-                        </Paper>
+              {(section === 'media' || section === 'favorites' || section === 'history') && (
+                <Box sx={{ minWidth: 0 }}>
+                  {/* Real MovieWall-style Sticky Top Filter Toolbar */}
+                  <Paper
+                    variant="outlined"
+                    sx={{
+                      position: 'sticky',
+                      top: isMobile ? 48 : 0,
+                      zIndex: 10,
+                      px: 1.25,
+                      py: 0.75,
+                      borderRadius: '0 0 14px 14px',
+                      borderTopColor: 'transparent',
+                      mb: 1.5,
+                      width: '100%',
+                      boxSizing: 'border-box',
+                      bgcolor: t => t.palette.mode === 'dark' ? 'rgba(19,24,35,.95)' : 'rgba(255,255,255,.97)',
+                      backdropFilter: 'blur(12px)',
+                      WebkitBackdropFilter: 'blur(12px)',
+                    }}
+                  >
+                    <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                      <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+                        <Typography variant="subtitle2" sx={{ fontWeight: 800, px: 0.5 }}>
+                          {section === 'favorites' ? '收藏' : section === 'history' ? '最近播放' : '影片墙'}
+                        </Typography>
+                        <Typography variant="caption" color="text.secondary" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          共 {realPublicMode
+                            ? (section === 'media' ? (publicPageData?.total ?? publicOverview?.movieCount ?? 0) : filteredPublicLocalMovies.length)
+                            : filteredDemoMovies.length} 部
+                        </Typography>
+                        {activeTag && (
+                          <Chip size="small" color="primary" label={`类型：${activeTag}`} onDelete={() => { setActiveTag(''); setPage(1) }}/>
+                        )}
+                        {activeActor && (
+                          <Chip size="small" color="primary" label={`影人：${activeActor}`} onDelete={() => { setActiveActor(''); setActiveActorId(null); setPage(1) }}/>
+                        )}
                       </Stack>
-                    )}
-                  </>
-                )}
-              </Box>
-            )}
-          </>
-        )}
+
+                      <Stack direction="row" spacing={0.85} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+                        {realPublicMode && (publicOverview?.libraries.length ?? 0) > 1 && (
+                          <Select
+                            size="small"
+                            value={activeLibraryId}
+                            onChange={e => {
+                              const raw = e.target.value
+                              setActiveLibraryId(raw === 'all' ? 'all' : Number(raw))
+                              setPage(1)
+                            }}
+                            sx={{ minWidth: 108, fontSize: '0.78rem', '& .MuiSelect-select': { py: 0.55 } }}
+                          >
+                            <MenuItem value="all">全部媒体库</MenuItem>
+                            {publicOverview!.libraries.map(lib => (
+                              <MenuItem key={lib.id} value={lib.id}>{lib.name} ({lib.movieCount})</MenuItem>
+                            ))}
+                          </Select>
+                        )}
+                        <Select
+                          size="small"
+                          value={activeTag || '__all__'}
+                          onChange={e => { setActiveTag(e.target.value === '__all__' ? '' : String(e.target.value)); setPage(1) }}
+                          sx={{ minWidth: 108, fontSize: '0.78rem', '& .MuiSelect-select': { py: 0.55 } }}
+                        >
+                          <MenuItem value="__all__">全部类型</MenuItem>
+                          {realPublicMode
+                            ? (publicPageData?.availableGenres ?? []).map(g => <MenuItem key={g} value={g}>{g}</MenuItem>)
+                            : DEMO_TAGS.map(t => <MenuItem key={t.name} value={t.name}>{t.name} ({t.count})</MenuItem>)}
+                        </Select>
+                        <Select
+                          size="small"
+                          value={resolutionFilter}
+                          onChange={e => { setResolutionFilter(e.target.value as 'all' | '4K' | '1080P' | '720P'); setPage(1) }}
+                          sx={{ minWidth: 92, fontSize: '0.78rem', '& .MuiSelect-select': { py: 0.55 } }}
+                        >
+                          <MenuItem value="all">全部画质</MenuItem>
+                          <MenuItem value="4K">4K 超清</MenuItem>
+                          <MenuItem value="1080P">1080P</MenuItem>
+                          {realPublicMode && <MenuItem value="720P">720P</MenuItem>}
+                        </Select>
+                        <Select
+                          size="small"
+                          value={sortBy}
+                          onChange={e => { setSortBy(e.target.value as CamoSort); setPage(1) }}
+                          sx={{ minWidth: 108, fontSize: '0.78rem', '& .MuiSelect-select': { py: 0.55 } }}
+                        >
+                          <MenuItem value="rating">评分最高</MenuItem>
+                          <MenuItem value="year">年份最新</MenuItem>
+                          {realPublicMode ? (
+                            <MenuItem value="newest">最新入库</MenuItem>
+                          ) : (
+                            <MenuItem value="size">文件大小</MenuItem>
+                          )}
+                          <MenuItem value="title">片名排序</MenuItem>
+                        </Select>
+                        <ToggleButtonGroup
+                          size="small"
+                          exclusive
+                          value={orientation}
+                          onChange={(_, next: CamoOrientation | null) => { if (next) { setOrientation(next); setPage(1) } }}
+                          aria-label="卡片方向"
+                        >
+                          <ToggleButton value="portrait" sx={{ py: 0.4, px: 0.85 }} title="竖屏海报">
+                            <CropPortraitRoundedIcon fontSize="small"/>
+                          </ToggleButton>
+                          <ToggleButton value="landscape" sx={{ py: 0.4, px: 0.85 }} title="横屏大卡">
+                            <CropLandscapeRoundedIcon fontSize="small"/>
+                          </ToggleButton>
+                        </ToggleButtonGroup>
+                      </Stack>
+                    </Stack>
+                  </Paper>
+
+                  {realPublicMode ? (
+                    section === 'media' ? (
+                      publicLoading && !publicPageData ? (
+                        <Stack sx={{ py: 10, alignItems: 'center' }}><CircularProgress size={28}/></Stack>
+                      ) : (publicPageData?.items.length ?? 0) === 0 ? (
+                        <Paper variant="outlined" sx={{ p: 6, textAlign: 'center', borderRadius: 2.25 }}>
+                          <Typography variant="body2" color="text.secondary">没有找到匹配的影片。</Typography>
+                        </Paper>
+                      ) : (
+                        <>
+                          <Box sx={cardGridSx}>
+                            {publicPageData!.items.map(renderPublicMovieCard)}
+                          </Box>
+                          {publicTotalPages > 1 && (
+                            <Stack direction="row" sx={{ justifyContent: 'center', mt: 3 }}>
+                              <Paper variant="outlined" sx={{ px: 1.5, py: 0.75, borderRadius: 99, display: 'inline-flex', alignItems: 'center', gap: 1.25 }}>
+                                <Pagination
+                                  size="small"
+                                  color="primary"
+                                  count={publicTotalPages}
+                                  page={safePublicPage}
+                                  onChange={(_, nextPage) => { setPage(nextPage); scrollMainTop() }}
+                                />
+                                <Typography variant="caption" color="text.secondary" sx={{ pr: 0.5, fontVariantNumeric: 'tabular-nums' }}>
+                                  第 {safePublicPage} / {publicTotalPages} 页
+                                </Typography>
+                              </Paper>
+                            </Stack>
+                          )}
+                        </>
+                      )
+                    ) : filteredPublicLocalMovies.length === 0 ? (
+                      <Paper variant="outlined" sx={{ p: 6, textAlign: 'center', borderRadius: 2.25 }}>
+                        <Typography variant="body2" color="text.secondary">
+                          {section === 'favorites' ? '还没有收藏影片，在影片详情页点「收藏」即可加入。' : '暂无最近播放记录。'}
+                        </Typography>
+                      </Paper>
+                    ) : (
+                      <Box sx={cardGridSx}>
+                        {filteredPublicLocalMovies.map(renderPublicMovieCard)}
+                      </Box>
+                    )
+                  ) : pagedDemoMovies.length === 0 ? (
+                    <Paper variant="outlined" sx={{ p: 6, textAlign: 'center', borderRadius: 2.25 }}>
+                      <Typography variant="body2" color="text.secondary">
+                        {section === 'history' ? '暂无最近播放记录。' : '没有找到匹配的影片。'}
+                      </Typography>
+                    </Paper>
+                  ) : (
+                    <>
+                      <Box sx={cardGridSx}>
+                        {pagedDemoMovies.map(renderDemoMovieCard)}
+                      </Box>
+                      {demoTotalPages > 1 && (
+                        <Stack direction="row" sx={{ justifyContent: 'center', mt: 3 }}>
+                          <Paper variant="outlined" sx={{ px: 1.5, py: 0.75, borderRadius: 99, display: 'inline-flex', alignItems: 'center', gap: 1.25 }}>
+                            <Pagination
+                              size="small"
+                              color="primary"
+                              count={demoTotalPages}
+                              page={safeDemoPage}
+                              onChange={(_, nextPage) => { setPage(nextPage); scrollMainTop() }}
+                            />
+                            <Typography variant="caption" color="text.secondary" sx={{ pr: 0.5, fontVariantNumeric: 'tabular-nums' }}>
+                              第 {safeDemoPage} / {demoTotalPages} 页
+                            </Typography>
+                          </Paper>
+                        </Stack>
+                      )}
+                    </>
+                  )}
+                </Box>
+              )}
+            </>
+          )}
+        </Box>
       </Box>
+
+      {/* Real Public Cinema Integrated ArtPlayer Dialog */}
+      {isMobile && (
+        <Paper
+          elevation={3}
+          sx={{
+            position: 'fixed',
+            bottom: 0,
+            left: 0,
+            right: 0,
+            zIndex: 20,
+            borderTop: 1,
+            borderColor: 'divider',
+          }}
+        >
+          <BottomNavigation
+            showLabels
+            value={section}
+            onChange={(_, next: CamoSection) => navigateSection(next)}
+          >
+            {navItems.map(item => (
+              <BottomNavigationAction key={item.key} value={item.key} label={item.label} icon={item.icon}/>
+            ))}
+          </BottomNavigation>
+        </Paper>
+      )}
+
+      <PublicCinemaPlayerDialog
+        open={playerOpen && Boolean(selectedPublicDetail)}
+        movieId={selectedPublicDetail?.id ?? null}
+        movieTitle={selectedPublicDetail?.title ?? ''}
+        mediaFileId={selectedPlayFileId}
+        onClose={() => setPlayerOpen(false)}
+      />
+
+      {/* Still Image Lightbox Preview */}
+      <Dialog open={Boolean(stillPreviewUrl)} onClose={() => setStillPreviewUrl('')} maxWidth="lg">
+        {stillPreviewUrl && (
+          <Box sx={{ position: 'relative', bgcolor: '#000' }}>
+            <IconButton
+              size="small"
+              aria-label="关闭大图预览"
+              onClick={() => setStillPreviewUrl('')}
+              sx={{ position: 'absolute', top: 8, right: 8, color: '#fff', bgcolor: 'rgba(0,0,0,0.55)' }}
+            >
+              <CloseRoundedIcon fontSize="small"/>
+            </IconButton>
+            <Box component="img" src={stillPreviewUrl} alt="剧照大图" sx={{ maxWidth: '90vw', maxHeight: '86vh', display: 'block' }}/>
+          </Box>
+        )}
+      </Dialog>
 
       {/* Hidden 3-Click Password Unlock Dialog (generous top padding prevents OutlinedInput label clipping) */}
       <Dialog open={unlockOpen} onClose={() => { if (!busy) setUnlockOpen(false) }} fullWidth maxWidth="xs">

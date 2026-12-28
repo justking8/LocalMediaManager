@@ -91,6 +91,9 @@ public static class BridgeRequestSecurity
             ["api", "images", string movieId, "frame"] when long.TryParse(movieId, out _) => true,
             ["api", "image-assets", string imageId, "content"] when long.TryParse(imageId, out _) => true,
             ["api", "actors", string actorId, "image"] when long.TryParse(actorId, out _) => true,
+            ["api", "public-cinema", "images", string movieId, "primary"] when long.TryParse(movieId, out _) => true,
+            ["api", "public-cinema", "image-assets", string imageId, "content"] when long.TryParse(imageId, out _) => true,
+            ["api", "public-cinema", "actors", string actorId, "image"] when long.TryParse(actorId, out _) => true,
             _ => false,
         };
     }

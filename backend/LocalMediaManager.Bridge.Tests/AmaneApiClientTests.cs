@@ -253,8 +253,42 @@ public sealed class AmaneApiClientTests
         using var http = Client(request => Task.FromResult(Json(request.RequestUri!.AbsolutePath == "/api/tasks/7" ? Done
             : """{"metadata":{"id":31,"number":"FC2-PPV-2802445","title":"A title","raw":{"fc2":{"number":"FC2-PPV-2802446"}}}}""")));
         var api = new AmaneApiClient(http, "http://amane.test");
-        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
             await api.ReadResultAsync(await api.ReadTaskAsync(7, "FC2-2802445", default), default));
+        Assert.Contains("fc2", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("FC2-PPV-2802446", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("FC2-PPV-2802445", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AcceptsCrossSiteDsvrAnd3DsvrAndBidirectionalNumericStudioPrefixes()
+    {
+        const string dsvrDone = """{"id":8,"type":"scrape","status":"done","payload":{"number":"DSVR-1532"},"result":{"type":"scrape","metadata_id":42}}""";
+        using var dsvrHttp = Client(request => Task.FromResult(Json(request.RequestUri!.AbsolutePath == "/api/tasks/8" ? dsvrDone
+            : """{"metadata":{"id":42,"number":"DSVR-1532","title":"VR Demo","actors":["Actor A"],"raw":{"javdb":{"number":"DSVR-1532"},"javbus":{"number":"3DSVR-1532"}}}}""")));
+        var dsvrApi = new AmaneApiClient(dsvrHttp, "http://amane.test");
+        AmaneResult dsvrResult = await dsvrApi.ReadResultAsync(await dsvrApi.ReadTaskAsync(8, "DSVR-1532", default), default);
+        Assert.Equal("done", dsvrResult.Status);
+
+        const string threeDsvrDone = """{"id":9,"type":"scrape","status":"done","payload":{"number":"3DSVR-1532"},"result":{"type":"scrape","metadata_id":43}}""";
+        using var threeDsvrHttp = Client(request => Task.FromResult(Json(request.RequestUri!.AbsolutePath == "/api/tasks/9" ? threeDsvrDone
+            : """{"metadata":{"id":43,"number":"DSVR-1532","title":"VR Demo","actors":["Actor A"],"raw":{"javdb":{"number":"DSVR-1532"},"dmm":{"number":"13DSVR-1532"}}}}""")));
+        var threeDsvrApi = new AmaneApiClient(threeDsvrHttp, "http://amane.test");
+        AmaneResult threeDsvrResult = await threeDsvrApi.ReadResultAsync(await threeDsvrApi.ReadTaskAsync(9, "3DSVR-1532", default), default);
+        Assert.Equal("done", threeDsvrResult.Status);
+
+        Assert.True(AmaneApiClient.IsCompatibleResultNumber("3DSVR-1532", "DSVR-1532"));
+        Assert.True(AmaneApiClient.IsCompatibleResultNumber("DSVR-1532", "3DSVR-1532"));
+        Assert.True(AmaneApiClient.IsCompatibleResultNumber("3DSVR-01532", "DSVR-1532"));
+        Assert.True(AmaneApiClient.IsCompatibleResultNumber("13DSVR-1532", "3DSVR-1532"));
+        Assert.True(AmaneApiClient.IsCompatibleResultNumber("259LUXU-123", "LUXU-123"));
+        Assert.True(AmaneApiClient.IsCompatibleResultNumber("LUXU-123", "259LUXU-123"));
+        Assert.True(AmaneApiClient.IsCompatibleResultNumber("300MIUM-456", "MIUM-456"));
+
+        Assert.False(AmaneApiClient.IsCompatibleResultNumber("3DSVR-1533", "DSVR-1532"));
+        Assert.False(AmaneApiClient.IsCompatibleResultNumber("1DSVR-1532", "DSVR-1532"));
+        Assert.False(AmaneApiClient.IsCompatibleResultNumber("259LUXU-123", "300LUXU-123"));
+        Assert.False(AmaneApiClient.IsCompatibleResultNumber("1IPX-991", "IPX-991"));
     }
 
     [Fact]

@@ -13,7 +13,8 @@ public sealed record AccessLockIdleAutoLockCommand(bool Enabled);
 public sealed record AccessLockCamouflageCommand(bool Enabled);
 public sealed record AccessLockStatusDto(bool Enabled, bool Locked, string? SecurityQuestion, int RemainingAttempts, int RetryAfterSeconds,
     bool Remembered = false, bool IdleAutoLockEnabled = true, bool CamouflageEnabled = false,
-    int FailedAttemptsSinceLastUnlock = 0, string? LastFailedAttemptUtc = null);
+    int FailedAttemptsSinceLastUnlock = 0, string? LastFailedAttemptUtc = null,
+    bool HasPublicCinemaLibrary = false);
 public sealed record AccessLockResultDto(bool Success, bool Locked, string Message, int RemainingAttempts = 0, int RetryAfterSeconds = 0,
     string? AccessToken = null, int PreviousFailedAttempts = 0, string? LastFailedAttemptUtc = null);
 
@@ -115,6 +116,15 @@ public sealed class AccessLockService
         }
     }
 
+    public bool IsPublicCinemaAllowed(HttpContext context)
+    {
+        lock (sync) {
+            if (EvaluateSession(context, slideNonRemembered: false).Unlocked)
+                return true;
+            return !configCorrupted && config?.Enabled == true && config.CamouflageEnabled == true;
+        }
+    }
+
     private (bool Unlocked, bool Remembered) EvaluateSession(HttpContext context, bool slideNonRemembered)
     {
         if (configCorrupted) return (false, false);
@@ -163,13 +173,13 @@ public sealed class AccessLockService
             if (configCorrupted)
                 return new(false, true, "访问密码锁配置已损坏，无法修改伪装模式；请使用环境变量 LMM_RESET_ACCESS_LOCK=1 重置。", 0, 0);
             if (enabled && config?.Enabled != true)
-                return new(false, false, "请先开启访问密码锁，再启用共用设备隐私伪装模式。");
+                return new(false, false, "请先开启访问密码锁，再启用隐私伪装模式。");
             LockConfig current = config ?? new LockConfig(false, "", "", "", "", "", EffectiveIdleAutoLockEnabled());
             config = current with { CamouflageEnabled = enabled };
             Save(config);
             return new(true, false, enabled
-                ? "已开启共用设备隐私伪装模式（伪装界面中 2 秒内连点左上角图标 3 下解锁）。"
-                : "已关闭共用设备隐私伪装模式。");
+                ? "已开启隐私伪装模式（伪装界面中 2 秒内连点左上角图标 3 下解锁）。"
+                : "已关闭隐私伪装模式。");
         }
     }
 

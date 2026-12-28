@@ -26,6 +26,7 @@ export interface CodeCheckItem {
   lastRating?: number | null
   reason?: string | null
   libraryName?: string | null
+  libraryNames?: string[] | null
   hasSubtitle?: boolean
   isUncensored?: boolean
   is4k?: boolean

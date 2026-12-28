@@ -133,7 +133,7 @@ function InteractiveCardStrip({
 }
 
 type SimSource = 'local' | 'cloud_mount' | 'remote_cloud'
-type SimLibType = 'Standard' | 'Imported' | 'Local' | 'Folder'
+type SimLibType = 'Standard' | 'Imported' | 'Local' | 'Folder' | 'MovieTmdb'
 
 const LIB_SIM_DATA: Record<SimLibType, {
   name: string
@@ -183,6 +183,14 @@ const LIB_SIM_DATA: Record<SimLibType, {
       : '合集卡片浏览；详情页按需截图，不联网同步。'),
     safety: () => '保持原目录与分季结构；不自动识别字幕；支持整夹重命名。',
   },
+  MovieTmdb: {
+    name: '院线电影库（配合隐私模式使用）',
+    sub: () => '普通院线 · 豆瓣/iTunes 免配置同步',
+    brief: () => '与番号库彻底隔离 · 唯一支持公开库',
+    fit: '普通院线电影（4K / 蓝光 / 剧场版），可按需作为隐私伪装模式的公开影院库。',
+    behavior: () => '按片名与年份免配置直连豆瓣同步海报、剧照与主演头像（Apple iTunes 兜底），详情页支持在线搜索下载字幕。',
+    safety: () => '与番号库及演员整理规则彻底隔离；勾选「公开库」后仅在未解锁界面及手动切到该库时展示，绝不混入私密库主视图。',
+  },
 }
 
 function LibraryTypeExplorer() {
@@ -196,13 +204,13 @@ function LibraryTypeExplorer() {
     ['cloud_mount', '网盘挂载'],
     ['remote_cloud', '远程网盘'],
   ]
-  const types: SimLibType[] = ['Standard', 'Imported', 'Local', 'Folder']
+  const types: SimLibType[] = ['Standard', 'Imported', 'Local', 'Folder', 'MovieTmdb']
 
   return (
     <Box sx={frameSx}>
       <Stack direction="row" spacing={1} sx={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', mb: 1.25 }}>
         <Typography variant="caption" color="primary.main" sx={{ fontWeight: 800 }}>
-          交互选型：先选来源，再点 4 种库对比
+          交互选型：先选来源，再点 5 种库对比
         </Typography>
         <Box
           sx={(theme) => ({

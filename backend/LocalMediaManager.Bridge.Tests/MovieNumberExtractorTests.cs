@@ -276,8 +276,16 @@ public sealed class MovieNumberExtractorTests
         Assert.Equal(["URKN-01402", "URKN-1402"], MovieNumberFallback.QueryCandidates("URKN-01402"));
         Assert.Equal(["ABP-123"], MovieNumberFallback.QueryCandidates("ABP-123"));
         Assert.Equal(["HEYZO-1364"], MovieNumberFallback.QueryCandidates("HEYZO-1364"));
+        Assert.Equal(["3DSVR-1532", "DSVR-1532"], MovieNumberFallback.QueryCandidates("3DSVR-1532"));
 
         MovieNumberExtractor extractor = Create();
+        Assert.True(extractor.AreEquivalent("DSVR-1532", "3DSVR-1532"));
+        Assert.True(extractor.AreEquivalent("3DSVR-1532", "DSVR-1532"));
+        Assert.False(extractor.AreEquivalent("DSVR-1532", "3DSVR-1533"));
+        Assert.True(extractor.AreEquivalent("YMYM-030", "777YMYM-030", "https://www.javbus.com/777YMYM-030"));
+        Assert.False(extractor.AreEquivalent("777YMYM-030", "888YMYM-030", "888ymym-030"));
+        Assert.True(JavBusCode.CodeMatches("3DSVR-1532", "DSVR-1532"));
+        Assert.False(JavBusCode.CodeMatches("3DSVR-1533", "DSVR-1532"));
         Assert.True(extractor.AreEquivalent("865URKN-01402", "URKN-01402", "h_865urkn01402"));
         Assert.True(extractor.AreEquivalent("865URKN-01402", "URKN-01402", "https://www.javbus.com/URKN-01402"));
         Assert.True(extractor.AreEquivalent("865URKN-01402", "URKN-1402", "urkn01402"));

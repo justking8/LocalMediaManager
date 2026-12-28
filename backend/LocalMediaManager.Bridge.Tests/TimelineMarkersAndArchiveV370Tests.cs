@@ -63,7 +63,7 @@ public sealed class TimelineMarkersAndArchiveV370Tests : IDisposable
 
         await using var verCmd = conn.CreateCommand();
         verCmd.CommandText = "SELECT Value FROM DatabaseMetadata WHERE Key='SchemaVersion'";
-        Assert.Equal("51", Convert.ToString(await verCmd.ExecuteScalarAsync()));
+        Assert.Equal("52", Convert.ToString(await verCmd.ExecuteScalarAsync()));
 
         Assert.True(await SqlitePriority.ColumnExistsAsync(conn, "Images", "CaptureSeconds"));
         Assert.True(await SqlitePriority.TableExistsAsync(conn, "MovieTimelineMarkers"));

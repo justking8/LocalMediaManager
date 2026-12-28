@@ -80,6 +80,13 @@ public sealed class AccessLockHttpIntegrationTests : IAsyncLifetime
         Assert.Contains("application/json", missing.Content.Headers.ContentType?.MediaType ?? "");
         Assert.Equal("API_NOT_FOUND", (await ReadJson(missing)).GetProperty("code").GetString());
 
+        HttpResponseMessage missingMovie = await client.GetAsync("/api/videos/999999");
+        Assert.Equal(HttpStatusCode.NotFound, missingMovie.StatusCode);
+        Assert.Contains("application/json", missingMovie.Content.Headers.ContentType?.MediaType ?? "");
+        JsonElement missingMovieBody = await ReadJson(missingMovie);
+        Assert.Equal("MOVIE_NOT_FOUND", missingMovieBody.GetProperty("code").GetString());
+        Assert.Equal("影片不存在或已被删除。", missingMovieBody.GetProperty("message").GetString());
+
         HttpResponseMessage configure = await client.PostAsJsonAsync("/api/access-lock/configure", new {
             password = "secret-123", confirmPassword = "secret-123", securityQuestion = "问题", securityAnswer = "答案",
         });

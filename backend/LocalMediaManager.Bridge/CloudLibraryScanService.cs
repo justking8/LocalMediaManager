@@ -139,15 +139,17 @@ public sealed class CloudLibraryScanService(
         int added = 0;
         int syncTasksCreated = 0;
         bool isStandard = libraryType == LibraryType.Standard;
+        bool isTmdbMovie = libraryType == LibraryType.MovieTmdb;
         bool isFolder = libraryType == LibraryType.Folder;
         foreach (CloudDiscoveredFile file in preview.AddedFiles) {
             MovieNumberExtractionResult? extraction = isStandard ? numberExtractor.Extract(file.FileName) : null;
             string code = extraction?.NormalizedNumber ?? "";
             string title = Path.GetFileNameWithoutExtension(file.FileName);
             string relative = isFolder ? ComputeFolderRelativePath(MatchRoot(file.Path), file.Path) : "";
-            bool numberAllowsSync = isStandard && autoSync && extraction is not null
+            bool numberAllowsSync = (isStandard && autoSync && extraction is not null
                 && !string.IsNullOrWhiteSpace(extraction.NormalizedNumber)
-                && extraction.Confidence >= numberExtractor.MinimumAutoSyncConfidence;
+                && extraction.Confidence >= numberExtractor.MinimumAutoSyncConfidence)
+                || (isTmdbMovie && autoSync);
             long movieId = 0;
             if (isStandard && code.Length > 0) {
                 await using var find = db.CreateCommand();
@@ -254,8 +256,9 @@ public sealed class CloudLibraryScanService(
                     sync.Transaction = (SqliteTransaction)tx;
                     sync.CommandText = """
                         INSERT INTO Tasks(TaskType,Status,Stage,Provider,Progress,TotalItems,CompletedItems,PayloadJson,CreatedAt,UpdatedAt,CurrentMovieId)
-                        VALUES('Sync','Pending','Pending','Auto',0,1,0,$payload,$at,$at,$movie)
+                        VALUES('Sync','Pending','Pending',$provider,0,1,0,$payload,$at,$at,$movie)
                         """;
+                    sync.Parameters.AddWithValueSafe("$provider", isTmdbMovie ? "Douban" : "Auto");
                     sync.Parameters.AddWithValueSafe("$payload", System.Text.Json.JsonSerializer.Serialize(new { MovieId = movieId, Trigger = "ScanImport" }));
                     sync.Parameters.AddWithValueSafe("$at", at);
                     sync.Parameters.AddWithValueSafe("$movie", movieId);
@@ -532,10 +535,12 @@ public sealed class CloudLibraryScanService(
         SqliteConnection db, long libraryId, CancellationToken token)
     {
         bool hasFolderColumn = await HasColumnAsync(db, "Libraries", "IsFolder", token);
+        bool hasTmdbMovieColumn = await HasColumnAsync(db, "Libraries", "IsTmdbMovie", token);
         await using var command = db.CreateCommand();
         command.CommandText = $"""
             SELECT COALESCE(StorageType,'local'),COALESCE(RemoteConnectionId,0),COALESCE(RemoteRootPath,''),
-                   COALESCE(NetworkPolicy,'direct'),COALESCE(LibraryType,'Standard'),{(hasFolderColumn ? "COALESCE(IsFolder,0)" : "0")}
+                   COALESCE(NetworkPolicy,'direct'),COALESCE(LibraryType,'Standard'),{(hasFolderColumn ? "COALESCE(IsFolder,0)" : "0")},
+                   {(hasTmdbMovieColumn ? "COALESCE(IsTmdbMovie,0)" : "0")}
               FROM Libraries WHERE Id=$id
             """;
         command.Parameters.AddWithValueSafe("$id", libraryId);
@@ -544,6 +549,7 @@ public sealed class CloudLibraryScanService(
         string root;
         string networkPolicyRaw;
         int isFolder;
+        int isTmdbMovie;
         string libraryTypeRaw;
         await using (var reader = await command.ExecuteReaderAsync(token)) {
             if (!await reader.ReadAsync(token)) throw new KeyNotFoundException("媒体库不存在。");
@@ -553,6 +559,7 @@ public sealed class CloudLibraryScanService(
             networkPolicyRaw = reader.GetString(3);
             libraryTypeRaw = reader.GetString(4);
             isFolder = (int)reader.GetInt64(5);
+            isTmdbMovie = (int)reader.GetInt64(6);
         }
         var effectiveRoots = new List<string>();
         if (await TableExistsAsync(db, "LibraryFolders", token)) {
@@ -580,7 +587,7 @@ public sealed class CloudLibraryScanService(
             }
             effectiveRoots.Add(NormalizeCloudRoot(root));
         }
-        LibraryType libraryType = MediaLibraryType.ResolveEffectiveType(libraryTypeRaw, isFolder == 1, isReadOnlySidecar: false);
+        LibraryType libraryType = MediaLibraryType.ResolveEffectiveType(libraryTypeRaw, isFolder == 1, isReadOnlySidecar: false, isTmdbMovie == 1);
         return (CloudLibraryPolicy.ParseStorageType(storageRaw), connectionId, root,
             effectiveRoots, CloudLibraryPolicy.ParseNetworkPolicy(networkPolicyRaw), libraryType);
     }

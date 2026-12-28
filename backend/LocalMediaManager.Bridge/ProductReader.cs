@@ -58,7 +58,7 @@ public sealed record LibraryDto(long Id, string Name, string? Description, bool 
     string StorageType = "local", bool RiskControlEnabled = true, bool ReadRemoteNfo = false,
     string NetworkPolicy = "direct", long? RemoteConnectionId = null, string RemoteRootPath = "",
     string ScanSchedule = "manual", bool AutoImportLocalSidecar = false, bool ArchiveActorFolderEnabled = false,
-    bool MoveExternalSubtitlesToStorage = false);
+    bool MoveExternalSubtitlesToStorage = false, bool IsPublicSpace = false);
 public sealed record TaskStatusCountDto(string Type, string Status, long Count);
 public sealed record TaskPageDto(IReadOnlyList<TaskDto> Items, long Total, int Limit, int Offset, IReadOnlyList<TaskStatusCountDto> Counts);
 public sealed record TaskDto(long Id, string Type, string Status, string Name, double Progress, long TotalItems,
@@ -225,13 +225,17 @@ public static class ProductReader
                 new Dictionary<string, object?> { ["databaseConnectionHeld"] = connection.State != System.Data.ConnectionState.Closed, ["totalElapsedMs"] = Stopwatch.GetElapsedTime(dashboardStarted).TotalMilliseconds });
         long phaseStarted = Stopwatch.GetTimestamp();
         bool hasDirectors = await HasDirectorsAsync(connection);
+        bool hasIsPublicSpace = await HasColumnCachedAsync(connection, databasePath, "Libraries", "IsPublicSpace");
+        bool hasActorSource = await HasColumnCachedAsync(connection, databasePath, "Actors", "Source");
         RecordPhase("SCHEMA", phaseStarted);
         phaseStarted = Stopwatch.GetTimestamp();
         // 元数据健康快照可能仍在后台刷新；入口数量必须读取当前影片集合。
         var scope = await ReadDashboardScopeAsync(connection, token);
         var (favorites, played) = await ReadDashboardUserStateCountsAsync(connection, token);
-        long missing = await ScalarAsync(connection, "SELECT COUNT(*) FROM Movies m WHERE NOT EXISTS(SELECT 1 FROM MediaFiles pf WHERE pf.MovieId=m.Id AND pf.MediaType='Video' AND COALESCE(pf.ExistsState,'')<>'Missing')");
-        long libraries = await ScalarAsync(connection, "SELECT COUNT(*) FROM Libraries WHERE IsEnabled=1");
+        long missing = await ScalarAsync(connection, $"SELECT COUNT(*) FROM Movies m WHERE {NotPublicSpaceMovieSql("m.Id", hasIsPublicSpace)} AND NOT EXISTS(SELECT 1 FROM MediaFiles pf WHERE pf.MovieId=m.Id AND pf.MediaType='Video' AND COALESCE(pf.ExistsState,'')<>'Missing')");
+        long libraries = await ScalarAsync(connection, hasIsPublicSpace
+            ? "SELECT COUNT(*) FROM Libraries WHERE IsEnabled=1 AND COALESCE(IsPublicSpace,0)=0"
+            : "SELECT COUNT(*) FROM Libraries WHERE IsEnabled=1");
         // Keep the dashboard's "active" count aligned with the task center.
         // PreviewReady dry runs await a decision; they are not executing tasks.
         long tasks = await ScalarAsync(connection, "SELECT COUNT(*) FROM Tasks WHERE Status IN ('Pending','Preparing','FetchingMetadata','DownloadingImages','WritingMetadata','WritingNfo','Retrying','Running','Paused') AND NOT EXISTS (SELECT 1 FROM TaskHistoryDismissals h WHERE h.TaskId=Tasks.Id)");
@@ -243,11 +247,11 @@ public static class ProductReader
         IReadOnlyList<string> ruleLabels = MetadataHealthRules.LabelsFor(enabledFields);
         bool hideRepeatedNoResult = await MetadataHealthRules.ReadHideRepeatedNoResultAsync(connection, token);
         long autoSuppressedCount = (await MetadataHealthRules.ReadAutoSuppressedMovieIdsAsync(connection, token)).Count;
-        long actors = await ScalarAsync(connection, "SELECT COUNT(*) FROM Actors");
-        long directors = hasDirectors ? await ScalarAsync(connection, "SELECT COUNT(*) FROM Directors") : 0;
-        long tags = await ScalarAsync(connection, "SELECT COUNT(*) FROM Tags");
-        long series = await ScalarAsync(connection, "SELECT COUNT(*) FROM Series");
-        long studios = await ScalarAsync(connection, "SELECT COUNT(*) FROM Studios");
+        long actors = await ScalarAsync(connection, $"SELECT COUNT(*) FROM Actors e WHERE 1=1{NotPublicOnlyEntitySql("MovieActors", "ActorId", "e", hasIsPublicSpace, isActors: true, hasActorSource)}");
+        long directors = hasDirectors ? await ScalarAsync(connection, $"SELECT COUNT(*) FROM Directors e WHERE 1=1{NotPublicOnlyEntitySql("MovieDirectors", "DirectorId", "e", hasIsPublicSpace, isActors: false, hasActorSource: false)}") : 0;
+        long tags = await ScalarAsync(connection, $"SELECT COUNT(*) FROM Tags e WHERE 1=1{NotPublicOnlyEntitySql("MovieTags", "TagId", "e", hasIsPublicSpace, isActors: false, hasActorSource: false)}");
+        long series = await ScalarAsync(connection, $"SELECT COUNT(*) FROM Series e WHERE 1=1{NotPublicOnlyEntitySql("MovieSeries", "SeriesId", "e", hasIsPublicSpace, isActors: false, hasActorSource: false)}");
+        long studios = await ScalarAsync(connection, $"SELECT COUNT(*) FROM Studios e WHERE 1=1{NotPublicOnlyEntitySql("MovieStudios", "StudioId", "e", hasIsPublicSpace, isActors: false, hasActorSource: false)}");
         RecordPhase("COUNTS", phaseStarted);
         phaseStarted = Stopwatch.GetTimestamp();
         // Health analysis can take a long time on a cold start. Keep the dashboard
@@ -278,18 +282,18 @@ public static class ProductReader
         long missingImages = health?.Coverage.MissingCoreImageMovies ?? 0;
         long missingNfo = health is null ? 0 : Math.Max(0, health.TotalMovies - health.Coverage.Nfo.PhysicalMovies);
         DashboardMetadataCompletionDto metadataCompletion = await ReadMetadataCompletionDashboardAsync(connection);
-        var recentActivity = await ReadDashboardActivityAsync(connection);
-        var libraryStats = await ReadDashboardLibrariesAsync(connection);
-        var topTags = await ReadTopEntitiesAsync(connection, "Tags", "MovieTags", "TagId");
-        var topActors = await ReadTopEntitiesAsync(connection, "Actors", "MovieActors", "ActorId");
-        var topDirectors = hasDirectors ? await ReadTopEntitiesAsync(connection, "Directors", "MovieDirectors", "DirectorId") : [];
-        var topStudios = await ReadTopEntitiesAsync(connection, "Studios", "MovieStudios", "StudioId");
-        var topSeries = await ReadTopEntitiesAsync(connection, "Series", "MovieSeries", "SeriesId");
+        var recentActivity = await ReadDashboardActivityAsync(connection, hasIsPublicSpace);
+        var libraryStats = await ReadDashboardLibrariesAsync(connection, hasIsPublicSpace);
+        var topTags = await ReadTopEntitiesAsync(connection, "Tags", "MovieTags", "TagId", hasIsPublicSpace, isActors: false, hasActorSource: false);
+        var topActors = await ReadTopEntitiesAsync(connection, "Actors", "MovieActors", "ActorId", hasIsPublicSpace, isActors: true, hasActorSource);
+        var topDirectors = hasDirectors ? await ReadTopEntitiesAsync(connection, "Directors", "MovieDirectors", "DirectorId", hasIsPublicSpace, isActors: false, hasActorSource: false) : [];
+        var topStudios = await ReadTopEntitiesAsync(connection, "Studios", "MovieStudios", "StudioId", hasIsPublicSpace, isActors: false, hasActorSource: false);
+        var topSeries = await ReadTopEntitiesAsync(connection, "Series", "MovieSeries", "SeriesId", hasIsPublicSpace, isActors: false, hasActorSource: false);
         var recommendations = await ReadPersonalRecommendationsCoreAsync(connection, databasePath, bridgeUrl, 12);
         string globalCoverCropMode = await ReadCoverCropModeSettingAsync(connection, databasePath);
         bool hasCoverCropSettings = await TableExistsCachedAsync(connection, databasePath, "MovieCoverCropSettings");
-        var recentImports = await ReadCardsAsync(connection, bridgeUrl, "m.ImportedAt DESC, m.Id DESC", 8, false, false, token, globalCoverCropMode, hasCoverCropSettings);
-        var recentPlays = await ReadCardsAsync(connection, bridgeUrl, "s.LastPlayedAt DESC, m.Id DESC", 8, true, false, token, globalCoverCropMode, hasCoverCropSettings);
+        var recentImports = await ReadCardsAsync(connection, bridgeUrl, "m.ImportedAt DESC, m.Id DESC", 8, false, false, token, globalCoverCropMode, hasCoverCropSettings, excludePublicSpace: hasIsPublicSpace);
+        var recentPlays = await ReadCardsAsync(connection, bridgeUrl, "s.LastPlayedAt DESC, m.Id DESC", 8, true, false, token, globalCoverCropMode, hasCoverCropSettings, excludePublicSpace: hasIsPublicSpace);
         RecordPhase("QUERIES", phaseStarted);
         // File.Exists can block on an unavailable mounted path. Do it only
         // after all SQL reads have completed so the shared connection is not
@@ -376,16 +380,18 @@ public static class ProductReader
     {
         bool hasFolderColumn = await HasColumnAsync(connection, "Libraries", "IsFolder");
         bool hasReadOnlyColumn = await HasColumnAsync(connection, "Libraries", "IsReadOnlySidecar");
-        const string activeAcrossAllEnabledLibraries =
-            "EXISTS(SELECT 1 FROM MediaFiles hf LEFT JOIN Libraries hfl ON hfl.Id=hf.LibraryId WHERE hf.MovieId=m.Id AND hf.MediaType='Video' AND COALESCE(hf.ExistsState,'')<>'Missing' AND (hf.LibraryId IS NULL OR COALESCE(hfl.IsEnabled,1)=1))";
+        bool hasPublicSpaceColumn = await HasColumnAsync(connection, "Libraries", "IsPublicSpace");
+        string activeAcrossPrivateEnabledLibraries = hasPublicSpaceColumn
+            ? "EXISTS(SELECT 1 FROM MediaFiles hf LEFT JOIN Libraries hfl ON hfl.Id=hf.LibraryId WHERE hf.MovieId=m.Id AND hf.MediaType='Video' AND COALESCE(hf.ExistsState,'')<>'Missing' AND (hf.LibraryId IS NULL OR (COALESCE(hfl.IsEnabled,1)=1 AND COALESCE(hfl.IsPublicSpace,0)=0)))"
+            : "EXISTS(SELECT 1 FROM MediaFiles hf LEFT JOIN Libraries hfl ON hfl.Id=hf.LibraryId WHERE hf.MovieId=m.Id AND hf.MediaType='Video' AND COALESCE(hf.ExistsState,'')<>'Missing' AND (hf.LibraryId IS NULL OR COALESCE(hfl.IsEnabled,1)=1))";
         await using var command = connection.CreateCommand();
         command.CommandText = $"""
-            SELECT COALESCE(SUM(CASE WHEN {activeAcrossAllEnabledLibraries} THEN 1 ELSE 0 END),0),
-                   COALESCE(SUM(CASE WHEN {activeAcrossAllEnabledLibraries}
+            SELECT COALESCE(SUM(CASE WHEN {activeAcrossPrivateEnabledLibraries} THEN 1 ELSE 0 END),0),
+                   COALESCE(SUM(CASE WHEN {activeAcrossPrivateEnabledLibraries}
                                       AND {MetadataHealthDefinition.StandardMovie("m", hasFolderColumn)} THEN 1 ELSE 0 END),0),
-                   COALESCE(SUM(CASE WHEN {activeAcrossAllEnabledLibraries}
+                   COALESCE(SUM(CASE WHEN {activeAcrossPrivateEnabledLibraries}
                                       AND {MetadataHealthDefinition.LocalMovie("m", hasFolderColumn, hasReadOnlyColumn)} THEN 1 ELSE 0 END),0),
-                   COALESCE(SUM(CASE WHEN {activeAcrossAllEnabledLibraries}
+                   COALESCE(SUM(CASE WHEN {activeAcrossPrivateEnabledLibraries}
                                       AND {MetadataHealthDefinition.UnassignedMovie("m")} THEN 1 ELSE 0 END),0)
               FROM Movies m
             """;
@@ -396,9 +402,12 @@ public static class ProductReader
 
     private static async Task<(long Favorites, long Played)> ReadDashboardUserStateCountsAsync(SqliteConnection connection, CancellationToken token)
     {
-        // Count only movies with at least one usable video file; a Missing-only
-        // movie must disappear from favorites/recent-played views as well.
-        const string active = "EXISTS(SELECT 1 FROM MediaFiles hf LEFT JOIN Libraries hfl ON hfl.Id=hf.LibraryId WHERE hf.MovieId=m.Id AND hf.MediaType='Video' AND COALESCE(hf.ExistsState,'')<>'Missing' AND (hf.LibraryId IS NULL OR COALESCE(hfl.IsEnabled,1)=1))";
+        // Count only private-space movies with at least one usable video file; a Missing-only
+        // or public-space movie must not spill into private favorites/recent-played views.
+        bool hasPublicSpaceColumn = await HasColumnAsync(connection, "Libraries", "IsPublicSpace");
+        string active = hasPublicSpaceColumn
+            ? "EXISTS(SELECT 1 FROM MediaFiles hf LEFT JOIN Libraries hfl ON hfl.Id=hf.LibraryId WHERE hf.MovieId=m.Id AND hf.MediaType='Video' AND COALESCE(hf.ExistsState,'')<>'Missing' AND (hf.LibraryId IS NULL OR (COALESCE(hfl.IsEnabled,1)=1 AND COALESCE(hfl.IsPublicSpace,0)=0)))"
+            : "EXISTS(SELECT 1 FROM MediaFiles hf LEFT JOIN Libraries hfl ON hfl.Id=hf.LibraryId WHERE hf.MovieId=m.Id AND hf.MediaType='Video' AND COALESCE(hf.ExistsState,'')<>'Missing' AND (hf.LibraryId IS NULL OR COALESCE(hfl.IsEnabled,1)=1))";
         await using var command = connection.CreateCommand();
         command.CommandText = $"""
             SELECT COUNT(DISTINCT CASE WHEN COALESCE(s.HasUserRating,0)=1
@@ -609,6 +618,7 @@ public static class ProductReader
 
         // 6. Verify candidate eligibility (present primary video, no code/hash duplicate) in small batches.
         bool hasAvailabilityColumn = await HasColumnCachedAsync(connection, databasePath, "Libraries", "AvailabilityStatus");
+        bool hasPublicSpaceForRec = await HasColumnCachedAsync(connection, databasePath, "Libraries", "IsPublicSpace");
         int targetPool = Math.Max(clampedLimit * 4, 48);
         var eligible = new List<ScoredCandidate>(targetPool);
         for (int offset = 0; offset < ranked.Count && eligible.Count < targetPool; offset += 150) {
@@ -621,7 +631,7 @@ public static class ProductReader
                   JOIN MediaFiles f ON f.MovieId=m.Id AND f.IsPrimary=1 AND f.MediaType='Video' AND COALESCE(f.ExistsState,'')<>'Missing'
                   LEFT JOIN Libraries l ON l.Id=f.LibraryId
                  WHERE m.Id IN (SELECT value FROM json_each($ids))
-                   AND (l.Id IS NULL OR (l.IsEnabled=1{(hasAvailabilityColumn ? " AND COALESCE(l.AvailabilityStatus,'Online')='Online'" : string.Empty)}))
+                   AND (l.Id IS NULL OR (l.IsEnabled=1{(hasAvailabilityColumn ? " AND COALESCE(l.AvailabilityStatus,'Online')='Online'" : string.Empty)}{(hasPublicSpaceForRec ? " AND COALESCE(l.IsPublicSpace,0)=0" : string.Empty)}))
                    AND NOT EXISTS(
                        SELECT 1 FROM Movies dm JOIN MediaFiles df ON df.MovieId=dm.Id AND df.IsPrimary=1 AND df.MediaType='Video' AND COALESCE(df.ExistsState,'')<>'Missing'
                         WHERE dm.Id<>m.Id AND trim(COALESCE(m.Code,''))<>''
@@ -767,9 +777,11 @@ public static class ProductReader
         await using var connection = await OpenAsync(databasePath);
         string trimmedQuery = query.Trim();
         string like = $"%{EscapeLike(trimmedQuery)}%";
+        bool hasPublicSpaceSearch = await HasColumnCachedAsync(connection, databasePath, "Libraries", "IsPublicSpace");
+        bool hasActorSourceSearch = await HasColumnCachedAsync(connection, databasePath, "Actors", "Source");
         if (entitiesOnly) {
-            var entityActors = await ReadEntitiesAsync(connection, "Actors", "MovieActors", "ActorId", like, limit);
-            var entityTags = await ReadEntitiesAsync(connection, "Tags", "MovieTags", "TagId", like, limit);
+            var entityActors = await ReadEntitiesAsync(connection, "Actors", "MovieActors", "ActorId", like, limit, hasPublicSpaceSearch, isActors: true, hasActorSourceSearch);
+            var entityTags = await ReadEntitiesAsync(connection, "Tags", "MovieTags", "TagId", like, limit, hasPublicSpaceSearch, isActors: false, hasActorSource: false);
             return new(trimmedQuery, Array.Empty<MediaCardDto>(), entityActors, entityTags);
         }
         bool hasDirectors = await TableExistsCachedAsync(connection, databasePath, "Directors") && await TableExistsCachedAsync(connection, databasePath, "MovieDirectors");
@@ -809,7 +821,8 @@ public static class ProductReader
             bool hasLibraryType = await HasColumnCachedAsync(connection, databasePath, "Libraries", "LibraryType");
             bool hasIsFolder = await HasColumnCachedAsync(connection, databasePath, "Libraries", "IsFolder");
             bool hasIsReadOnlySidecar = await HasColumnCachedAsync(connection, databasePath, "Libraries", "IsReadOnlySidecar");
-            string libTypeExpr = MediaLibraryType.SqlEffectiveTypeExpression("l", hasLibraryType, hasIsFolder, hasIsReadOnlySidecar);
+            bool hasIsTmdbMovie = await HasColumnCachedAsync(connection, databasePath, "Libraries", "IsTmdbMovie");
+            string libTypeExpr = MediaLibraryType.SqlEffectiveTypeExpression("l", hasLibraryType, hasIsFolder, hasIsReadOnlySidecar, hasIsTmdbMovie);
             await using var command = connection.CreateCommand();
             command.CommandText = $"""
                 SELECT m.Id,COALESCE(NULLIF(m.Code,''),NULLIF(m.Title,''),CAST(m.Id AS TEXT)),COALESCE(m.Title,''),
@@ -835,8 +848,8 @@ public static class ProductReader
             for (int i = 0; i < matchedIds.Count; i++) orderIndex[matchedIds[i]] = i;
             movies.Sort((left, right) => orderIndex[left.DataId].CompareTo(orderIndex[right.DataId]));
         }
-        var actors = await ReadEntitiesAsync(connection, "Actors", "MovieActors", "ActorId", like, limit);
-        var tags = await ReadEntitiesAsync(connection, "Tags", "MovieTags", "TagId", like, limit);
+        var actors = await ReadEntitiesAsync(connection, "Actors", "MovieActors", "ActorId", like, limit, hasPublicSpaceSearch, isActors: true, hasActorSourceSearch);
+        var tags = await ReadEntitiesAsync(connection, "Tags", "MovieTags", "TagId", like, limit, hasPublicSpaceSearch, isActors: false, hasActorSource: false);
         return new(trimmedQuery, movies, actors, tags);
     }
 
@@ -855,7 +868,7 @@ public static class ProductReader
     private static async Task<IReadOnlyList<LibraryDto>> ReadLibrariesCoreAsync(string databasePath)
     {
         var libraries = new List<(long Id,string Name,string? Description,bool Enabled,long Movies,long Missing,long MissingFiles,string Type,
-            bool IsFolder,bool IsReadOnlySidecar,string SourceType,string AvailabilityStatus,string? LastAvailabilityCheckAt,
+            bool IsFolder,bool IsReadOnlySidecar,bool IsTmdbMovie,bool IsPublicSpace,string SourceType,string AvailabilityStatus,string? LastAvailabilityCheckAt,
             string StorageType,bool RiskControlEnabled,bool ReadRemoteNfo,string NetworkPolicy,long? RemoteConnectionId,string RemoteRootPath,string ScanSchedule)>();
         long uniqueMovieCount;
         var foldersByLibrary = new Dictionary<long, List<LibraryFolderDto>>();
@@ -872,6 +885,8 @@ public static class ProductReader
             moveExternalSubtitlesIds = await LibraryMoveExternalSubtitlesStore.ReadEnabledIdsAsync(connection);
             bool hasFolderColumn = await HasColumnCachedAsync(connection, databasePath, "Libraries", "IsFolder");
             bool hasReadOnlyColumn = await HasColumnCachedAsync(connection, databasePath, "Libraries", "IsReadOnlySidecar");
+            bool hasTmdbMovieColumn = await HasColumnCachedAsync(connection, databasePath, "Libraries", "IsTmdbMovie");
+            bool hasPublicSpaceColumn = await HasColumnCachedAsync(connection, databasePath, "Libraries", "IsPublicSpace");
             bool hasStorageType = await HasColumnCachedAsync(connection, databasePath, "Libraries", "StorageType");
             bool hasRiskControl = await HasColumnCachedAsync(connection, databasePath, "Libraries", "RiskControlEnabled");
             bool hasReadRemoteNfo = await HasColumnCachedAsync(connection, databasePath, "Libraries", "ReadRemoteNfo");
@@ -881,6 +896,8 @@ public static class ProductReader
             await using (var command = connection.CreateCommand()) {
                 string folderProjection = hasFolderColumn ? "COALESCE(l.IsFolder,0)" : "0";
                 string readOnlyProjection = hasReadOnlyColumn ? "COALESCE(l.IsReadOnlySidecar,0)" : "0";
+                string tmdbMovieProjection = hasTmdbMovieColumn ? "COALESCE(l.IsTmdbMovie,0)" : "0";
+                string publicSpaceProjection = hasPublicSpaceColumn ? "COALESCE(l.IsPublicSpace,0)" : "0";
                 string storageProjection = hasStorageType ? "COALESCE(l.StorageType,'local')" : "'local'";
                 string riskProjection = hasRiskControl ? "COALESCE(l.RiskControlEnabled,1)" : "1";
                 string readNfoProjection = hasReadRemoteNfo ? "COALESCE(l.ReadRemoteNfo,0)" : "0";
@@ -898,6 +915,8 @@ public static class ProductReader
                            {missingMovieProjection},{missingFileProjection},l.LibraryType,
                            {folderProjection},
                            {readOnlyProjection},
+                           {tmdbMovieProjection},
+                           {publicSpaceProjection},
                            l.SourceType,l.AvailabilityStatus,l.LastAvailabilityCheckAt,
                            {storageProjection},{riskProjection},{readNfoProjection},{networkProjection},{remoteConnectionProjection},{remoteRootProjection},{scanScheduleProjection}
                       FROM Libraries l LEFT JOIN MediaFiles f ON f.LibraryId=l.Id
@@ -905,8 +924,8 @@ public static class ProductReader
                     """;
                 await using var reader = await command.ExecuteReaderAsync();
                 while (await reader.ReadAsync()) libraries.Add((reader.GetInt64(0),reader.GetString(1),Text(reader,2),reader.GetInt64(3)==1,
-                    reader.GetInt64(4),reader.GetInt64(5),reader.GetInt64(6),reader.GetString(7),reader.GetInt64(8)==1,reader.GetInt64(9)==1,reader.GetString(10),reader.GetString(11),Text(reader,12),
-                    reader.GetString(13),reader.GetInt64(14)==1,reader.GetInt64(15)==1,reader.GetString(16),reader.IsDBNull(17)?null:reader.GetInt64(17),Text(reader,18) ?? "",Text(reader,19) ?? "manual"));
+                    reader.GetInt64(4),reader.GetInt64(5),reader.GetInt64(6),reader.GetString(7),reader.GetInt64(8)==1,reader.GetInt64(9)==1,reader.GetInt64(10)==1,reader.GetInt64(11)==1,reader.GetString(12),reader.GetString(13),Text(reader,14),
+                    reader.GetString(15),reader.GetInt64(16)==1,reader.GetInt64(17)==1,reader.GetString(18),reader.IsDBNull(19)?null:reader.GetInt64(19),Text(reader,20) ?? "",Text(reader,21) ?? "manual"));
             }
             await using (var unique = connection.CreateCommand()) {
                 unique.CommandText = "SELECT COUNT(DISTINCT f.MovieId) FROM MediaFiles f JOIN Libraries l ON l.Id=f.LibraryId WHERE l.IsEnabled=1 AND f.MediaType='Video' AND COALESCE(f.ExistsState,'')<>'Missing'";
@@ -942,13 +961,14 @@ public static class ProductReader
                 && !string.IsNullOrWhiteSpace(library.RemoteRootPath)) {
                 folders = [new LibraryFolderDto(0, library.RemoteRootPath, true, true, "normal", null, [])];
             }
-            string effectiveType = MediaLibraryType.ResolveEffectiveTypeName(library.Type, library.IsFolder, library.IsReadOnlySidecar);
+            string effectiveType = MediaLibraryType.ResolveEffectiveTypeName(library.Type, library.IsFolder, library.IsReadOnlySidecar, library.IsTmdbMovie);
             string rawOverride = layoutOverrides.TryGetValue(library.Id, out string? ov) ? ov : "inherit";
             string effectiveLayout = LibraryStorageLayoutStore.ResolveEffective(library.Type, library.IsFolder, library.IsReadOnlySidecar, rawOverride, globalLayoutMode);
             string displayOverride = string.Equals(effectiveType, nameof(LibraryType.Standard), StringComparison.OrdinalIgnoreCase) ? rawOverride : "centralized";
             bool autoImportLocalSidecar = (string.Equals(effectiveType, nameof(LibraryType.Standard), StringComparison.OrdinalIgnoreCase)
                     || string.Equals(effectiveType, nameof(LibraryType.Folder), StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(effectiveType, nameof(LibraryType.Local), StringComparison.OrdinalIgnoreCase))
+                    || string.Equals(effectiveType, nameof(LibraryType.Local), StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(effectiveType, nameof(LibraryType.MovieTmdb), StringComparison.OrdinalIgnoreCase))
                 && string.Equals(library.StorageType, "local", StringComparison.OrdinalIgnoreCase)
                 && autoSidecarIds.Contains(library.Id);
             bool archiveActorFolderEnabled = string.Equals(effectiveType, nameof(LibraryType.Standard), StringComparison.OrdinalIgnoreCase)
@@ -957,14 +977,15 @@ public static class ProductReader
                 && archiveActorFolderIds.Contains(library.Id);
             bool moveExternalSubtitlesToStorage = (string.Equals(effectiveType, nameof(LibraryType.Standard), StringComparison.OrdinalIgnoreCase)
                     || string.Equals(effectiveType, nameof(LibraryType.Folder), StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(effectiveType, nameof(LibraryType.Local), StringComparison.OrdinalIgnoreCase))
+                    || string.Equals(effectiveType, nameof(LibraryType.Local), StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(effectiveType, nameof(LibraryType.MovieTmdb), StringComparison.OrdinalIgnoreCase))
                 && string.Equals(library.StorageType, "local", StringComparison.OrdinalIgnoreCase)
                 && moveExternalSubtitlesIds.Contains(library.Id);
             result.Add(new(library.Id,library.Name,library.Description,library.Enabled,library.Movies,library.Missing,folders,
                 effectiveType,library.SourceType,availabilities[i],library.LastAvailabilityCheckAt,uniqueMovieCount,library.MissingFiles,
                 displayOverride,effectiveLayout,library.StorageType,library.RiskControlEnabled,library.ReadRemoteNfo,
                 library.NetworkPolicy,library.RemoteConnectionId,library.RemoteRootPath,library.ScanSchedule,autoImportLocalSidecar,
-                archiveActorFolderEnabled,moveExternalSubtitlesToStorage));
+                archiveActorFolderEnabled,moveExternalSubtitlesToStorage,library.IsPublicSpace));
         }
         return result;
     }
@@ -1730,9 +1751,13 @@ public static class ProductReader
 
         string entityCondition = string.IsNullOrWhiteSpace(config.EntityCondition) ? "" : $" AND {config.EntityCondition}";
         bool isActors = entityType.Equals("actors", StringComparison.OrdinalIgnoreCase);
+        bool hasActorSource = isActors && await HasColumnCachedAsync(connection, databasePath, "Actors", "Source");
+        bool hasIsPublicSpace = await HasColumnCachedAsync(connection, databasePath, "Libraries", "IsPublicSpace");
         bool hasActorCategories = isActors
             && await HasColumnCachedAsync(connection, databasePath, "Actors", "CategoryId")
-            && await HasColumnCachedAsync(connection, databasePath, "Actors", "Source");
+            && hasActorSource;
+        if (!libraryId.HasValue)
+            entityCondition += NotPublicOnlyEntitySql(config.Relation, config.Key, "e", hasIsPublicSpace, isActors, hasActorSource);
         bool bindCategoryParam = false;
         if (categoryId.HasValue && (entityType is "tags" or "custom-tags")) {
             entityCondition += " AND e.CategoryId=$category";
@@ -1757,7 +1782,9 @@ public static class ProductReader
         string searchClause = isActors
             ? "($search='' OR e.Name LIKE $like ESCAPE '\\' OR COALESCE(e.Alias,'') LIKE $like ESCAPE '\\')"
             : "($search='' OR e.Name LIKE $like ESCAPE '\\')";
-        string activeMoviePredicate = ActivePrimaryVideoExistsSql("r.MovieId");
+        string activeMoviePredicate = libraryId.HasValue
+            ? ActivePrimaryVideoExistsSql("r.MovieId")
+            : ActivePrivatePrimaryVideoExistsSql("r.MovieId", hasIsPublicSpace);
 
         if (isActors && TryParseActorProfileSort(normalizedSort, out string profileMetric, out bool profileDesc)) {
             return await ReadActorsSortedByProfileAsync(
@@ -2011,11 +2038,17 @@ public static class ProductReader
         }
         if (active.Count == 0) return new([], 0, limit, offset);
 
-        string activeMoviePredicate = ActivePrimaryVideoExistsSql("r.MovieId");
+        bool hasIsPublicSpaceAll = await HasColumnCachedAsync(connection, databasePath, "Libraries", "IsPublicSpace");
+        bool hasActorSourceAll = await HasColumnCachedAsync(connection, databasePath, "Actors", "Source");
+        string activeMoviePredicate = libraryId.HasValue
+            ? ActivePrimaryVideoExistsSql("r.MovieId")
+            : ActivePrivatePrimaryVideoExistsSql("r.MovieId", hasIsPublicSpaceAll);
         var countParts = new List<string>(active.Count);
         var pageParts = new List<string>(active.Count);
         foreach (var (type, cfg) in active) {
             string entityCond = string.IsNullOrWhiteSpace(cfg.EntityCondition) ? "" : $" AND {cfg.EntityCondition}";
+            if (!libraryId.HasValue)
+                entityCond += NotPublicOnlyEntitySql(cfg.Relation, cfg.Key, "e", hasIsPublicSpaceAll, type == "actors", hasActorSourceAll);
             string? favType = CanonicalFavoriteType(type);
             string favExpr = (hasEntityFavorites && favType is not null)
                 ? $"EXISTS(SELECT 1 FROM UserEntityFavorites f WHERE f.EntityType='{favType}' AND f.EntityId=e.Id)"
@@ -2482,6 +2515,32 @@ public static class ProductReader
     private static string ActivePrimaryVideoExistsSql(string movieIdExpr) =>
         $"EXISTS(SELECT 1 FROM MediaFiles pf WHERE pf.MovieId={movieIdExpr} AND pf.MediaType='Video' AND COALESCE(pf.ExistsState,'')<>'Missing')";
 
+    private static string ActivePrivatePrimaryVideoExistsSql(string movieIdExpr, bool hasIsPublicSpace) =>
+        hasIsPublicSpace
+            ? $"EXISTS(SELECT 1 FROM MediaFiles pf LEFT JOIN Libraries pfl ON pfl.Id=pf.LibraryId WHERE pf.MovieId={movieIdExpr} AND pf.MediaType='Video' AND COALESCE(pf.ExistsState,'')<>'Missing' AND (pf.LibraryId IS NULL OR COALESCE(pfl.IsPublicSpace,0)=0))"
+            : ActivePrimaryVideoExistsSql(movieIdExpr);
+
+    private static string NotPublicSpaceMovieSql(string movieIdExpr, bool hasIsPublicSpace) =>
+        hasIsPublicSpace
+            ? $"NOT (EXISTS(SELECT 1 FROM MediaFiles psmf JOIN Libraries psl ON psl.Id=psmf.LibraryId WHERE psmf.MovieId={movieIdExpr} AND psmf.MediaType='Video' AND COALESCE(psl.IsPublicSpace,0)=1) AND NOT EXISTS(SELECT 1 FROM MediaFiles psmf2 LEFT JOIN Libraries psl2 ON psl2.Id=psmf2.LibraryId WHERE psmf2.MovieId={movieIdExpr} AND psmf2.MediaType='Video' AND COALESCE(psl2.IsPublicSpace,0)=0))"
+            : "1=1";
+
+    private static string NotPublicOnlyEntitySql(string relation, string key, string alias, bool hasIsPublicSpace, bool isActors, bool hasActorSource)
+    {
+        if (!hasIsPublicSpace && !(isActors && hasActorSource)) return string.Empty;
+        string hasPrivateMovieSql = hasIsPublicSpace
+            ? $"EXISTS(SELECT 1 FROM {relation} pr JOIN MediaFiles pmf ON pmf.MovieId=pr.MovieId LEFT JOIN Libraries pl ON pl.Id=pmf.LibraryId WHERE pr.{key}={alias}.Id AND pmf.MediaType='Video' AND COALESCE(pl.IsPublicSpace,0)=0)"
+            : $"EXISTS(SELECT 1 FROM {relation} pr WHERE pr.{key}={alias}.Id)";
+        string clause = string.Empty;
+        if (hasIsPublicSpace) {
+            clause += $" AND NOT (EXISTS(SELECT 1 FROM {relation} pbr JOIN MediaFiles pbmf ON pbmf.MovieId=pbr.MovieId JOIN Libraries pbl ON pbl.Id=pbmf.LibraryId WHERE pbr.{key}={alias}.Id AND pbmf.MediaType='Video' AND COALESCE(pbl.IsPublicSpace,0)=1) AND NOT {hasPrivateMovieSql})";
+        }
+        if (isActors && hasActorSource) {
+            clause += $" AND NOT (LOWER(COALESCE({alias}.Source,'')) IN ('douban','itunes','tmdb') AND NOT {hasPrivateMovieSql})";
+        }
+        return clause;
+    }
+
     internal static async Task<AdvancedSearchPlan> BuildAdvancedSearchPlanAsync(string databasePath,
         string query, long? actorId, long? tagId, long? directorId, long? movieTagId, long? customTagId, long? seriesId, bool? favorite, bool? watched, double ratingMin, string ratingFilter, string metadata,
         string fileStatus, string metadataStatus, long? libraryId, string sort, long? genreId = null, long? studioId = null,
@@ -2613,6 +2672,17 @@ public static class ProductReader
             else if (fileStatus != "include-missing" && metadataStatus != "missing-media")
                 conditions.Add("COALESCE(f.ExistsState,'')<>'Missing'");
             if (libraryId.HasValue) { conditions.Add("f.LibraryId=$library"); parameters.Add(("$library", libraryId.Value)); }
+        }
+        if (!libraryId.HasValue) {
+            bool hasIsPublicSpacePlan;
+            if (existingConnection is not null) {
+                hasIsPublicSpacePlan = await HasColumnCachedAsync(existingConnection, databasePath, "Libraries", "IsPublicSpace");
+            } else {
+                await using var psConn = await OpenAsync(databasePath);
+                hasIsPublicSpacePlan = await HasColumnCachedAsync(psConn, databasePath, "Libraries", "IsPublicSpace");
+            }
+            if (hasIsPublicSpacePlan)
+                conditions.Add(NotPublicSpaceMovieSql("m.Id", hasIsPublicSpacePlan));
         }
         string order = MovieSortOrderSql(sort);
         bool filePresenceFirst = fileStatus == "include-missing" && !IsFileSizeSort(sort);
@@ -3827,9 +3897,11 @@ public static class ProductReader
         bool hasLibraryType = await HasColumnCachedAsync(connection, databasePath, "Libraries", "LibraryType");
         bool hasIsFolder = await HasColumnCachedAsync(connection, databasePath, "Libraries", "IsFolder");
         bool hasIsReadOnlySidecar = await HasColumnCachedAsync(connection, databasePath, "Libraries", "IsReadOnlySidecar");
+        bool hasIsTmdbMovie = await HasColumnCachedAsync(connection, databasePath, "Libraries", "IsTmdbMovie");
         string? primaryLibraryType = null;
         bool primaryIsFolder = false;
         bool primaryIsReadOnlySidecar = false;
+        bool primaryIsTmdbMovie = false;
         await using (var command = connection.CreateCommand()) {
             bool hasIdentityColumns = await HasColumnCachedAsync(connection, databasePath, "MediaFiles", "RenamedByLmm");
             bool hasPartIndex = await HasColumnCachedAsync(connection, databasePath, "MediaFiles", "PartIndex");
@@ -3845,9 +3917,10 @@ public static class ProductReader
             string librarySelect = hasLibraryType ? ",l.LibraryType" : ",NULL";
             string folderSelect = hasIsFolder ? ",COALESCE(l.IsFolder,0)" : ",0";
             string readOnlySelect = hasIsReadOnlySidecar ? ",COALESCE(l.IsReadOnlySidecar,0)" : ",0";
-            string libraryJoin = (hasLibraryType || hasIsFolder || hasIsReadOnlySidecar) ? " LEFT JOIN Libraries l ON l.Id=f.LibraryId" : "";
+            string tmdbMovieSelect = hasIsTmdbMovie ? ",COALESCE(l.IsTmdbMovie,0)" : ",0";
+            string libraryJoin = (hasLibraryType || hasIsFolder || hasIsReadOnlySidecar || hasIsTmdbMovie) ? " LEFT JOIN Libraries l ON l.Id=f.LibraryId" : "";
             string partOrder = hasPartIndex ? "COALESCE(f.PartIndex,2147483647)" : "CASE WHEN 1=1 THEN 2147483647 END";
-            command.CommandText = $"SELECT f.Id,f.FilePath,f.FileName,f.Extension,f.FileSize{resolutionSelect},f.SourceType,f.ExistsState,f.IsPrimary{identitySelect}{partSelect}{editionSelect}{relativeSelect}{librarySelect}{folderSelect},COALESCE(f.DurationSeconds,0){readOnlySelect},COALESCE(f.LibraryId,0) FROM MediaFiles f{libraryJoin} WHERE f.MovieId=$id ORDER BY f.IsPrimary DESC,{partOrder},f.Id";
+            command.CommandText = $"SELECT f.Id,f.FilePath,f.FileName,f.Extension,f.FileSize{resolutionSelect},f.SourceType,f.ExistsState,f.IsPrimary{identitySelect}{partSelect}{editionSelect}{relativeSelect}{librarySelect}{folderSelect},COALESCE(f.DurationSeconds,0){readOnlySelect},COALESCE(f.LibraryId,0){tmdbMovieSelect} FROM MediaFiles f{libraryJoin} WHERE f.MovieId=$id ORDER BY f.IsPrimary DESC,{partOrder},f.Id";
             command.Parameters.AddWithValueSafe("$id", movieId);
             await using var reader = await command.ExecuteReaderAsync();
             while (await reader.ReadAsync()) {
@@ -3856,11 +3929,12 @@ public static class ProductReader
                     primaryLibraryType = Text(reader, 17);
                     primaryIsFolder = reader.GetInt64(18) == 1;
                     primaryIsReadOnlySidecar = reader.GetInt64(20) == 1;
+                    primaryIsTmdbMovie = reader.GetInt64(22) == 1;
                 }
                 files.Add(new(reader.GetInt64(0),reader.GetString(1),reader.GetString(2),Text(reader,3),reader.GetInt64(4),reader.GetString(7),reader.GetString(8),isPrimary,Text(reader,10),reader.GetInt64(11)==1,Text(reader,12),Text(reader,13),reader.IsDBNull(14) ? null : Convert.ToInt32(reader.GetInt64(14)),Text(reader,15),Text(reader,16),reader.GetInt32(5),reader.GetInt32(6),reader.GetInt64(19),reader.GetInt64(21)));
             }
         }
-        string resolvedLibraryType = MediaLibraryType.ResolveEffectiveTypeName(primaryLibraryType, primaryIsFolder, primaryIsReadOnlySidecar);
+        string resolvedLibraryType = MediaLibraryType.ResolveEffectiveTypeName(primaryLibraryType, primaryIsFolder, primaryIsReadOnlySidecar, primaryIsTmdbMovie);
         bool standardLibrary = string.Equals(resolvedLibraryType, "Standard", StringComparison.OrdinalIgnoreCase);
         MovieNumberExtractionResult? recognition = extractor is null || files.Count == 0 || !standardLibrary ? null : extractor.Extract(files[0].FileName);
 
@@ -4164,7 +4238,7 @@ public static class ProductReader
     }
 
     private static async Task<List<MediaCardDto>> ReadCardsAsync(SqliteConnection connection, string bridgeUrl, string orderBy, int limit,
-        bool playedOnly, bool allowNetworkAccess = true, CancellationToken token = default, string globalCoverCropMode = "AutoFace", bool hasCoverCropSettings = false)
+        bool playedOnly, bool allowNetworkAccess = true, CancellationToken token = default, string globalCoverCropMode = "AutoFace", bool hasCoverCropSettings = false, bool excludePublicSpace = false)
     {
         string metadataColumns = MetadataColumnsSql(
             await HasDirectorsAsync(connection),
@@ -4179,11 +4253,13 @@ public static class ProductReader
         bool hasLibraryType = await HasColumnCachedAsync(connection, connection.DataSource, "Libraries", "LibraryType");
         bool hasIsFolder = await HasColumnCachedAsync(connection, connection.DataSource, "Libraries", "IsFolder");
         bool hasIsReadOnlySidecar = await HasColumnCachedAsync(connection, connection.DataSource, "Libraries", "IsReadOnlySidecar");
-        string libTypeExpr = MediaLibraryType.SqlEffectiveTypeExpression("l", hasLibraryType, hasIsFolder, hasIsReadOnlySidecar);
+        bool hasIsTmdbMovie = await HasColumnCachedAsync(connection, connection.DataSource, "Libraries", "IsTmdbMovie");
+        string libTypeExpr = MediaLibraryType.SqlEffectiveTypeExpression("l", hasLibraryType, hasIsFolder, hasIsReadOnlySidecar, hasIsTmdbMovie);
         await using var command=connection.CreateCommand();
         string playedFilter = playedOnly
             ? "COALESCE(s.PlayCount,0)>0 AND s.LastPlayedAt IS NOT NULL AND datetime(s.LastPlayedAt) >= $playedSince"
             : "1=1";
+        string publicSpaceFilter = excludePublicSpace ? $" AND {NotPublicSpaceMovieSql("m.Id", true)}" : string.Empty;
         command.CommandText=$"""
             SELECT m.Id,COALESCE(NULLIF(m.Code,''),NULLIF(m.Title,''),CAST(m.Id AS TEXT)),COALESCE(m.Title,''),COALESCE(f.FilePath,''),
                    COALESCE(s.UserRating,0),CASE WHEN COALESCE(s.HasUserRating,0)=1 AND COALESCE(s.UserRating,0)>=1 AND COALESCE(s.UserRating,0)<=5 THEN 1 ELSE 0 END,COALESCE(m.ReleaseDate,''),COALESCE(m.ImportedAt,m.CreatedAt,''),{displayCover},
@@ -4193,7 +4269,7 @@ public static class ProductReader
                    {libTypeExpr},
                    COALESCE(f.FileSize,0)
               FROM Movies m LEFT JOIN MediaFiles f ON f.MovieId=m.Id AND f.IsPrimary=1 AND f.MediaType='Video' LEFT JOIN Libraries l ON l.Id=f.LibraryId LEFT JOIN UserMovieState s ON s.MovieId=m.Id{coverCropJoin}
-             WHERE EXISTS(SELECT 1 FROM MediaFiles vf WHERE vf.MovieId=m.Id AND vf.MediaType='Video' AND COALESCE(vf.ExistsState,'')<>'Missing') AND {playedFilter} ORDER BY {orderBy} LIMIT $limit
+             WHERE EXISTS(SELECT 1 FROM MediaFiles vf WHERE vf.MovieId=m.Id AND vf.MediaType='Video' AND COALESCE(vf.ExistsState,'')<>'Missing') AND {playedFilter}{publicSpaceFilter} ORDER BY {orderBy} LIMIT $limit
             """;
         if (playedOnly) command.Parameters.AddWithValueSafe("$playedSince", DateTimeOffset.UtcNow.AddDays(-30).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
         IReadOnlyList<string> enabledFields = await MetadataHealthRules.ReadEnabledFieldsAsync(connection, token);
@@ -4283,10 +4359,11 @@ public static class ProductReader
         bool hasLibraryType = await HasColumnCachedAsync(connection, databasePath, "Libraries", "LibraryType");
         bool hasIsFolder = await HasColumnCachedAsync(connection, databasePath, "Libraries", "IsFolder");
         bool hasIsReadOnlySidecar = await HasColumnCachedAsync(connection, databasePath, "Libraries", "IsReadOnlySidecar");
+        bool hasIsTmdbMovie = await HasColumnCachedAsync(connection, databasePath, "Libraries", "IsTmdbMovie");
         string storageTypeColumn = hasStorageType
             ? "CASE WHEN EXISTS (SELECT 1 FROM MediaFiles lf JOIN Libraries ll ON ll.Id=lf.LibraryId WHERE lf.MovieId=m.Id AND lf.MediaType='Video' AND COALESCE(ll.StorageType,'local')='local') THEN 'local' ELSE COALESCE(l.StorageType,'local') END"
             : "'local'";
-        string libTypeExpr = MediaLibraryType.SqlEffectiveTypeExpression("l", hasLibraryType, hasIsFolder, hasIsReadOnlySidecar);
+        string libTypeExpr = MediaLibraryType.SqlEffectiveTypeExpression("l", hasLibraryType, hasIsFolder, hasIsReadOnlySidecar, hasIsTmdbMovie);
         string storageLibraryJoin = " LEFT JOIN Libraries l ON l.Id=f.LibraryId";
         string coverCropJoin = hasCoverCropSettings ? " LEFT JOIN MovieCoverCropSettings cc ON cc.MovieId=m.Id" : "";
         string coverCropColumns = hasCoverCropSettings ? "cc.CoverCropMode,cc.CoverFocusX,cc.CoverFocusY,cc.CoverVersion" : "NULL,NULL,NULL,NULL";
@@ -4424,9 +4501,11 @@ public static class ProductReader
         }
         return card;
     }
-    private static async Task<IReadOnlyList<SearchEntityDto>> ReadEntitiesAsync(SqliteConnection connection,string table,string relation,string key,string like,int limit){
-        string activeMoviePredicate = ActivePrimaryVideoExistsSql("r.MovieId");
-        await using var command=connection.CreateCommand();command.CommandText=$"SELECT e.Id,e.Name,COUNT(DISTINCT CASE WHEN {activeMoviePredicate} THEN r.MovieId END) FROM {table} e LEFT JOIN {relation} r ON r.{key}=e.Id WHERE e.Name LIKE $like ESCAPE '\\' GROUP BY e.Id ORDER BY COUNT(DISTINCT CASE WHEN {activeMoviePredicate} THEN r.MovieId END) DESC,e.Name LIMIT $limit";command.Parameters.AddWithValueSafe("$like",like);command.Parameters.AddWithValueSafe("$limit",limit);
+    private static async Task<IReadOnlyList<SearchEntityDto>> ReadEntitiesAsync(SqliteConnection connection,string table,string relation,string key,string like,int limit,
+        bool hasIsPublicSpace = false, bool isActors = false, bool hasActorSource = false){
+        string activeMoviePredicate = ActivePrivatePrimaryVideoExistsSql("r.MovieId", hasIsPublicSpace);
+        string entityCond = NotPublicOnlyEntitySql(relation, key, "e", hasIsPublicSpace, isActors, hasActorSource);
+        await using var command=connection.CreateCommand();command.CommandText=$"SELECT e.Id,e.Name,COUNT(DISTINCT CASE WHEN {activeMoviePredicate} THEN r.MovieId END) FROM {table} e LEFT JOIN {relation} r ON r.{key}=e.Id WHERE e.Name LIKE $like ESCAPE '\\'{entityCond} GROUP BY e.Id ORDER BY COUNT(DISTINCT CASE WHEN {activeMoviePredicate} THEN r.MovieId END) DESC,e.Name LIMIT $limit";command.Parameters.AddWithValueSafe("$like",like);command.Parameters.AddWithValueSafe("$limit",limit);
         var result=new List<SearchEntityDto>();await using var reader=await command.ExecuteReaderAsync();while(await reader.ReadAsync())result.Add(new(reader.GetInt64(0),reader.GetString(1),reader.GetInt64(2)));return result;
     }
     private static async Task<long> CountDuplicateMovieIdsAsync(SqliteConnection connection, string databasePath)
@@ -4505,13 +4584,14 @@ public static class ProductReader
         await using var connection = await OpenAsync(databasePath);
         return await CountInvalidCacheRowsAsync(connection, token, background: true);
     }
-    private static async Task<IReadOnlyList<DashboardActivityDto>> ReadDashboardActivityAsync(SqliteConnection connection)
+    private static async Task<IReadOnlyList<DashboardActivityDto>> ReadDashboardActivityAsync(SqliteConnection connection, bool hasIsPublicSpace = false)
     {
         var result = new List<DashboardActivityDto>();
+        string notPublicMovie = NotPublicSpaceMovieSql("m.Id", hasIsPublicSpace);
         await using (var command = connection.CreateCommand()) {
-            command.CommandText = """
+            command.CommandText = $"""
                 SELECT m.Id,COALESCE(NULLIF(m.Code,''),NULLIF(m.Title,''),CAST(m.Id AS TEXT)),COALESCE(m.ImportedAt,m.CreatedAt,'')
-                  FROM Movies m ORDER BY COALESCE(m.ImportedAt,m.CreatedAt,'') DESC,m.Id DESC LIMIT 5
+                  FROM Movies m WHERE {notPublicMovie} ORDER BY COALESCE(m.ImportedAt,m.CreatedAt,'') DESC,m.Id DESC LIMIT 5
                 """;
             await using var reader = await command.ExecuteReaderAsync();
             while (await reader.ReadAsync()) result.Add(new("recent-import", "最近新增影片", reader.GetString(1), Text(reader, 2), reader.GetInt64(0)));
@@ -4527,10 +4607,10 @@ public static class ProductReader
             while (await reader.ReadAsync()) result.Add(new("task", "任务动态", $"{reader.GetString(1)} · {reader.GetString(2)}", Text(reader, 3), reader.IsDBNull(0) ? null : reader.GetInt64(0)));
         }
         await using (var command = connection.CreateCommand()) {
-            command.CommandText = """
+            command.CommandText = $"""
                 SELECT s.MovieId,COALESCE(NULLIF(m.Code,''),NULLIF(m.Title,''),CAST(m.Id AS TEXT)),COALESCE(s.UpdatedAt,''),COALESCE(s.UserRating,0),CASE WHEN s.HasUserRating=1 AND s.UserRating>=1 AND s.UserRating<=5 THEN 1 ELSE 0 END,COALESCE(s.HasUserRating,0)
                   FROM UserMovieState s JOIN Movies m ON m.Id=s.MovieId
-                 WHERE s.HasUserRating=1 AND s.UserRating>=1 AND s.UserRating<=5
+                 WHERE s.HasUserRating=1 AND s.UserRating>=1 AND s.UserRating<=5 AND {notPublicMovie}
                  ORDER BY s.UpdatedAt DESC LIMIT 10
                 """;
             await using var reader = await command.ExecuteReaderAsync();
@@ -4543,12 +4623,13 @@ public static class ProductReader
         }
         return result.OrderByDescending(item => item.CreatedAt ?? "").Take(20).ToList();
     }
-    private static async Task<IReadOnlyList<DashboardLibraryDto>> ReadDashboardLibrariesAsync(SqliteConnection connection)
+    private static async Task<IReadOnlyList<DashboardLibraryDto>> ReadDashboardLibrariesAsync(SqliteConnection connection, bool hasIsPublicSpace = false)
     {
         await using var command = connection.CreateCommand();
-        command.CommandText = """
+        command.CommandText = $"""
             SELECT l.Id,l.Name,COUNT(DISTINCT f.MovieId),COALESCE(SUM(f.FileSize),0),MAX(COALESCE(f.LastSeenAt,l.CreatedAt,''))
               FROM Libraries l LEFT JOIN MediaFiles f ON f.LibraryId=l.Id
+             {(hasIsPublicSpace ? "WHERE COALESCE(l.IsPublicSpace,0)=0" : "")}
              GROUP BY l.Id,l.Name ORDER BY COUNT(DISTINCT f.MovieId) DESC,l.Name LIMIT 10
             """;
         var result = new List<DashboardLibraryDto>();
@@ -4556,14 +4637,17 @@ public static class ProductReader
         while (await reader.ReadAsync()) result.Add(new(reader.GetInt64(0), reader.GetString(1), reader.GetInt64(2), reader.GetInt64(3), Text(reader, 4)));
         return result;
     }
-    private static async Task<IReadOnlyList<DashboardEntityDto>> ReadTopEntitiesAsync(SqliteConnection connection, string table, string relation, string key)
+    private static async Task<IReadOnlyList<DashboardEntityDto>> ReadTopEntitiesAsync(SqliteConnection connection, string table, string relation, string key,
+        bool hasIsPublicSpace = false, bool isActors = false, bool hasActorSource = false)
     {
         if (!await TableExistsAsync(connection, table) || !await TableExistsAsync(connection, relation)) return [];
-        string activeMoviePredicate = ActivePrimaryVideoExistsSql("r.MovieId");
+        string activeMoviePredicate = ActivePrivatePrimaryVideoExistsSql("r.MovieId", hasIsPublicSpace);
+        string entityCond = NotPublicOnlyEntitySql(relation, key, "e", hasIsPublicSpace, isActors, hasActorSource);
         await using var command = connection.CreateCommand();
         command.CommandText = $"""
             SELECT e.Id,e.Name,COUNT(DISTINCT CASE WHEN {activeMoviePredicate} THEN r.MovieId END) AS MovieCount
               FROM {table} e LEFT JOIN {relation} r ON r.{key}=e.Id
+             WHERE 1=1{entityCond}
              GROUP BY e.Id,e.Name ORDER BY MovieCount DESC,e.Name LIMIT 10
             """;
         var result = new List<DashboardEntityDto>();

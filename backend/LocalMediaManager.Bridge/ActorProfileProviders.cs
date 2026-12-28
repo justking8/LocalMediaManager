@@ -731,9 +731,22 @@ public sealed class ActorProfileProviderService(string databasePath, MetadataPro
             (false, true) => "(COALESCE(a.CategoryId,0)>0)",
             _ => "0=1",
         };
+        bool hasIsPublicSpace = await SqlitePriority.ColumnExistsAsync(connection, "Libraries", "IsPublicSpace", cancellationToken);
+        string cinemaAndPublicExclusion = hasSource
+            ? " AND LOWER(COALESCE(a.Source,'')) NOT IN ('douban','itunes','tmdb')"
+            : "";
+        if (hasIsPublicSpace) {
+            cinemaAndPublicExclusion += """
+                AND NOT (
+                    EXISTS(SELECT 1 FROM MovieActors ma JOIN MediaFiles mf ON mf.MovieId=ma.MovieId JOIN Libraries l ON l.Id=mf.LibraryId WHERE ma.ActorId=a.Id AND mf.MediaType='Video' AND COALESCE(l.IsPublicSpace,0)=1)
+                    AND NOT EXISTS(SELECT 1 FROM MovieActors ma JOIN MediaFiles mf ON mf.MovieId=ma.MovieId LEFT JOIN Libraries l ON l.Id=mf.LibraryId WHERE ma.ActorId=a.Id AND mf.MediaType='Video' AND COALESCE(l.IsPublicSpace,0)=0)
+                )
+                """;
+        }
         // Skip custom creators who ONLY appear in non-standard (Local/Folder) libraries (e.g. OnlyFans/网红/博主),
-        // while keeping manually-added real actresses linked to Standard libraries (or not yet linked to non-standard movies).
+        // and skip cinema/public-space actors (Douban/iTunes/TMDB or public-only libraries).
         return $"""
+            {cinemaAndPublicExclusion}
             AND NOT (
                 {isCustomExpr}
                 AND EXISTS(

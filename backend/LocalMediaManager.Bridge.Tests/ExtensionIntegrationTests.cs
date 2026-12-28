@@ -156,17 +156,25 @@ public sealed class ExtensionIntegrationTests : IDisposable
                 INSERT INTO Libraries(Id, Name, LibraryType, IsFolder, IsEnabled, CreatedAt, UpdatedAt)
                 VALUES(1, 'StandardLib', 'Standard', 0, 1, $at, $at),
                       (2, 'LocalLib', 'Local', 0, 1, $at, $at),
-                      (3, 'FolderLib', 'Local', 1, 1, $at, $at);
+                      (3, 'FolderLib', 'Local', 1, 1, $at, $at),
+                      (4, 'SecondaryLib', 'Standard', 0, 1, $at, $at);
                 INSERT INTO Movies(Id, Code, Title, CreatedAt, UpdatedAt)
                 VALUES(1, 'SSIS-123', 'Owned With Sub And 4K', $at, $at),
                       (2, 'FC2-PPV-987654', 'Owned Uncensored', $at, $at),
                       (3, '', 'Uncoded Local Clip', $at, $at),
                       (4, '', 'Folder Episode', $at, $at);
+                INSERT INTO Actors(Id, Name, NormalizedName, CreatedAt, UpdatedAt)
+                VALUES(1, '松岡すず', '松岡すず', $at, $at),
+                      (2, '三上悠亜', '三上悠亜', $at, $at);
+                INSERT INTO MovieActors(MovieId, ActorId, SortOrder)
+                VALUES(1, 1, 0),
+                      (1, 2, 1);
                 INSERT INTO UserMovieState(MovieId, UserRating, HasUserRating, UpdatedAt)
                 VALUES(1, 5, 1, $at),
                       (2, 4, 1, $at);
                 INSERT INTO MediaFiles(MovieId, LibraryId, FilePath, NormalizedPath, FileName, Extension, FileSize, MediaType, SourceType, IsPrimary, ExistsState, ResolutionWidth, ResolutionHeight, CreatedAt, UpdatedAt)
                 VALUES(1, 1, 'C:\TestLib\SSIS-123\SSIS-123-C.mp4', 'c:\testlib\ssis-123\ssis-123-c.mp4', 'SSIS-123-C.mp4', '.mp4', 1000, 'Video', 'Local', 1, 'Present', 3840, 2160, $at, $at),
+                      (1, 4, 'D:\BackupLib\SSIS-123\SSIS-123.mp4', 'd:\backuplib\ssis-123\ssis-123.mp4', 'SSIS-123.mp4', '.mp4', 900, 'Video', 'Local', 0, 'Present', 1920, 1080, $at, $at),
                       (1, 1, 'C:\TestLib\SSIS-123\SSIS-123.zh.srt', 'c:\testlib\ssis-123\ssis-123.zh.srt', 'SSIS-123.zh.srt', '.srt', 200, 'Subtitle', 'Local', 0, 'Present', NULL, NULL, $at, $at),
                       (2, 1, 'C:\TestLib\FC2-PPV-987654\FC2-PPV-987654.mp4', 'c:\testlib\fc2-ppv-987654\fc2-ppv-987654.mp4', 'FC2-PPV-987654.mp4', '.mp4', 1500, 'Video', 'Local', 1, 'Present', 1920, 1080, $at, $at),
                       (3, 2, 'C:\LocalLib\clip.mp4', 'c:\locallib\clip.mp4', 'clip.mp4', '.mp4', 500, 'Video', 'Local', 1, 'Present', 1920, 1080, $at, $at),
@@ -191,6 +199,9 @@ public sealed class ExtensionIntegrationTests : IDisposable
         CodeCheckItemDto owned1 = res.Items[0];
         Assert.Equal("owned", owned1.Status);
         Assert.Equal(5, owned1.Rating);
+        Assert.Equal("StandardLib", owned1.LibraryName);
+        Assert.Equal(["StandardLib", "SecondaryLib"], owned1.LibraryNames);
+        Assert.Equal("松岡すず、三上悠亜", owned1.Actors);
         Assert.True(owned1.HasSubtitle);
         Assert.True(owned1.Is4k);
         Assert.False(owned1.IsUncensored);
@@ -200,6 +211,9 @@ public sealed class ExtensionIntegrationTests : IDisposable
         CodeCheckItemDto owned2 = res.Items[1];
         Assert.Equal("owned", owned2.Status);
         Assert.Equal(4, owned2.Rating);
+        Assert.Equal("StandardLib", owned2.LibraryName);
+        Assert.Equal(["StandardLib"], owned2.LibraryNames);
+        Assert.Null(owned2.Actors);
         Assert.False(owned2.HasSubtitle);
         Assert.False(owned2.Is4k);
         Assert.True(owned2.IsUncensored);
