@@ -45,7 +45,7 @@ if (Test-Path -LiteralPath $extManifest -PathType Leaf) {
 }
 $extPopupHtml = Join-Path $PSScriptRoot '..\browser-extension\src\popup\popup.html'
 if (Test-Path -LiteralPath $extPopupHtml -PathType Leaf) {
-  Update-Text $extPopupHtml '(<div class="sub" id="versionLine">)v[^<]+(</div>)' ('${1}v' + $version + '${2}')
+  Update-Text $extPopupHtml '(<(?:div|span) class="sub" id="versionLine">)v[^<]+(</(?:div|span)>)' ('${1}v' + $version + '${2}')
 }
 
 Write-Output "VERSION_SYNC=PASS ($version)"
