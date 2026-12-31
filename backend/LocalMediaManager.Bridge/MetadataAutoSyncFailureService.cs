@@ -210,11 +210,7 @@ public sealed class MetadataAutoSyncFailureService(string databasePath)
 
     private async Task<SqliteConnection> OpenAsync(CancellationToken token)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder {
-            DataSource = databasePath,
-            Mode = SqliteOpenMode.ReadWrite,
-            Cache = SqliteCacheMode.Private,
-        }.ToString());
+        var connection = new SqliteConnection(SqliteQueryHelpers.BuildConnectionString(databasePath, SqliteOpenMode.ReadWrite));
         await connection.OpenAsync(token);
         await SqlitePriority.ConfigureConnectionAsync(connection, SqliteOpenMode.ReadWrite, token);
         return connection;
@@ -222,11 +218,7 @@ public sealed class MetadataAutoSyncFailureService(string databasePath)
 
     private async Task<SqliteConnection> OpenReadOnlyAsync(CancellationToken token)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder {
-            DataSource = databasePath,
-            Mode = SqliteOpenMode.ReadOnly,
-            Cache = SqliteCacheMode.Private,
-        }.ToString());
+        var connection = new SqliteConnection(SqliteQueryHelpers.BuildConnectionString(databasePath, SqliteOpenMode.ReadOnly));
         await connection.OpenAsync(token);
         await SqlitePriority.ConfigureConnectionAsync(connection, SqliteOpenMode.ReadOnly, token);
         return connection;

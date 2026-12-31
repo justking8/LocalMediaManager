@@ -34,8 +34,29 @@ internal static class ActorNameSanitizer
         @"^(?:[▼▲▶▷►▸▽△]+|(?:他|ほか)\s*\d+\s*名$|すべて表示|もっと見る|画像を(?:拡大|縮小)|<[a-z/!]|[\?？\*＊●○〇\-_=]+$|[A-Za-z]{2,6}-\d{2,5}$)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    /// <summary>
+    /// Confirmed commercial AV stage names verified across JavBus / AVBase / gfriends / Wikipedia
+    /// that intentionally contain words or suffixes otherwise used by amateur persona descriptions.
+    /// </summary>
+    private static readonly HashSet<string> KnownRealStageNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "岡崎美女",
+        "てんしちゃん",
+        "マスクお姉さん",
+        "りんごちゃん",
+        "巨乳丸杏",
+    };
+
+    private static readonly Regex TrailingParentheticalRegex = new(
+        @"^(.+?)\s*[（(]\s*([^（）()]+?)\s*[）)]$",
+        RegexOptions.Compiled);
+
+    private static readonly Regex InnerAgeOrMeasureRegex = new(
+        @"(?:[0-9０-９]{2}\s*(?:歳|才|さい)?|年齢|[A-NＡ-Ｎ]\s*(?:カップ|cup|乳)|[0-9０-９]{3}\s*cm\b|[@＠])",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly Regex AmateurPersonaRegex = new(
-        @"(?:[0-9０-９]{2}\s*(?:歳|才|さい)|[0-9０-９]{1,2}\s*[?？]\s*(?:歳|才|さい)|[\(（]\s*[0-9０-９]{2}\s*[\)）]|年齢\s*[\(（]|[\(（]\s*仮\s*[\)）]|@[^\s@]{1,20}|＠[^\s＠]{1,20}|[0-9０-９]{3}\s*cm\b|[0-9０-９]{2,3}\s*%|(?<![A-Za-z])[A-NＡ-Ｎ]\s*(?:カップ|cup)(?![A-Za-z])|(?<![A-Za-z])[A-NＡ-Ｎ]乳|結婚\s*[0-9０-９]+\s*年目|●|〇〇生|秋〇原|〇カップ|専業主婦|看護師|バーテンダー|アパレル|雑誌編集|動物調教師|専門学生|古書店員|美容師|販売員|歯科衛生士|歯科助手|エレベーターガール|受付嬢|会社員|女教師|保母|保育士|事務員|女子大生|大学生|女子生徒|女子高生|女子校生|音大生|高三学妹|(?<![A-Za-z])(?:JD|JK|JC|OL|CA)(?![A-Za-z])|素人|人妻|若妻|新妻|幼妻|美少女|美小女|美女|美人|ドスケベ美女|エロギャル|純正大和撫子|色白少女|雰囲気の女の子|女優のたまご|美人トリマー|ファッションモデル|ラウンジ嬢|介護福祉士|豆腐屋|IT企業社長|テレビ局関係|アラサー|アラフォー|清楚系|清純系|清純可憐|小柄な|小柄ミニマム|小悪魔な|妹系|アイドルの妹|自称|欲求不満|雑魚マン|肉オナホ|マゾ雌|ジムのトレーナー|パイパン|ハメ潮|潮吹き|中出し|生ハメ|初撮り|ナンパ|ビッチ|変態|お姉さん|ギャル|フリーター|カフェ店員|コンビニ店員|キャバ嬢|ネイリスト|ウェイトレス|インストラクター|公務員|銀行員|社長秘書|家庭教師|塾講師|栄養士|薬剤師|介護士|理学療法士|巨乳|爆乳|美乳|貧乳|ちっぱい|デカ尻|スレンダー|色白|黒髪|美魔女|熟女|セレブ|お嬢様|\S+(?:さん|ちゃん)\s+\S{2,}|[0-9０-９]{2,3}\s*分(?:コース)?|新規\s*[0-9０-９]{2,3}\s*分|(?<=[\s　])コース$|^[\u3400-\u4DBF\u4E00-\u9FFF々ぁ-んァ-ヶー]{1,7}(?:さん|ちゃん)$|^[ぁ-んァ-ヶー]{2,6}ちゃ$)",
+        @"(?:[0-9０-９]{2}\s*(?:歳|才|さい)|[0-9０-９]{1,2}\s*[?？]\s*(?:歳|才|さい)|[\(（]\s*[0-9０-９]{2}\s*[\)）]|年齢\s*[\(（]|[\(（]\s*仮名?\s*[\)）]|(?<=[\s　\)）0-9０-９])[@＠][^\s@＠]{1,20}|[0-9０-９]{3}\s*cm\b|[0-9０-９]{2,3}\s*%|(?<![A-Za-z])[A-NＡ-Ｎ]\s*(?:カップ|cup)(?![A-Za-z])|(?<![A-Za-z])[A-NＡ-Ｎ]乳|結婚\s*[0-9０-９]+\s*年目|●|〇〇生|秋〇原|〇カップ|専業主婦|看護師|バーテンダー|アパレル|雑誌編集|動物調教師|専門学生|古書店員|美容師|販売員|歯科衛生士|歯科助手|エレベーターガール|受付嬢|会社員|女教師|保母|保育士|事務員|女子大生|大学生|女子生徒|女子高生|女子校生|音大生|高三学妹|(?<![A-Za-z])(?:JD|JK|JC|OL|CA)(?![A-Za-z])|素人|人妻|若妻|(?:^新妻$|(?:淫乱|欲求不満|素人|美人|巨乳|爆乳|若|美|元|変態|ドスケベ)新妻|新妻(?:[\s　]|の|さん|ちゃん|[0-9０-９]))|幼妻|美少女|美小女|美女|美人|ドスケベ美女|エロギャル|純正大和撫子|色白少女|雰囲気の女の子|女優のたまご|美人トリマー|ファッションモデル|ラウンジ嬢|介護福祉士|豆腐屋|IT企業社長|テレビ局関係|アラサー|アラフォー|清楚系|清純系|清純可憐|小柄な|小柄ミニマム|小悪魔な|妹系|アイドルの妹|自称|欲求不満|雑魚マン|肉オナホ|マゾ雌|ジムのトレーナー|パイパン|ハメ潮|潮吹き|中出し|生ハメ|初撮り|ナンパ|(?<![ァ-ヶー])ビッチ|変態|お姉さん|ギャル|フリーター|カフェ店員|コンビニ店員|キャバ嬢|ネイリスト|ウェイトレス|インストラクター|公務員|銀行員|社長秘書|家庭教師|塾講師|栄養士|薬剤師|介護士|理学療法士|巨乳|爆乳|美乳|貧乳|ちっぱい|デカ尻|スレンダー|色白|黒髪|美魔女|熟女|セレブ|お嬢様|\S+(?:さん|ちゃん)\s+\S{2,}|[0-9０-９]{2,3}\s*分(?:コース)?|新規\s*[0-9０-９]{2,3}\s*分|(?<=[\s　])コース$|^[\u3400-\u4DBF\u4E00-\u9FFF々ぁ-んァ-ヶーA-Za-z〇○●]{1,7}(?:さん|ちゃん)(?:[\(（](?:仮名?)?[\)）]?)?$|^[ぁ-んァ-ヶー]{2,6}ちゃ$)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex CjkInternalSpaceRegex = new(
@@ -107,10 +128,10 @@ internal static class ActorNameSanitizer
         return left.Length >= 2 && left.Equals(right, StringComparison.OrdinalIgnoreCase);
     }
 
-    public static bool IsAmateurPersonaName(string? value)
+    private static bool RawIsAmateurPersonaName(string trimmed)
     {
-        string trimmed = (value ?? "").Trim();
         if (trimmed.Length == 0) return false;
+        if (KnownRealStageNames.Contains(trimmed)) return false;
         if (AmateurPersonaRegex.IsMatch(trimmed)) return true;
         if (trimmed.Length >= 8 && (trimmed.Contains('！') || trimmed.Contains('!'))) return true;
         if (trimmed.Length >= 10 && (trimmed.Contains('/') || trimmed.Contains('／'))
@@ -119,11 +140,83 @@ internal static class ActorNameSanitizer
         return false;
     }
 
-    public static bool IsHonorificAmateurHandle(string? value)
+    /// <summary>
+    /// Rescues real full-name actresses whose provider credit appends a parenthetical label/genre/provisional tag,
+    /// e.g. "朝倉琴美(人妻斬り)", "青山愛 (熟女)", "相川真琴 ( 熟女倶楽部)", "空海(黒ギャル)", "永瀬双葉（仮）", "佐久間ルイ（自称）".
+    /// Never rescues short kana handles or age/measurement persona strings like "まり(22)@新宿" or "れいちゃん(20歳)".
+    /// </summary>
+    public static bool TryStripParentheticalLabelForRealActor(string? value, out string baseName)
+    {
+        baseName = string.Empty;
+        string trimmed = (value ?? string.Empty).Trim();
+        if (trimmed.Length == 0) return false;
+        Match m = TrailingParentheticalRegex.Match(trimmed);
+        if (!m.Success) return false;
+        string outer = m.Groups[1].Value.Trim();
+        string inner = m.Groups[2].Value.Trim();
+        if (outer.Length < 2 || inner.Length == 0) return false;
+        if (IsDirtyUiActorName(outer) || RawIsAmateurPersonaName(outer)) return false;
+        if (InnerAgeOrMeasureRegex.IsMatch(inner)) return false;
+
+        bool isProvisional = inner is "仮" or "仮名" or "自称";
+        bool hasHan = outer.Any(ch => ch is >= '\u3400' and <= '\u4DBF' || ch is >= '\u4E00' and <= '\u9FFF');
+        if (!hasHan) return false;
+        string canon = ActorCatalogService.CanonicalKey(outer);
+        if (isProvisional ? canon.Length < 3 : canon.Length < 2) return false;
+        if (ActorCatalogService.IsGenericOrPlaceholderActorToken(outer, canon)) return false;
+
+        baseName = outer;
+        return true;
+    }
+
+    /// <summary>
+    /// Normalizes incoming scraped actor names by stripping persona/genre parenthetical labels from confirmed full names
+    /// (e.g. "朝倉琴美(人妻斬り)" -> "朝倉琴美") while preserving genuine alias parentheticals like "美谷朱音（美谷朱里）".
+    /// </summary>
+    public static string NormalizeIncomingActorName(string? value)
+    {
+        string trimmed = (value ?? string.Empty).Trim();
+        if (trimmed.Length == 0) return string.Empty;
+        if (RawIsAmateurPersonaName(trimmed) && TryStripParentheticalLabelForRealActor(trimmed, out string baseName))
+            return baseName;
+        return trimmed;
+    }
+
+    public static bool IsAmateurPersonaName(string? value)
     {
         string trimmed = (value ?? "").Trim();
         if (trimmed.Length == 0) return false;
-        return Regex.IsMatch(trimmed, @"^(?:[\u3400-\u4DBF\u4E00-\u9FFF々ぁ-んァ-ヶー]{1,7}(?:さん|ちゃん)|[ぁ-んァ-ヶー]{2,6}ちゃ)$");
+        if (KnownRealStageNames.Contains(trimmed)) return false;
+        if (TryStripParentheticalLabelForRealActor(trimmed, out _)) return false;
+        return RawIsAmateurPersonaName(trimmed);
+    }
+
+    public static bool IsHonorificAmateurHandle(string? value)
+    {
+        string trimmed = (value ?? "").Trim();
+        if (trimmed.Length == 0 || KnownRealStageNames.Contains(trimmed)) return false;
+        return Regex.IsMatch(trimmed, @"^(?:[\u3400-\u4DBF\u4E00-\u9FFF々ぁ-んァ-ヶーA-Za-z〇○●]{1,7}(?:さん|ちゃん)(?:[\(（](?:仮名?)?[\)）]?)?|[ぁ-んァ-ヶー]{2,6}ちゃ)$");
+    }
+
+    /// <summary>
+    /// When an amateur-series credit appends さん/ちゃん to a full real kanji actress name
+    /// (e.g. "美咲かんなさん" -> "美咲かんな", "七瀬かのんさん" -> "七瀬かのん"), extracts the safe full-name base
+    /// so sync can link to an already-existing confirmed actress in DB without creating amateur buckets.
+    /// Rejects short surnames/first names like "小林さん" ("小林" len 2) or "かんなさん" (pure kana).
+    /// </summary>
+    public static bool TryExtractHonorificBaseForKnownActor(string? value, out string baseName)
+    {
+        baseName = string.Empty;
+        string trimmed = (value ?? string.Empty).Trim();
+        if (!IsHonorificAmateurHandle(trimmed)) return false;
+        string cleaned = Regex.Replace(trimmed, @"[\(（](?:仮名?)?[\)）]?$", string.Empty).Trim();
+        string candidate;
+        if (cleaned.EndsWith("さん", StringComparison.Ordinal)) candidate = cleaned[..^2].Trim();
+        else if (cleaned.EndsWith("ちゃん", StringComparison.Ordinal)) candidate = cleaned[..^3].Trim();
+        else return false;
+        if (!IsKanjiFullActorName(candidate)) return false;
+        baseName = candidate;
+        return true;
     }
 
     public static bool IsGenericShortAliasToken(string? value)
@@ -440,5 +533,115 @@ internal static class ActorNameSanitizer
         }
 
         return ordered;
+    }
+}
+
+/// <summary>
+/// Lightweight persistence store in AppSettings tracking actor names explicitly deleted
+/// as male/dirty actors so future metadata sync or NFO import does not resurrect them.
+/// Manual actor creation, editing, or assignment automatically removes the name from the blocklist.
+/// </summary>
+public static class ActorGovernanceStore
+{
+    public const string BlockedActorNamesSettingKey = "actors.blockedNames.v1";
+
+    public static string NormalizeKey(string? value) =>
+        string.IsNullOrWhiteSpace(value)
+            ? string.Empty
+            : string.Join(' ', value.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)).ToUpperInvariant();
+
+    public static async Task<HashSet<string>> ReadBlockedNamesAsync(
+        Microsoft.Data.Sqlite.SqliteConnection connection,
+        System.Data.Common.DbTransaction? tx = null,
+        CancellationToken token = default)
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!await SqlitePriority.TableExistsAsync(connection, "AppSettings", token, tx as Microsoft.Data.Sqlite.SqliteTransaction))
+            return result;
+        await using Microsoft.Data.Sqlite.SqliteCommand cmd = connection.CreateCommand();
+        cmd.Transaction = tx as Microsoft.Data.Sqlite.SqliteTransaction;
+        cmd.CommandText = "SELECT ValueJson FROM AppSettings WHERE Key=$k LIMIT 1";
+        cmd.Parameters.AddWithValueSafe("$k", BlockedActorNamesSettingKey);
+        string? json = Convert.ToString(await cmd.ExecuteScalarAsync(token));
+        if (string.IsNullOrWhiteSpace(json)) return result;
+        try
+        {
+            foreach (string raw in System.Text.Json.JsonSerializer.Deserialize<string[]>(json) ?? [])
+            {
+                string key = NormalizeKey(raw);
+                if (key.Length > 0) result.Add(key);
+            }
+        }
+        catch (System.Text.Json.JsonException) { }
+        return result;
+    }
+
+    public static async Task AddBlockedNamesAsync(
+        Microsoft.Data.Sqlite.SqliteConnection connection,
+        System.Data.Common.DbTransaction? tx,
+        IEnumerable<string?> names,
+        CancellationToken token = default)
+    {
+        string[] incoming = (names ?? [])
+            .Select(NormalizeKey)
+            .Where(k => k.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        if (incoming.Length == 0) return;
+        if (!await SqlitePriority.TableExistsAsync(connection, "AppSettings", token, tx as Microsoft.Data.Sqlite.SqliteTransaction))
+            return;
+
+        HashSet<string> current = await ReadBlockedNamesAsync(connection, tx, token);
+        bool changed = false;
+        foreach (string key in incoming)
+            changed |= current.Add(key);
+        if (!changed) return;
+
+        await WriteBlockedNamesAsync(connection, tx, current, token);
+    }
+
+    public static async Task RemoveBlockedNamesAsync(
+        Microsoft.Data.Sqlite.SqliteConnection connection,
+        System.Data.Common.DbTransaction? tx,
+        IEnumerable<string?> names,
+        CancellationToken token = default)
+    {
+        string[] targets = (names ?? [])
+            .Select(NormalizeKey)
+            .Where(k => k.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        if (targets.Length == 0) return;
+        if (!await SqlitePriority.TableExistsAsync(connection, "AppSettings", token, tx as Microsoft.Data.Sqlite.SqliteTransaction))
+            return;
+
+        HashSet<string> current = await ReadBlockedNamesAsync(connection, tx, token);
+        if (current.Count == 0) return;
+        bool changed = false;
+        foreach (string key in targets)
+            changed |= current.Remove(key);
+        if (!changed) return;
+
+        await WriteBlockedNamesAsync(connection, tx, current, token);
+    }
+
+    private static async Task WriteBlockedNamesAsync(
+        Microsoft.Data.Sqlite.SqliteConnection connection,
+        System.Data.Common.DbTransaction? tx,
+        HashSet<string> keys,
+        CancellationToken token)
+    {
+        string[] sorted = keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray();
+        await using Microsoft.Data.Sqlite.SqliteCommand cmd = connection.CreateCommand();
+        cmd.Transaction = tx as Microsoft.Data.Sqlite.SqliteTransaction;
+        cmd.CommandText = """
+            INSERT INTO AppSettings(Key, ValueJson, ValueType, UpdatedAt)
+            VALUES($k, $v, 'json', $at)
+            ON CONFLICT(Key) DO UPDATE SET ValueJson=excluded.ValueJson, ValueType='json', UpdatedAt=excluded.UpdatedAt
+            """;
+        cmd.Parameters.AddWithValueSafe("$k", BlockedActorNamesSettingKey);
+        cmd.Parameters.AddWithValueSafe("$v", System.Text.Json.JsonSerializer.Serialize(sorted));
+        cmd.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
+        await cmd.ExecuteNonQueryAsync(token);
     }
 }

@@ -12,7 +12,7 @@ import { SurfaceSection } from '@/components/ProductComponents'
 import { StatusBadge } from '@/components/workspace/StatusBadges'
 import { bridge, serverOrigin } from '@/services/bridge'
 import { isDesktopClient, webServerOrigin } from '@/services/clientPlatform'
-import { openExternalUrl } from '@/services/updateCheck'
+import { DEFAULT_RELEASES_URL, openExternalUrl } from '@/services/updateCheck'
 import { copyTextToClipboard } from '@/utils/clipboard'
 import type { ExtensionStatus } from '@/types/settings'
 
@@ -29,6 +29,25 @@ function resolveReachableServerUrl(): string {
     return webServerOrigin().replace(/\/+$/, '')
   }
   return serverOrigin().replace(/\/+$/, '')
+}
+
+function compareDotVersions(a?: string, b?: string): number {
+  const parse = (raw?: string) => {
+    const cleaned = (raw ?? '').trim().replace(/^[vV]+/, '').split(/[-+\s]/)[0]
+    if (!cleaned) return []
+    const nums = cleaned.split('.').map(part => Number.parseInt(part, 10))
+    return nums.some(n => !Number.isFinite(n) || n < 0) ? [] : nums
+  }
+  const left = parse(a)
+  const right = parse(b)
+  if (!left.length || !right.length) return 0
+  const maxLen = Math.max(left.length, right.length)
+  for (let i = 0; i < maxLen; i++) {
+    const l = left[i] ?? 0
+    const r = right[i] ?? 0
+    if (l !== r) return l < r ? -1 : 1
+  }
+  return 0
 }
 
 function encodePairCode(payload: { serverUrl: string; token: string; javBusBaseUrl?: string; javBusMirrorUrls?: string[] }): string {
@@ -277,6 +296,13 @@ export function ExtensionPairingCard({ setNotice }: { setNotice: (msg: string) =
 
   const currentServerUrl = resolveReachableServerUrl()
   const mirrorCount = (status?.javBusMirrorUrls?.length ?? 0) + (status?.javBusBaseUrl ? 1 : 0)
+  const appVersion = String(import.meta.env.VITE_LMM_VERSION || '').trim()
+  const extensionOutdated = Boolean(
+    extState.detected
+    && extState.version
+    && appVersion
+    && compareDotVersions(extState.version, appVersion) < 0,
+  )
 
   return (
     <Box data-guide-target="settings-plugins-extension">
@@ -384,6 +410,23 @@ export function ExtensionPairingCard({ setNotice }: { setNotice: (msg: string) =
               {busy === 'pair' ? '正在同步配对…' : (extState.paired ? '重新一键同步连接' : '一键连接浏览器插件')}
             </Button>
           </Stack>
+
+          {extensionOutdated && (
+            <Alert
+              severity="info"
+              action={
+                <Button
+                  size="small"
+                  color="inherit"
+                  onClick={() => openExternalUrl(DEFAULT_RELEASES_URL)}
+                >
+                  前往下载新版
+                </Button>
+              }
+            >
+              检测到当前浏览器插件版本为 v{extState.version}，低于当前 LMM 服务（v{appVersion}）。下载新版 LMM-Browser-Extension-{appVersion}.zip 后直接拖入浏览器扩展管理页（开启开发者模式）即可原地覆盖升级，配置不会丢失。
+            </Alert>
+          )}
 
           {pairFeedback && (
             <Alert severity={pairFeedback.severity} onClose={() => setPairFeedback(null)}>

@@ -20,10 +20,12 @@ test('AppShell exposes AI 智能助手 sidebar entry while hiding legacy AI Prov
   assert.match(router, /ai-providers/)
 })
 
+import { readSettingsBundle } from './_helpers/readSplitSource.ts'
+
 test('SettingsPage removes duplicate DiagnosticsCardWall from both plugins and diagnostics tabs', () => {
-  const settings = read('src/pages/SettingsPage.tsx')
+  const settings = readSettingsBundle()
   const diagnosticsIdx = settings.indexOf("category === 'diagnostics'")
-  const pluginsIdx = settings.indexOf('function PluginsSection(')
+  const pluginsIdx = settings.indexOf('export function PluginsSection(')
   assert.ok(diagnosticsIdx > 0 && pluginsIdx > diagnosticsIdx)
   assert.doesNotMatch(settings, /<DiagnosticsCardWall/)
 })

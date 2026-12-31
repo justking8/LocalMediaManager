@@ -452,10 +452,10 @@ public sealed class FileOrganizerService(
         }
         if (!hasStorageType) return;
         await using var command = connection.CreateCommand();
-        command.CommandText = """
+        command.CommandText = $"""
             SELECT COUNT(*) FROM MediaFiles f JOIN Libraries l ON l.Id=f.LibraryId
              WHERE f.Id IN (SELECT value FROM json_each($ids))
-               AND COALESCE(l.StorageType,'local') IN ('cloud_mount','remote_cloud')
+               AND COALESCE(l.StorageType,'local') IN {CloudLibraryPolicy.CloudStorageSqlInList}
             """;
         command.Parameters.AddWithValueSafe("$ids", JsonSerializer.Serialize(ids));
         long cloud = Convert.ToInt64(await command.ExecuteScalarAsync(token) ?? 0);
@@ -788,7 +788,7 @@ public sealed class FileOrganizerService(
 
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     private static readonly StringComparison PathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-    private static readonly string[] SubtitleExtensions = [".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx"];
+    private static readonly string[] SubtitleExtensions = MediaFileExtensions.SubtitleExtensions.ToArray();
 
     private async Task ExecuteItemAsync(
         SqliteConnection connection,
@@ -932,6 +932,15 @@ public sealed class FileOrganizerService(
                 await ExecuteAsync(connection, transaction,
                     "UPDATE Movies SET Code='', UpdatedAt=$at WHERE Id=$movie",
                     ("$at", now), ("$movie", row.MovieId));
+                await MovieIdentityRebindCleaner.CleanupInTransactionAsync(
+                    connection,
+                    (SqliteTransaction)transaction,
+                    row.MovieId,
+                    preserveNfoPath: null,
+                    clearScrapedMetadataAndImages: true,
+                    manualLocks: manualLocks,
+                    token: token,
+                    fallbackTitle: meta?.SuggestedCleanTitle?.Trim() ?? string.Empty);
                 metadataUpdated = true;
             }
 
@@ -1087,7 +1096,7 @@ public sealed class FileOrganizerService(
                 await MarkJournalAsync(connection, row.Id, "RecoveryRequired", error.Message, token);
             }
         }
-        await ExecutePlainAsync(connection, "UPDATE Tasks SET Status='Failed',Stage='RecoveryReport',ErrorMessage='上次整理异常中断；请查看任务日志和恢复报告。',UpdatedAt=$at WHERE TaskType='Organizer' AND Status IN ('Preparing','Running')", token, ("$at", Now()));
+        await ExecutePlainAsync(connection, $"UPDATE Tasks SET Status='Failed',Stage='RecoveryReport',ErrorMessage='上次整理异常中断；请查看任务日志和恢复报告。',UpdatedAt=$at WHERE TaskType='Organizer' AND Status IN {TaskLifecycleCatalog.RunningStatusesSql}", token, ("$at", Now()));
     }
 
     private async Task<BuildPlanResult> BuildItemsAsync(

@@ -592,7 +592,7 @@ public sealed class MetadataRepairWorkflow(
             existingValid, invalidRecords, missingPhysical, unmatched, 0, 0, 0);
         warnings.Add("Dry Run 只生成候选计划；未修改 Images、Movies.NfoPath、NfoDocuments 或任何媒体文件。");
         warnings.Add("低于 80 分和多候选冲突不会进入安全修复。");
-        return new(input, counts, before, projected, null, items.OrderBy(item => item.MovieId).ThenBy(item => item.ResourceType).ThenBy(item => item.CandidatePath).ToArray(),
+        return new(input, counts, before, projected, null, items.OrderBy(item => item.MovieId).ThenBy(item => item.ResourceType).ThenBy(item => item.CandidatePath ?? string.Empty, LocalMediaManager.Migration.NaturalFileNameComparer.FileNameInstance).ToArray(),
             warnings.Distinct().ToArray(), true, null);
     }
 
@@ -669,7 +669,8 @@ public sealed class MetadataRepairWorkflow(
         }
         return result.GroupBy(value => FullPath(value.Path), StringComparer.OrdinalIgnoreCase)
             .Select(group => group.OrderByDescending(value => value.Score).First())
-            .OrderByDescending(value => value.Score).ThenBy(value => value.Path, StringComparer.OrdinalIgnoreCase).ToList();
+            .OrderByDescending(value => value.Score)
+            .ThenBy(value => value.Path, LocalMediaManager.Migration.NaturalFileNameComparer.FileNameInstance).ToList();
     }
 
     private static (int Score, string Evidence) Score(
@@ -741,9 +742,11 @@ public sealed class MetadataRepairWorkflow(
         try {
             token.ThrowIfCancellationRequested();
             if (Directory.Exists(directory)) {
-                files.AddRange(Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly));
+                files.AddRange(Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly)
+                    .OrderBy(item => item, LocalMediaManager.Migration.NaturalFileNameComparer.FileNameInstance));
                 foreach (string child in Directory.EnumerateDirectories(directory).Where(IsHistoricalResourceDirectory))
-                    files.AddRange(EnumerateFilesSafe(child, token, warnings));
+                    files.AddRange(EnumerateFilesSafe(child, token, warnings)
+                        .OrderBy(item => item, LocalMediaManager.Migration.NaturalFileNameComparer.FileNameInstance));
             }
         } catch (Exception error) when (error is IOException or UnauthorizedAccessException) {
             warnings.Add($"目录扫描失败，已跳过：{directory}；{error.Message}");
@@ -1399,7 +1402,7 @@ public sealed class MetadataRepairWorkflow(
 
     private async Task<SqliteConnection> OpenAsync(SqliteOpenMode mode, CancellationToken token)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = mode, Cache = SqliteCacheMode.Private }.ToString());
+        var connection = SqliteQueryHelpers.CreateConnection(databasePath, mode);
         await connection.OpenAsync(token);
         await SqlitePriority.ConfigureConnectionAsync(connection, mode, token);
         MetadataHealthDefinition.RegisterFileFunctions(connection);

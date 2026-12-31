@@ -195,12 +195,15 @@ public sealed class ExtensionIntegrationService(
         if (File.Exists(databasePath)) {
             await using SqliteConnection conn = await OpenAsync(SqliteOpenMode.ReadOnly, token);
             bool hasFolderColumn = await SqlitePriority.ColumnExistsAsync(conn, "Libraries", "IsFolder", token);
+            bool hasIsPublicSpace = await SqlitePriority.ColumnExistsAsync(conn, "Libraries", "IsPublicSpace", token);
+            bool hasIsTmdbMovie = await SqlitePriority.ColumnExistsAsync(conn, "Libraries", "IsTmdbMovie", token);
             const string activeAcrossAllEnabledLibraries =
                 "EXISTS(SELECT 1 FROM MediaFiles hf LEFT JOIN Libraries hfl ON hfl.Id=hf.LibraryId WHERE hf.MovieId=m.Id AND hf.MediaType='Video' AND COALESCE(hf.ExistsState,'')<>'Missing' AND (hf.LibraryId IS NULL OR COALESCE(hfl.IsEnabled,1)=1))";
             string standardScope = MetadataHealthDefinition.StandardMovie("m", hasFolderColumn);
+            string notPublicOrCinema = MetadataHealthDefinition.NotPublicOrCinemaMovie("m", hasIsPublicSpace, hasIsTmdbMovie);
             movieCount = await ScalarCountAsync(
                 conn,
-                $"SELECT COUNT(*) FROM Movies m WHERE {activeAcrossAllEnabledLibraries} AND {standardScope}",
+                $"SELECT COUNT(*) FROM Movies m WHERE {activeAcrossAllEnabledLibraries} AND {standardScope} AND {notPublicOrCinema}",
                 token);
             if (await SqlitePriority.TableExistsAsync(conn, "DeletedMovieHistory", token))
                 deletedCount = await ScalarCountAsync(conn, "SELECT COUNT(*) FROM DeletedMovieHistory", token);

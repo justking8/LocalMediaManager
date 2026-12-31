@@ -35,6 +35,24 @@ internal static class MediaFileExtensions
         PlayableVideoExtensions,
         StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>All companion / managed subtitle formats (includes bitmap .sub/.idx).</summary>
+    public static readonly HashSet<string> SubtitleExtensions = new(StringComparer.OrdinalIgnoreCase) {
+        ".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx",
+    };
+
+    /// <summary>Text subtitle formats supported directly by web players and subtitle converters.</summary>
+    public static readonly HashSet<string> WebSubtitleExtensions = new(StringComparer.OrdinalIgnoreCase) {
+        ".srt", ".ass", ".ssa", ".vtt",
+    };
+
+    public static readonly HashSet<string> SidecarImageExtensions = new(StringComparer.OrdinalIgnoreCase) {
+        ".jpg", ".jpeg", ".png", ".webp", ".gif",
+    };
+
+    public static readonly HashSet<string> AllSidecarExtensions = new(
+        SidecarImageExtensions.Concat([".nfo"]).Concat(SubtitleExtensions),
+        StringComparer.OrdinalIgnoreCase);
+
     public static readonly HashSet<string> FilenameStripExtensions = new(
         LibraryVideoExtensions.Concat([".strm", ".nfo"]),
         StringComparer.OrdinalIgnoreCase);
@@ -44,6 +62,12 @@ internal static class MediaFileExtensions
 
     public static bool IsLibraryVideoFile(string path) =>
         LibraryVideoExtensions.Contains(Path.GetExtension(path));
+
+    public static bool IsSubtitleFile(string path) =>
+        SubtitleExtensions.Contains(Path.GetExtension(path));
+
+    public static bool IsWebSubtitleFile(string path) =>
+        WebSubtitleExtensions.Contains(Path.GetExtension(path));
 
     public static bool IsDiscImageFile(string path) =>
         Path.GetExtension(path).Equals(".iso", StringComparison.OrdinalIgnoreCase);

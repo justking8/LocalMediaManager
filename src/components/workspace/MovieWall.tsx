@@ -931,6 +931,8 @@ export function MovieWall({
         const browseChanged = (current.browseMode ?? 'pagination') !== (display.browseMode ?? 'pagination')
         const anyChanged = layoutChanged || contentChanged || browseChanged
           || (current.cardScale ?? 100) !== (display.cardScale ?? 100)
+          || (current.showCardBadges ?? true) !== (display.showCardBadges ?? true)
+          || (current.showCardActors ?? true) !== (display.showCardActors ?? true)
           || current.detailImageSource !== display.detailImageSource || current.defaultViewMode !== display.defaultViewMode
         if (layoutChanged) setInitialLayoutReady(false)
         else if (contentChanged) reloadForContentChange = true
@@ -1372,7 +1374,6 @@ export function MovieWall({
         variant="outlined"
         color="primary"
         aria-label="显示设置"
-        title="显示设置"
         onClick={(event) => {
           if (displayPopoverAnchor) {
             if (displayPopoverCloseRef.current) displayPopoverCloseRef.current()
@@ -1861,7 +1862,7 @@ export function MovieWall({
             {imageOptions.map((item) => <MenuItem key={item.value} value={item.value}>{item.label}</MenuItem>)}
           </TextField>
           <Tooltip title="显示设置">
-            <Button ref={displayButtonRef} variant="outlined" color="primary" aria-label="显示设置" title="显示设置" onClick={(event) => { setMobileFilterOpen(false); setDisplayPopoverAnchor(event.currentTarget) }} sx={(theme) => ({ minHeight: 40, minWidth: 40, width: 40, p: 0, borderRadius: 1.25, color: theme.palette.primary.main, borderColor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.52 : 0.48), bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.16 : 0.1), '&:hover': { borderColor: theme.palette.primary.main, bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.24 : 0.18) } })}>
+            <Button ref={displayButtonRef} variant="outlined" color="primary" aria-label="显示设置" onClick={(event) => { setMobileFilterOpen(false); setDisplayPopoverAnchor(event.currentTarget) }} sx={(theme) => ({ minHeight: 40, minWidth: 40, width: 40, p: 0, borderRadius: 1.25, color: theme.palette.primary.main, borderColor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.52 : 0.48), bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.16 : 0.1), '&:hover': { borderColor: theme.palette.primary.main, bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.24 : 0.18) } })}>
               <TuneRoundedIcon/>
             </Button>
           </Tooltip>

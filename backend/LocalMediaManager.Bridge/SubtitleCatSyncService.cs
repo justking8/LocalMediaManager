@@ -114,12 +114,27 @@ public sealed class SubtitleCatSyncService(
         @"(?<![A-Za-z0-9])(?:(FC2)[\-_ ]?(?:PPV[\-_ ]?)?(\d{5,7})|([A-Za-z]{2,6})[\-_ ]?(\d{2,6})|(\d{6})([\-_])(\d{2,3}))(?![0-9])",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
-    private static readonly Regex HardcodedSubFilenameRegex = new(
-        @"(?:[\-_.\s](?:C|UC|CH|CHS|CHT)(?:[\-_.\s]|$)|中字|中文|字幕)",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
-
     private readonly SemaphoreSlim batchGate = new(1, 1);
+    private readonly SemaphoreSlim enqueueGate = new(1, 1);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, CancellationTokenSource> runningTasks = new();
+
+    private async Task<long?> FindActiveTaskIdAsync(CancellationToken token)
+    {
+        if (!File.Exists(databasePath)) return null;
+        await using SqliteConnection db = await SqlitePriority.OpenAsync(databasePath, SqliteOpenMode.ReadOnly, token);
+        await using SqliteCommand cmd = db.CreateCommand();
+        cmd.CommandText = """
+            SELECT Id
+              FROM Tasks
+             WHERE TaskType = $type
+               AND Status IN ('Pending', 'Running', 'Preparing', 'Paused')
+             ORDER BY Id DESC
+             LIMIT 1
+            """;
+        cmd.Parameters.AddWithValueSafe("$type", TaskTypeName);
+        object? raw = await cmd.ExecuteScalarAsync(token);
+        return raw is null or DBNull ? null : Convert.ToInt64(raw);
+    }
 
     public async Task RecoverInterruptedTasksAsync(CancellationToken token = default)
     {
@@ -158,13 +173,13 @@ public sealed class SubtitleCatSyncService(
         {
             await using var conn = await SqlitePriority.OpenAsync(databasePath, SqliteOpenMode.ReadWrite, ct, foreground: true);
             await using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
+            cmd.CommandText = $"""
                 UPDATE Tasks
                    SET CancellationRequested=1,
-                       Status=CASE WHEN Status IN ('Pending','Running','Retrying','Paused') THEN 'Cancelled' ELSE Status END,
-                       Stage=CASE WHEN Status IN ('Pending','Running','Retrying','Paused') THEN 'Cancelled' ELSE Stage END,
-                       ResultSummary=CASE WHEN Status IN ('Pending','Running','Retrying','Paused') THEN '字幕同步已取消' ELSE ResultSummary END,
-                       CompletedAt=CASE WHEN Status IN ('Pending','Running','Retrying','Paused') THEN $at ELSE CompletedAt END,
+                       Status=CASE WHEN Status IN {TaskLifecycleCatalog.InFlightOrPausedStatusesSql} THEN 'Cancelled' ELSE Status END,
+                       Stage=CASE WHEN Status IN {TaskLifecycleCatalog.InFlightOrPausedStatusesSql} THEN 'Cancelled' ELSE Stage END,
+                       ResultSummary=CASE WHEN Status IN {TaskLifecycleCatalog.InFlightOrPausedStatusesSql} THEN '字幕同步已取消' ELSE ResultSummary END,
+                       CompletedAt=CASE WHEN Status IN {TaskLifecycleCatalog.InFlightOrPausedStatusesSql} THEN $at ELSE CompletedAt END,
                        UpdatedAt=$at
                  WHERE Id=$id AND TaskType=$type
                 """;
@@ -397,7 +412,6 @@ public sealed class SubtitleCatSyncService(
     {
         InvalidateCache();
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         healthService?.Invalidate();
         dashboards?.Invalidate();
     }
@@ -430,19 +444,28 @@ public sealed class SubtitleCatSyncService(
         bool enabled = await ReadAutoDownloadAfterScanAsync(token);
         if (!enabled) return;
 
-        var allEligible = new List<EligibleMovieRow>();
-        var seen = new HashSet<long>();
-        foreach (long libId in libraryIds.Where(id => id > 0).Distinct()) {
-            BatchTargetSnapshot targets = await CollectBatchTargetsAsync(null, libId, respectCooldown: true, excludeIgnored: true, token);
-            foreach (EligibleMovieRow row in targets.Eligible) {
-                if (seen.Add(row.MovieId)) allEligible.Add(row);
-            }
-        }
-        if (allEligible.Count == 0) return;
+        await enqueueGate.WaitAsync(token);
+        try {
+            // Deduplicate: never stack duplicate SubtitleSync tasks while one is already queued or running.
+            if (await FindActiveTaskIdAsync(token) is not null)
+                return;
 
-        string lang = await ReadPreferredLanguageAsync(token);
-        long taskId = await CreateTaskAsync("PostScan", allEligible.Count, lang, token);
-        _ = Task.Run(() => RunBatchWorkerAsync(taskId, allEligible, "PostScan", lang), CancellationToken.None);
+            var allEligible = new List<EligibleMovieRow>();
+            var seen = new HashSet<long>();
+            foreach (long libId in libraryIds.Where(id => id > 0).Distinct()) {
+                BatchTargetSnapshot targets = await CollectBatchTargetsAsync(null, libId, respectCooldown: true, excludeIgnored: true, token);
+                foreach (EligibleMovieRow row in targets.Eligible) {
+                    if (seen.Add(row.MovieId)) allEligible.Add(row);
+                }
+            }
+            if (allEligible.Count == 0) return;
+
+            string lang = await ReadPreferredLanguageAsync(token);
+            long taskId = await CreateTaskAsync("PostScan", allEligible.Count, lang, token);
+            _ = Task.Run(() => RunBatchWorkerAsync(taskId, allEligible, "PostScan", lang), CancellationToken.None);
+        } finally {
+            enqueueGate.Release();
+        }
     }
 
     public async Task<SubtitleBatchCompletePreviewDto> PreviewBatchAsync(SubtitleBatchCompletePreviewCommand command, CancellationToken token)
@@ -458,17 +481,26 @@ public sealed class SubtitleCatSyncService(
 
     public async Task<SubtitleBatchCompleteLaunchResultDto> StartBatchAsync(SubtitleBatchCompleteStartCommand command, CancellationToken token)
     {
-        string lang = await ReadPreferredLanguageAsync(token);
-        string langLabel = LanguageDisplayLabel(lang);
-        bool explicitSelection = command.MovieIds is { Count: > 0 };
-        BatchTargetSnapshot targets = await CollectBatchTargetsAsync(command.MovieIds, command.LibraryId, respectCooldown: false, excludeIgnored: !explicitSelection, token);
-        if (targets.Eligible.Count == 0) {
-            return new(null, 0, $"没有需要补全{langLabel}字幕的标准番号影片（均已有字幕、自带字幕、已忽略或无标准番号）。");
+        await enqueueGate.WaitAsync(token);
+        try {
+            if (await FindActiveTaskIdAsync(token) is { } activeId) {
+                return new(activeId, 0, $"已有字幕补全任务正在排队或运行（任务 #{activeId}），无需重复创建。");
+            }
+
+            string lang = await ReadPreferredLanguageAsync(token);
+            string langLabel = LanguageDisplayLabel(lang);
+            bool explicitSelection = command.MovieIds is { Count: > 0 };
+            BatchTargetSnapshot targets = await CollectBatchTargetsAsync(command.MovieIds, command.LibraryId, respectCooldown: false, excludeIgnored: !explicitSelection, token);
+            if (targets.Eligible.Count == 0) {
+                return new(null, 0, $"没有需要补全{langLabel}字幕的标准番号影片（均已有字幕、自带字幕、已忽略或无标准番号）。");
+            }
+            long taskId = await CreateTaskAsync("Manual", targets.Eligible.Count, lang, token);
+            List<EligibleMovieRow> snapshot = targets.Eligible;
+            _ = Task.Run(() => RunBatchWorkerAsync(taskId, snapshot, "Manual", lang), CancellationToken.None);
+            return new(taskId, snapshot.Count, $"已创建{langLabel}字幕补全任务（共 {snapshot.Count} 部标准番号影片）。");
+        } finally {
+            enqueueGate.Release();
         }
-        long taskId = await CreateTaskAsync("Manual", targets.Eligible.Count, lang, token);
-        List<EligibleMovieRow> snapshot = targets.Eligible;
-        _ = Task.Run(() => RunBatchWorkerAsync(taskId, snapshot, "Manual", lang), CancellationToken.None);
-        return new(taskId, snapshot.Count, $"已创建{langLabel}字幕补全任务（共 {snapshot.Count} 部标准番号影片）。");
     }
 
     public async Task<long?> ExecuteScheduledAsync(AutomationPlan plan, AutomationSchedule schedule, CancellationToken token)
@@ -478,18 +510,31 @@ public sealed class SubtitleCatSyncService(
             throw new InvalidOperationException("标准番号字幕自动同步处理器绑定错误。");
         }
 
-        string lang = await ReadPreferredLanguageAsync(token);
-        string langLabel = LanguageDisplayLabel(lang);
-        // No artificial 80-movie cap: process all remaining eligible movies slowly with jitter + backoff + 7-day cooldown
-        BatchTargetSnapshot targets = await CollectBatchTargetsAsync(null, null, respectCooldown: true, excludeIgnored: true, token);
-        if (targets.Eligible.Count == 0) {
-            long emptyTaskId = await CreateTaskAsync("Scheduled", 0, lang, token);
-            await CompleteTaskAsync(emptyTaskId, "Completed", $"全部标准番号影片均已有字幕或处于冷却期，无需补全{langLabel}字幕。", null, 0, token);
-            return emptyTaskId;
+        string lang;
+        List<EligibleMovieRow> scheduledTargets;
+        long taskId;
+        await enqueueGate.WaitAsync(token);
+        try {
+            if (await FindActiveTaskIdAsync(token) is { } activeId)
+                return activeId;
+
+            lang = await ReadPreferredLanguageAsync(token);
+            string langLabel = LanguageDisplayLabel(lang);
+            // No artificial 80-movie cap: process all remaining eligible movies slowly with jitter + backoff + 7-day cooldown
+            BatchTargetSnapshot targets = await CollectBatchTargetsAsync(null, null, respectCooldown: true, excludeIgnored: true, token);
+            if (targets.Eligible.Count == 0) {
+                long emptyTaskId = await CreateTaskAsync("Scheduled", 0, lang, token);
+                await CompleteTaskAsync(emptyTaskId, "Completed", $"全部标准番号影片均已有字幕或处于冷却期，无需补全{langLabel}字幕。", null, 0, token);
+                return emptyTaskId;
+            }
+
+            scheduledTargets = targets.Eligible;
+            taskId = await CreateTaskAsync("Scheduled", scheduledTargets.Count, lang, token);
+        } finally {
+            enqueueGate.Release();
         }
 
-        long taskId = await CreateTaskAsync("Scheduled", targets.Eligible.Count, lang, token);
-        await RunBatchWorkerAsync(taskId, targets.Eligible, "Scheduled", lang, token);
+        await RunBatchWorkerAsync(taskId, scheduledTargets, "Scheduled", lang, token);
         return taskId;
     }
 
@@ -520,9 +565,9 @@ public sealed class SubtitleCatSyncService(
                 EligibleMovieRow row = targets[i];
                 try {
                     VideoSubtitleListDto current = await subtitleService.ListAsync(row.MovieId, null, effectiveToken);
-                    if (current.Items.Count > 0) {
+                    if (current.Items.Count > 0 || current.IsFilenameHardcoded) {
                         processed++;
-                        await UpdateTaskProgressAsync(taskId, processed, $"已跳过 {row.Code}（已有字幕）", effectiveToken);
+                        await UpdateTaskProgressAsync(taskId, processed, $"已跳过 {row.Code}（已有字幕或自带字幕）", effectiveToken);
                         continue;
                     }
 
@@ -765,12 +810,8 @@ public sealed class SubtitleCatSyncService(
         return list;
     }
 
-    internal static bool HasHardcodedSubtitleIndicator(string? fileName)
-    {
-        if (string.IsNullOrWhiteSpace(fileName)) return false;
-        string stem = Path.GetFileNameWithoutExtension(fileName);
-        return HardcodedSubFilenameRegex.IsMatch(stem);
-    }
+    internal static bool HasHardcodedSubtitleIndicator(string? fileName, string? parentFolderName = null) =>
+        FilenameSuffixTagService.HasFileLevelSubtitleIndicator(fileName, parentFolderName);
 
     internal static bool MatchesCodeStrictly(string text, string normalizedCode, string targetKey)
     {
@@ -945,7 +986,7 @@ public sealed class SubtitleCatSyncService(
         HashSet<long> manualIgnoredSubIds;
         HashSet<long> autoSuppressedSubIds;
         var libraryRootFolders = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-        var candidates = new List<(long MovieId, string Code, string Title, long LibraryId, string LibraryName, bool HasSubTag, bool HasHardcodedFile, string[] VideoPaths)>();
+        var candidates = new List<(long MovieId, string Code, string Title, long LibraryId, string LibraryName, bool HasSubTag, bool HasHardcodedFile, bool HasCloudSub, string[] VideoPaths)>();
         await using (SqliteConnection db = await SqlitePriority.OpenAsync(databasePath, SqliteOpenMode.ReadOnly, token)) {
             hardcodedIds = await MetadataHealthRules.ReadHardcodedSubtitleMovieIdsAsync(db, token);
             manualIgnoredSubIds = await MetadataHealthRules.ReadManualIgnoredSubtitleMovieIdsAsync(db, token);
@@ -963,13 +1004,22 @@ public sealed class SubtitleCatSyncService(
                 }
             }
             bool hasIsFolder = await SqlitePriority.ColumnExistsAsync(db, "Libraries", "IsFolder", token);
+            bool hasIsPublicSpace = await SqlitePriority.ColumnExistsAsync(db, "Libraries", "IsPublicSpace", token);
+            bool hasIsTmdbMovie = await SqlitePriority.ColumnExistsAsync(db, "Libraries", "IsTmdbMovie", token);
+            bool hasCloudSubTable = await SqlitePriority.TableExistsAsync(db, "CloudSubtitleFiles", token);
+            string cloudSubExpr = hasCloudSubTable
+                ? "EXISTS(SELECT 1 FROM CloudSubtitleFiles csf WHERE csf.MovieId = m.Id)"
+                : "0";
             string isFolderCond = hasIsFolder ? "COALESCE(l.IsFolder, 0) = 0" : "1=1";
             var where = new List<string> {
+                "COALESCE(l.IsEnabled, 1) = 1",
                 "COALESCE(l.LibraryType, 'Standard') = 'Standard'",
                 isFolderCond,
                 "mf.MediaType = 'Video'",
                 "COALESCE(mf.ExistsState, 'Present') = 'Present'",
             };
+            if (hasIsPublicSpace) where.Add("COALESCE(l.IsPublicSpace, 0) = 0");
+            if (hasIsTmdbMovie) where.Add("COALESCE(l.IsTmdbMovie, 0) = 0");
             await using SqliteCommand cmd = db.CreateCommand();
             if (libraryId is > 0) {
                 where.Add("mf.LibraryId = $libId");
@@ -991,9 +1041,11 @@ public sealed class SubtitleCatSyncService(
                        EXISTS(
                            SELECT 1 FROM MovieTags mt
                              JOIN Tags t ON t.Id = mt.TagId
-                            WHERE mt.MovieId = m.Id AND t.Name = '字幕'
+                            WHERE mt.MovieId = m.Id
+                              AND LOWER(TRIM(COALESCE(t.Name,''))) IN ({FilenameSuffixTagService.SubtitleCustomTagSqlInList})
                        ),
-                       GROUP_CONCAT(COALESCE(mf.FilePath, ''), '|')
+                       GROUP_CONCAT(COALESCE(mf.FilePath, ''), '|'),
+                       {cloudSubExpr}
                   FROM Movies m
                   JOIN MediaFiles mf ON mf.MovieId = m.Id
                   JOIN Libraries l ON l.Id = mf.LibraryId
@@ -1005,7 +1057,8 @@ public sealed class SubtitleCatSyncService(
             while (await reader.ReadAsync(token)) {
                 string joinedPaths = reader.IsDBNull(6) ? string.Empty : reader.GetString(6);
                 string[] videoPaths = joinedPaths.Split('|', StringSplitOptions.RemoveEmptyEntries);
-                bool hasHardcoded = videoPaths.Any(p => HasHardcodedSubtitleIndicator(Path.GetFileName(p)));
+                bool hasHardcoded = videoPaths.Any(p => HasHardcodedSubtitleIndicator(p, FilenameSuffixTagService.ExtractDedicatedFolderHint(p)));
+                bool hasCloudSub = !reader.IsDBNull(7) && reader.GetInt64(7) == 1;
                 candidates.Add((
                     reader.GetInt64(0),
                     reader.GetString(1),
@@ -1014,6 +1067,7 @@ public sealed class SubtitleCatSyncService(
                     reader.GetString(4),
                     reader.GetInt64(5) == 1,
                     hasHardcoded,
+                    hasCloudSub,
                     videoPaths));
             }
         }
@@ -1026,7 +1080,7 @@ public sealed class SubtitleCatSyncService(
             string normalized = NormalizeStandardCode(c.Code);
             if (string.IsNullOrWhiteSpace(normalized)) continue;
             normalizedCodes[c.MovieId] = normalized;
-            if (c.HasSubTag || c.HasHardcodedFile || hardcodedIds.Contains(c.MovieId)) continue;
+            if (c.HasSubTag || c.HasHardcodedFile || c.HasCloudSub || hardcodedIds.Contains(c.MovieId)) continue;
             needFsCheck.Add((c.MovieId, normalized, c.VideoPaths));
         }
         HashSet<long> moviesWithSubtitles = await subtitleService.FindMovieIdsWithSubtitlesBatchAsync(needFsCheck, libraryRootFolders, token);
@@ -1037,7 +1091,7 @@ public sealed class SubtitleCatSyncService(
                 skippedNoCode++;
                 continue;
             }
-            if (c.HasSubTag || c.HasHardcodedFile || hardcodedIds.Contains(c.MovieId) || moviesWithSubtitles.Contains(c.MovieId)) {
+            if (c.HasSubTag || c.HasHardcodedFile || c.HasCloudSub || hardcodedIds.Contains(c.MovieId) || moviesWithSubtitles.Contains(c.MovieId)) {
                 skippedHasSub++;
                 continue;
             }

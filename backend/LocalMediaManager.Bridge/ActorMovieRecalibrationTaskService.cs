@@ -550,7 +550,6 @@ public sealed class ActorMovieRecalibrationTaskService(
 
         if (updatedMovies > 0) {
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
         }
 
         ActorMovieRecalibrationResultDto finalResult = BuildResultDto(
@@ -559,13 +558,13 @@ public sealed class ActorMovieRecalibrationTaskService(
         string finalStatus = failedMovies > 0 ? "CompletedWithErrors" : "Completed";
 
         await using SqliteConnection doneConn = await OpenAsync(SqliteOpenMode.ReadWrite, ct);
-        await ExecuteAsync(doneConn, """
+        await ExecuteAsync(doneConn, $"""
             UPDATE Tasks
                SET Status=$status, Stage='Completed', Progress=100,
                    CompletedItems=$completed, TotalItems=$total,
                    ResultJson=$result, ResultSummary=$summary, ErrorMessage=NULL,
                    CompletedAt=$at, UpdatedAt=$at
-             WHERE Id=$id AND Status IN ('Preparing','Running')
+             WHERE Id=$id AND Status IN {TaskLifecycleCatalog.RunningStatusesSql}
             """,
             ("$status", finalStatus),
             ("$completed", checkedMovies),
@@ -952,11 +951,11 @@ public sealed class ActorMovieRecalibrationTaskService(
     {
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite, ct);
         long id = await ScalarLongAsync(connection,
-            "SELECT COALESCE(MIN(Id),0) FROM Tasks WHERE TaskType=$type AND Status IN ('Pending','Retrying')",
+            $"SELECT COALESCE(MIN(Id),0) FROM Tasks WHERE TaskType=$type AND Status IN {TaskLifecycleCatalog.QueuedStatusesSql}",
             ("$type", TaskTypeName));
         if (id == 0) return null;
         await ExecuteAsync(connection,
-            "UPDATE Tasks SET Status='Preparing',Stage='Preparing',StartedAt=COALESCE(StartedAt,$at),UpdatedAt=$at WHERE Id=$id AND Status IN ('Pending','Retrying')",
+            $"UPDATE Tasks SET Status='Preparing',Stage='Preparing',StartedAt=COALESCE(StartedAt,$at),UpdatedAt=$at WHERE Id=$id AND Status IN {TaskLifecycleCatalog.QueuedStatusesSql}",
             ("$at", Now()), ("$id", id));
         return id;
     }
@@ -993,12 +992,12 @@ public sealed class ActorMovieRecalibrationTaskService(
     {
         double progress = total == 0 ? 100 : Math.Round(completed * 100d / total, 2);
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite, ct);
-        await ExecuteAsync(connection, """
+        await ExecuteAsync(connection, $"""
             UPDATE Tasks
                SET Status='Running', Stage='Running', Progress=$progress,
                    TotalItems=$total, CompletedItems=$completed, Provider=$provider,
                    ResultSummary=$summary, ResultJson=$result, UpdatedAt=$at
-             WHERE Id=$id AND Status IN ('Preparing','Running')
+             WHERE Id=$id AND Status IN {TaskLifecycleCatalog.RunningStatusesSql}
             """,
             ("$progress", progress),
             ("$total", total),
@@ -1014,7 +1013,7 @@ public sealed class ActorMovieRecalibrationTaskService(
     {
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite, ct);
         await ExecuteAsync(connection,
-            "UPDATE Tasks SET Status='Cancelled',Stage='Cancelled',ErrorMessage='上次按番号校正任务因服务重启中断，已安全停止；请重新发起。',CompletedAt=$at,UpdatedAt=$at WHERE TaskType=$type AND Status IN ('Preparing','Running')",
+            $"UPDATE Tasks SET Status='Cancelled',Stage='Cancelled',ErrorMessage='上次按番号校正任务因服务重启中断，已安全停止；请重新发起。',CompletedAt=$at,UpdatedAt=$at WHERE TaskType=$type AND Status IN {TaskLifecycleCatalog.RunningStatusesSql}",
             ("$at", Now()), ("$type", TaskTypeName));
     }
 
@@ -1057,11 +1056,7 @@ public sealed class ActorMovieRecalibrationTaskService(
 
     private async Task<SqliteConnection> OpenAsync(SqliteOpenMode mode, CancellationToken ct = default)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder {
-            DataSource = databasePath,
-            Mode = mode,
-            Cache = SqliteCacheMode.Private,
-        }.ToString());
+        var connection = new SqliteConnection(SqliteQueryHelpers.BuildConnectionString(databasePath, mode));
         await connection.OpenAsync(ct);
         await SqlitePriority.ConfigureConnectionAsync(connection, mode, ct);
         return connection;

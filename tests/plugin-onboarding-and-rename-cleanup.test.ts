@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { readSettingsBundle } from './_helpers/readSplitSource.ts'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -48,7 +49,7 @@ test('createRenamePreviewTaskTracker still discards preview on close when execut
 })
 
 test('SettingsPage, USER_GUIDE, and README document Amane/MetaTube/JavBus/Proxy onboarding and unify external link opener', () => {
-  const settingsSource = fs.readFileSync(path.join(repoRoot, 'src/pages/SettingsPage.tsx'), 'utf8')
+  const settingsSource = readSettingsBundle()
   const readmeSource = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8')
   const guideSource = fs.readFileSync(path.join(repoRoot, 'docs/USER_GUIDE.md'), 'utf8')
 

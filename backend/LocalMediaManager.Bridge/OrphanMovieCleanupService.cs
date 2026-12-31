@@ -196,16 +196,8 @@ public sealed class OrphanMovieCleanupService(string databasePath)
 
         long removedMovies = 0;
         if (orphanMovieIds.Count > 0) {
-            foreach (long[] batch in orphanMovieIds.Chunk(200)) {
-                await using var deleteMovies = connection.CreateCommand();
-                deleteMovies.Transaction = (SqliteTransaction)transaction;
-                string placeholders = string.Join(",", batch.Select((_, i) => $"$id{i}"));
-                deleteMovies.CommandText = $"DELETE FROM Movies WHERE Id IN ({placeholders})";
-                for (int i = 0; i < batch.Length; i++) {
-                    deleteMovies.Parameters.AddWithValueSafe($"$id{i}", batch[i]);
-                }
-                removedMovies += await deleteMovies.ExecuteNonQueryAsync(token);
-            }
+            removedMovies = await SqliteQueryHelpers.DeleteMoviesByIdsInTransactionAsync(
+                connection, (SqliteTransaction)transaction, orphanMovieIds, token);
         }
 
         await transaction.CommitAsync(token);

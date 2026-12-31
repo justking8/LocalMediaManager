@@ -90,7 +90,6 @@ public sealed class MovieMetadataEditorService(
     AiMetadataService? aiService = null)
 {
     private static readonly Regex IsoDatePattern = new(@"(?<!\d)((?:19|20)\d{2})[-_/.](0?[1-9]|1[0-2])[-_/.](0?[1-9]|[12]\d|3[01])(?!\d)", RegexOptions.Compiled);
-    private static readonly Regex Resolution4KPattern = new(@"(?<![A-Za-z0-9])(4K|2160P|UHD)(?![A-Za-z0-9])", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex VrPattern = new(@"(?<![A-Za-z0-9])(VR|3D)(?![A-Za-z0-9])", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     internal static readonly HashSet<string> AllowedLockFields = new([
@@ -194,12 +193,10 @@ public sealed class MovieMetadataEditorService(
         IReadOnlyList<(string Tag, string Category)> detected = FilenameSuffixTagService.DetectTags(filePath ?? source, folderHint);
         var genres = new List<string>();
         var tags = new List<string>();
+        // File-level edition/subtitle indicators belong strictly to custom Tags, never scraped Genres.
         foreach ((string tag, _) in detected) {
-            if (!genres.Contains(tag, StringComparer.OrdinalIgnoreCase)) genres.Add(tag);
             if (!tags.Contains(tag, StringComparer.OrdinalIgnoreCase)) tags.Add(tag);
         }
-        if (Resolution4KPattern.IsMatch(stem) && !genres.Contains("4K", StringComparer.OrdinalIgnoreCase))
-            genres.Add("4K");
         if (VrPattern.IsMatch(stem) && !genres.Contains("VR", StringComparer.OrdinalIgnoreCase))
             genres.Add("VR");
 
@@ -365,6 +362,16 @@ public sealed class MovieMetadataEditorService(
             MovieRow before = await ReadMovieRowAsync(connection, movieId, cancellationToken, transaction)
                 ?? throw new KeyNotFoundException("影片不存在。");
 
+            if (MovieIdentityRebindCleaner.AreDifferentMovieCodes(numberExtractor, before.Code, code)) {
+                await MovieIdentityRebindCleaner.CleanupInTransactionAsync(
+                    connection,
+                    transaction,
+                    movieId,
+                    preserveNfoPath: null,
+                    clearScrapedMetadataAndImages: false,
+                    token: cancellationToken);
+            }
+
             string at = Now();
             await ExecuteAsync(connection, transaction, """
                 UPDATE Movies
@@ -428,6 +435,8 @@ public sealed class MovieMetadataEditorService(
             await ExecuteAsync(connection, transaction, "DELETE FROM MovieActors WHERE MovieId=$id", cancellationToken, ("$id", movieId));
             bool isNonStandardMovie = await IsNonStandardCustomMovieAsync(connection, transaction, movieId, code, cancellationToken);
             int sortOrder = 0;
+            if (actors.Length > 0)
+                await ActorGovernanceStore.RemoveBlockedNamesAsync(connection, transaction, actors, cancellationToken);
             foreach (string actorName in actors) {
                 long actorId = await EnsureActorAsync(connection, transaction, actorName, at, cancellationToken, existingMovieActorIds, isNonStandardMovie);
                 await ExecuteAsync(connection, transaction,
@@ -529,7 +538,7 @@ public sealed class MovieMetadataEditorService(
         var desiredTagIds = new HashSet<long>();
         bool hasCategoryId = await HasColumnAsync(connection, "Tags", "CategoryId", token, transaction);
         long defaultCategoryId = hasCategoryId
-            ? await ScalarLongAsync(connection, transaction, "SELECT COALESCE((SELECT Id FROM TagCategories ORDER BY SortOrder,Id LIMIT 1), 0)", token)
+            ? await ScalarLongAsync(connection, transaction, "SELECT COALESCE((SELECT Id FROM TagCategories WHERE COALESCE(IsSystem,0)=0 ORDER BY SortOrder,Id LIMIT 1), 0)", token)
             : 0;
 
         foreach (string tagName in desiredTags) {
@@ -571,6 +580,10 @@ public sealed class MovieMetadataEditorService(
             await ExecuteAsync(connection, transaction,
                 "DELETE FROM TagSortCache WHERE TagId IN (SELECT value FROM json_each($ids))",
                 token, ("$ids", JsonSerializer.Serialize(touchedIds)));
+        }
+
+        if (!previousTagIds.SetEquals(desiredTagIds)) {
+            await FilenameSuffixTagService.ReconcileMovieEditionsAndPrimaryAsync(connection, transaction, movieId, token);
         }
     }
 
@@ -800,9 +813,7 @@ public sealed class MovieMetadataEditorService(
 
     private async Task<SqliteConnection> OpenAsync(SqliteOpenMode mode, CancellationToken token)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder {
-            DataSource = databasePath, Mode = mode, Cache = SqliteCacheMode.Private,
-        }.ToString());
+        var connection = new SqliteConnection(SqliteQueryHelpers.BuildConnectionString(databasePath, mode));
         await connection.OpenAsync(token);
         await SqlitePriority.ConfigureForegroundConnectionAsync(connection, mode, token);
         return connection;

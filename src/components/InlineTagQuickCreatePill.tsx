@@ -15,6 +15,7 @@ export interface InlineTagQuickCreatePillProps {
   onCancel: () => void
   onGroupsUpdated: (groups: TagCategory[]) => void
   onSelectTag: (tag: NamedItem, existed: boolean) => void
+  onCtrlEnterSave?: (createdTag?: NamedItem) => void
 }
 
 export function InlineTagQuickCreatePill({
@@ -27,6 +28,7 @@ export function InlineTagQuickCreatePill({
   onCancel,
   onGroupsUpdated,
   onSelectTag,
+  onCtrlEnterSave,
 }: InlineTagQuickCreatePillProps) {
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
@@ -41,21 +43,22 @@ export function InlineTagQuickCreatePill({
     }
   }, [active])
 
-  const submit = async () => {
-    if (busy || disabled) return
+  const submit = async (): Promise<NamedItem | undefined> => {
+    if (busy || disabled) return undefined
     const trimmed = name.trim()
     if (!trimmed) {
       onCancel()
-      return
+      return undefined
     }
     const lower = trimmed.toLowerCase()
     const existing = allGroups
       .flatMap(g => g.tags)
       .find(tag => !tag.isRating && tag.name.trim().toLowerCase() === lower)
     if (existing) {
-      onSelectTag({ id: existing.id, name: existing.name }, true)
+      const picked = { id: existing.id, name: existing.name }
+      onSelectTag(picked, true)
       onCancel()
-      return
+      return picked
     }
     setBusy(true)
     setError('')
@@ -69,10 +72,13 @@ export function InlineTagQuickCreatePill({
       const matched = fresh
         .flatMap(g => g.tags)
         .find(tag => !tag.isRating && (tag.id === created.id || tag.name.trim().toLowerCase() === lower))
-      onSelectTag(matched ? { id: matched.id, name: matched.name } : { id: created.id, name: trimmed }, false)
+      const picked = matched ? { id: matched.id, name: matched.name } : { id: created.id, name: trimmed }
+      onSelectTag(picked, false)
       onCancel()
+      return picked
     } catch (reason) {
       setError((reason as Error).message || '新建标签失败')
+      return undefined
     } finally {
       setBusy(false)
     }
@@ -137,7 +143,18 @@ export function InlineTagQuickCreatePill({
           inputProps={{ 'aria-label': `在「${groupName}」下输入新标签名`, maxLength: 60 }}
           onChange={(event) => { setName(event.target.value); if (error) setError('') }}
           onKeyDown={(event) => {
-            if (event.key === 'Enter') {
+            if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+              event.preventDefault()
+              event.stopPropagation()
+              if (name.trim()) {
+                void submit().then((created) => {
+                  if (created) onCtrlEnterSave?.(created)
+                })
+              } else {
+                onCancel()
+                onCtrlEnterSave?.()
+              }
+            } else if (event.key === 'Enter') {
               event.preventDefault()
               void submit()
             } else if (event.key === 'Escape') {

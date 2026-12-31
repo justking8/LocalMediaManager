@@ -11,8 +11,14 @@ public sealed class UnifiedAutomationScheduler : BackgroundService
     private readonly ConcurrentDictionary<string, Func<AutomationPlan, AutomationSchedule, CancellationToken, Task<IReadOnlyList<long>>>> batchHandlers = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<long, IReadOnlyList<long>> pendingBatchTaskIds = new();
     private readonly TimeSpan pollInterval;
+    private readonly TimeSpan? missedGraceWindow;
 
-    public UnifiedAutomationScheduler(AutomationPlanStore store, TimeSpan? pollInterval = null) { this.store = store; this.pollInterval = pollInterval ?? TimeSpan.FromSeconds(30); }
+    public UnifiedAutomationScheduler(AutomationPlanStore store, TimeSpan? pollInterval = null, TimeSpan? missedGraceWindow = null)
+    {
+        this.store = store;
+        this.pollInterval = pollInterval ?? TimeSpan.FromSeconds(30);
+        this.missedGraceWindow = missedGraceWindow;
+    }
     public void RegisterHandler(string taskType, Func<AutomationPlan, AutomationSchedule, CancellationToken, Task<long?>> handler) => handlers[taskType.Trim()] = handler ?? throw new ArgumentNullException(nameof(handler));
     public void RegisterBatchHandler(string taskType, Func<AutomationPlan, AutomationSchedule, CancellationToken, Task<IReadOnlyList<long>>> handler)
     {
@@ -183,14 +189,36 @@ public sealed class UnifiedAutomationScheduler : BackgroundService
             {
                 if (!handlers.TryGetValue(schedule.TaskType, out Func<AutomationPlan, AutomationSchedule, CancellationToken, Task<long?>>? handler)) continue;
                 AutomationScheduleDefinition definition = ToDefinition(plan, schedule);
+                DateTimeOffset evalNowUtc = DateTimeOffset.UtcNow;
                 if (fullSchedule is not null && schedule.ScheduleKey.Equals(AutomationSchedulerCore.IncrementalScanScheduleKey, StringComparison.OrdinalIgnoreCase))
                 {
                     AutomationScheduleDefinition fullDefinition = ToDefinition(plan, fullSchedule);
-                    AutomationTriggerDecision fullDecision = AutomationSchedulerCore.Evaluate(fullDefinition, new(plan.PlanKey, fullSchedule.ScheduleKey, plan.IsEnabled && fullSchedule.IsEnabled, fullSchedule.LastOccurrenceKey, fullSchedule.LastRunAt), DateTimeOffset.UtcNow);
+                    AutomationTriggerDecision fullDecision = AutomationSchedulerCore.Evaluate(fullDefinition, new(plan.PlanKey, fullSchedule.ScheduleKey, plan.IsEnabled && fullSchedule.IsEnabled, fullSchedule.LastOccurrenceKey, fullSchedule.LastRunAt), evalNowUtc, missedGraceWindow: missedGraceWindow);
                     if (fullDecision.ShouldTrigger) continue;
                 }
                 AutomationPlanState state = new(plan.PlanKey, schedule.ScheduleKey, plan.IsEnabled && schedule.IsEnabled, schedule.LastOccurrenceKey, schedule.LastRunAt);
-                AutomationTriggerDecision decision = AutomationSchedulerCore.Evaluate(definition, state, DateTimeOffset.UtcNow);
+                AutomationTriggerDecision decision = AutomationSchedulerCore.Evaluate(definition, state, evalNowUtc, missedGraceWindow: missedGraceWindow);
+                if (!decision.ShouldTrigger
+                    && string.Equals(decision.Reason, "MISSED_WINDOW", StringComparison.Ordinal)
+                    && !string.IsNullOrEmpty(decision.OccurrenceKey)
+                    && !string.Equals(schedule.LastOccurrenceKey, decision.OccurrenceKey, StringComparison.Ordinal))
+                {
+                    DateTimeOffset? upcoming = AutomationSchedulerCore.GetNextOccurrence(definition, evalNowUtc, schedule.LastRunAt);
+                    await store.AdvanceSkippedScheduleAsync(schedule.Id, decision.OccurrenceKey, upcoming, token);
+                    continue;
+                }
+                bool isDatabaseBackupPlan = plan.PlanKey.Equals(AutomationSchedulerCore.DatabaseBackupPlanKey, StringComparison.OrdinalIgnoreCase);
+                int backupFrequencyDays = 1;
+                if (isDatabaseBackupPlan && decision.ShouldTrigger && decision.ScheduledForUtc is { } backupDueUtc)
+                {
+                    backupFrequencyDays = await store.ReadBackupFrequencyDaysAsync(token);
+                    if (AutomationSchedulerCore.ShouldSkipBackupByFrequency(backupDueUtc, schedule.LastRunAt, schedule.LastStatus, backupFrequencyDays))
+                    {
+                        DateTimeOffset? nextDue = AutomationSchedulerCore.GetNextBackupOccurrence(definition, evalNowUtc, schedule.LastRunAt, backupFrequencyDays);
+                        await store.AdvanceSkippedScheduleAsync(schedule.Id, decision.OccurrenceKey, nextDue, token);
+                        continue;
+                    }
+                }
                 if (fullSchedule is not null
                     && fullSchedule.IsEnabled
                     && schedule.ScheduleKey.Equals(AutomationSchedulerCore.IncrementalScanScheduleKey, StringComparison.OrdinalIgnoreCase)
@@ -223,7 +251,10 @@ public sealed class UnifiedAutomationScheduler : BackgroundService
                         }
                     }
                     finally { heartbeatStop.Cancel(); try { await heartbeat; } catch (OperationCanceledException) { } }
-                    DateTimeOffset? next = AutomationSchedulerCore.GetNextOccurrence(definition, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
+                    DateTimeOffset finishedNow = DateTimeOffset.UtcNow;
+                    DateTimeOffset? next = isDatabaseBackupPlan
+                        ? AutomationSchedulerCore.GetNextBackupOccurrence(definition, finishedNow, finishedNow, backupFrequencyDays)
+                        : AutomationSchedulerCore.GetNextOccurrence(definition, finishedNow, finishedNow);
                     await store.FinishRunAsync(runId, "Completed", taskId, token: token);
                     if (batchIds is { Count: > 1 }) pendingBatchTaskIds[runId] = batchIds;
                     await store.MarkScheduleDueAsync(schedule.Id, decision.OccurrenceKey, next, "Completed", taskId, token);

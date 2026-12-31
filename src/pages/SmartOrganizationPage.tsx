@@ -80,8 +80,10 @@ export default function SmartOrganizationPage() {
   const [batchEnriching, setBatchEnriching] = useState(false)
   const [health, setHealth] = useState<Awaited<ReturnType<typeof bridge.healthCheckLatest>>>(null)
   const [healthRunning, setHealthRunning] = useState(false)
+  const [resolutionScanBusy, setResolutionScanBusy] = useState(false)
   const [numberRepairPreview, setNumberRepairPreview] = useState<BatchNumberRepairPreview>()
   const [selectedNumberRepairIds, setSelectedNumberRepairIds] = useState<number[]>([])
+  const [numberRepairIncludeScraped, setNumberRepairIncludeScraped] = useState(false)
   const [numberRepairBusy, setNumberRepairBusy] = useState(false)
   const [suffixTagBusy, setSuffixTagBusy] = useState(false)
   const [autoTagPromptOpen, setAutoTagPromptOpen] = useState(false)
@@ -299,10 +301,26 @@ export default function SmartOrganizationPage() {
     }
   }
 
-  const openNumberRepairPreview = async () => {
+  const runResolutionScan = async () => {
+    setResolutionScanBusy(true)
+    try {
+      const result = await bridge.startResolutionScan()
+      showToast({
+        message: result.message || (result.started ? `已启动本地视频清晰度补扫（共 ${result.candidateCount} 个文件），可在任务中心查看进度。` : '当前没有待识别清晰度的本地视频。'),
+        severity: result.started ? 'success' : 'info',
+      })
+    } catch (reason) {
+      showToast({ message: (reason as Error).message, severity: 'error' })
+    } finally {
+      setResolutionScanBusy(false)
+    }
+  }
+
+  const openNumberRepairPreview = async (includeScraped = false) => {
     setNumberRepairBusy(true)
     try {
-      const preview = await bridge.previewBatchNumberRepair(undefined, false)
+      const preview = await bridge.previewBatchNumberRepair(undefined, includeScraped)
+      setNumberRepairIncludeScraped(includeScraped)
       setNumberRepairPreview(preview)
       setSelectedNumberRepairIds(preview.candidates.filter(c => c.status === 'SafeUpdate').map(c => c.movieId))
     } catch (reason) {
@@ -328,12 +346,12 @@ export default function SmartOrganizationPage() {
     }
   }
 
-  const safeRepairCandidates = useMemo(
-    () => (numberRepairPreview?.candidates ?? []).filter(c => c.status === 'SafeUpdate'),
+  const selectableRepairCandidates = useMemo(
+    () => (numberRepairPreview?.candidates ?? []).filter(c => c.status === 'SafeUpdate' || c.status === 'AlreadyScraped'),
     [numberRepairPreview],
   )
   const selectedNumberRepairSet = useMemo(() => new Set(selectedNumberRepairIds), [selectedNumberRepairIds])
-  const allSafeRepairSelected = safeRepairCandidates.length > 0 && safeRepairCandidates.every(c => selectedNumberRepairSet.has(c.movieId))
+  const allSafeRepairSelected = selectableRepairCandidates.length > 0 && selectableRepairCandidates.every(c => selectedNumberRepairSet.has(c.movieId))
   const someSafeRepairSelected = selectedNumberRepairIds.length > 0 && !allSafeRepairSelected
 
   const runSuffixTagBackfill = async () => {
@@ -660,6 +678,7 @@ export default function SmartOrganizationPage() {
       description="按分类一站式排查并修复重复影片、缺失文件、资料缺项、图片异常与孤立资源。"
       primaryActions={[
         { key: 'scan', label: healthRunning ? '扫描中…' : '一键扫描所有问题', variant: 'outlined', disabled: healthRunning, onClick: () => void runHealthCheck() },
+        { key: 'resolution-scan', label: resolutionScanBusy ? '发起中…' : '补扫本地清晰度', variant: 'outlined', disabled: resolutionScanBusy, onClick: () => void runResolutionScan() },
         refreshAction(() => { void load(true); loadOrphanSummary() }, '刷新'),
       ]}
       error={error}
@@ -930,9 +949,22 @@ export default function SmartOrganizationPage() {
         <DialogContent dividers>
           {numberRepairPreview && (
             <Stack spacing={1.5}>
-              <Typography variant="body2" color="text.secondary">
-                已检查 {numberRepairPreview.checkedMovies} 部标准库影片：可安全修复 {numberRepairPreview.safeUpdateCount} 部，存在番号冲突 {numberRepairPreview.conflictCount} 部（自动跳过），已同步跳过 {numberRepairPreview.alreadyScrapedCount} 部。执行修复时会同步补全文件名后缀自定义标签。
-              </Typography>
+              <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ alignItems: { sm: 'center' }, justifyContent: 'space-between' }}>
+                <Typography variant="body2" color="text.secondary">
+                  已检查 {numberRepairPreview.checkedMovies} 部标准库影片：可安全修复 {numberRepairPreview.safeUpdateCount} 部，存在番号冲突 {numberRepairPreview.conflictCount} 部（自动跳过），已同步{numberRepairIncludeScraped ? '项 ' : '跳过 '} {numberRepairPreview.alreadyScrapedCount} 部。执行修复仅更新软件内标准番号，不修改原视频文件名。
+                </Typography>
+                {numberRepairPreview.alreadyScrapedCount > 0 && (
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    disabled={numberRepairBusy}
+                    sx={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                    onClick={() => void openNumberRepairPreview(!numberRepairIncludeScraped)}
+                  >
+                    {numberRepairIncludeScraped ? '隐藏已同步项' : `查看已同步跳过项（${numberRepairPreview.alreadyScrapedCount}）`}
+                  </Button>
+                )}
+              </Stack>
               {numberRepairPreview.candidates.length === 0 ? (
                 <Typography variant="body2" color="text.secondary">当前没有需要更新的标准番号。</Typography>
               ) : (
@@ -943,11 +975,11 @@ export default function SmartOrganizationPage() {
                         <TableCell padding="checkbox">
                           <Checkbox
                             size="small"
-                            disabled={safeRepairCandidates.length === 0 || numberRepairBusy}
+                            disabled={selectableRepairCandidates.length === 0 || numberRepairBusy}
                             checked={allSafeRepairSelected}
                             indeterminate={someSafeRepairSelected}
-                            onChange={(_, checked) => setSelectedNumberRepairIds(checked ? safeRepairCandidates.map(c => c.movieId) : [])}
-                            slotProps={{ input: { 'aria-label': '全选可安全修复项' } }}
+                            onChange={(_, checked) => setSelectedNumberRepairIds(checked ? selectableRepairCandidates.map(c => c.movieId) : [])}
+                            slotProps={{ input: { 'aria-label': '全选可修复项' } }}
                           />
                         </TableCell>
                         <TableCell>文件名</TableCell>
@@ -959,14 +991,14 @@ export default function SmartOrganizationPage() {
                     </TableHead>
                     <TableBody>
                       {numberRepairPreview.candidates.slice(0, 200).map(item => {
-                        const isSafe = item.status === 'SafeUpdate'
-                        const checked = isSafe && selectedNumberRepairSet.has(item.movieId)
+                        const canSelect = item.status === 'SafeUpdate' || item.status === 'AlreadyScraped'
+                        const checked = canSelect && selectedNumberRepairSet.has(item.movieId)
                         return (
-                          <TableRow key={item.movieId} hover={isSafe}>
+                          <TableRow key={item.movieId} hover={canSelect}>
                             <TableCell padding="checkbox">
                               <Checkbox
                                 size="small"
-                                disabled={!isSafe || numberRepairBusy}
+                                disabled={!canSelect || numberRepairBusy}
                                 checked={checked}
                                 onChange={() => setSelectedNumberRepairIds(current => current.includes(item.movieId) ? current.filter(id => id !== item.movieId) : [...current, item.movieId])}
                                 slotProps={{ input: { 'aria-label': `选择修复 ${item.fileName}` } }}
@@ -980,7 +1012,7 @@ export default function SmartOrganizationPage() {
                               <Chip
                                 size="small"
                                 color={item.status === 'SafeUpdate' ? 'success' : item.status === 'ConflictDuplicate' ? 'warning' : 'default'}
-                                label={item.status === 'SafeUpdate' ? '可安全修复' : item.status === 'ConflictDuplicate' ? '番号冲突（跳过）' : '已同步（跳过）'}
+                                label={item.status === 'SafeUpdate' ? '可安全修复' : item.status === 'ConflictDuplicate' ? '番号冲突（跳过）' : '已同步（默认不勾）'}
                               />
                             </TableCell>
                           </TableRow>

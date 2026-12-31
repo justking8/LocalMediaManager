@@ -8,7 +8,8 @@ namespace LocalMediaManager.Bridge;
 public sealed record AppearanceSettingsDto(string ThemeMode);
 public sealed record MovieWallDisplaySettingsDto(string PosterOrientation, string PosterSize,
     string WallImageSource = "poster", string DetailImageSource = "fanart", string DefaultViewMode = "grid", string CoverCropMode = "AutoFace",
-    string BrowseMode = "pagination", int? CardScale = null);
+    string BrowseMode = "pagination", int? CardScale = null,
+    bool? ShowCardBadges = null, bool? ShowCardActors = null);
 public sealed record ScanSettingsDto(
     double MinFileSizeMb,
     bool AutoDownloadSubtitlesAfterScan = false,
@@ -295,6 +296,8 @@ public sealed class SettingsSaveCoordinator(
         await StoreAsync(connection, transaction, "movieWall.coverCropMode", clean.MovieWallDisplay.CoverCropMode, "string", token);
         await StoreAsync(connection, transaction, "movieWall.browseMode", clean.MovieWallDisplay.BrowseMode, "string", token);
         await StoreAsync(connection, transaction, "movieWall.cardScale", clean.MovieWallDisplay.CardScale ?? 100, "number", token);
+        await StoreAsync(connection, transaction, "movieWall.showCardBadges", clean.MovieWallDisplay.ShowCardBadges ?? true, "boolean", token);
+        await StoreAsync(connection, transaction, "movieWall.showCardActors", clean.MovieWallDisplay.ShowCardActors ?? true, "boolean", token);
         await StoreAsync(connection, transaction, "search.defaultSort", clean.Search.DefaultSort, "string", token);
         await StoreAsync(connection, transaction, "search.defaultFilter", clean.Search.DefaultFilter, "string", token);
         await StoreAsync(connection, transaction, "dataBackup.enabled", clean.DataBackup.Enabled, "boolean", token);
@@ -337,13 +340,17 @@ public sealed class SettingsSaveCoordinator(
         metadata.InvalidateCache();
         if (changed.Contains("metadataHealth", StringComparer.Ordinal)) {
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
         }
         if (mediaStorageRootChanged && !deferRootMigrationToBackground)
             MediaStorageLegacyCleanupService.DeleteLegacyDirectories(clean.MediaStorage.RootPath);
         if ((mediaStorageRootChanged && !deferRootMigrationToBackground)
             || (changed.Contains("dataBackup", StringComparer.Ordinal) && !deferBackupMigrationToBackground))
             SignalFnOSStorageReconcile();
+        if (before.DataBackup.FrequencyDays != clean.DataBackup.FrequencyDays)
+        {
+            try { await new AutomationPlanStore(databasePath).RefreshDatabaseBackupNextRunAsync(clean.DataBackup.FrequencyDays, token); }
+            catch { /* best-effort schedule refresh */ }
+        }
         long? rootMigrationTaskId = null;
         if (deferRootMigrationToBackground && rootMigrationTasks is not null)
         {
@@ -594,7 +601,7 @@ public sealed class SettingsSaveCoordinator(
                 WindowY = double.IsFinite(input.Playback.WindowY) ? input.Playback.WindowY : 0 },
             new(theme),
             mediaStorage,
-            NormalizeMovieWallDisplay(new(posterOrientation, posterSize, movieWallInput.WallImageSource, movieWallInput.DetailImageSource, movieWallInput.DefaultViewMode, movieWallInput.CoverCropMode, movieWallInput.BrowseMode, movieWallInput.CardScale)),
+            NormalizeMovieWallDisplay(new(posterOrientation, posterSize, movieWallInput.WallImageSource, movieWallInput.DetailImageSource, movieWallInput.DefaultViewMode, movieWallInput.CoverCropMode, movieWallInput.BrowseMode, movieWallInput.CardScale, movieWallInput.ShowCardBadges, movieWallInput.ShowCardActors)),
             NormalizeSearch(input.Search),
             NormalizeDataBackup(input.DataBackup),
             NormalizeScan(input.Scan),
@@ -643,6 +650,8 @@ public sealed class SettingsSaveCoordinator(
         string cropMode = SettingsDefaults.Unified.MovieWallDisplay.CoverCropMode;
         string browseMode = SettingsDefaults.Unified.MovieWallDisplay.BrowseMode;
         int? cardScale = null;
+        bool? showCardBadges = null;
+        bool? showCardActors = null;
         string? rawOrientation = await ScalarTextAsync(connection, "SELECT ValueJson FROM AppSettings WHERE Key='movieWall.posterOrientation'", token);
         string? rawSize = await ScalarTextAsync(connection, "SELECT ValueJson FROM AppSettings WHERE Key='movieWall.posterSize'", token);
         string? rawWallImageSource = await ScalarTextAsync(connection, "SELECT ValueJson FROM AppSettings WHERE Key='movieWall.wallImageSource'", token);
@@ -651,6 +660,8 @@ public sealed class SettingsSaveCoordinator(
         string? rawCropMode = await ScalarTextAsync(connection, "SELECT ValueJson FROM AppSettings WHERE Key='movieWall.coverCropMode'", token);
         string? rawBrowseMode = await ScalarTextAsync(connection, "SELECT ValueJson FROM AppSettings WHERE Key='movieWall.browseMode'", token);
         string? rawCardScale = await ScalarTextAsync(connection, "SELECT ValueJson FROM AppSettings WHERE Key='movieWall.cardScale'", token);
+        string? rawShowCardBadges = await ScalarTextAsync(connection, "SELECT ValueJson FROM AppSettings WHERE Key='movieWall.showCardBadges'", token);
+        string? rawShowCardActors = await ScalarTextAsync(connection, "SELECT ValueJson FROM AppSettings WHERE Key='movieWall.showCardActors'", token);
         if (!string.IsNullOrWhiteSpace(rawOrientation))
         {
             try { orientation = JsonSerializer.Deserialize<string>(rawOrientation) ?? orientation; }
@@ -687,7 +698,17 @@ public sealed class SettingsSaveCoordinator(
             try { cardScale = JsonSerializer.Deserialize<int?>(rawCardScale); }
             catch (JsonException) { }
         }
-        return NormalizeMovieWallDisplay(new(orientation, size, wallImageSource, detailImageSource, defaultViewMode, cropMode, browseMode, cardScale));
+        if (!string.IsNullOrWhiteSpace(rawShowCardBadges))
+        {
+            try { showCardBadges = JsonSerializer.Deserialize<bool?>(rawShowCardBadges); }
+            catch (JsonException) { }
+        }
+        if (!string.IsNullOrWhiteSpace(rawShowCardActors))
+        {
+            try { showCardActors = JsonSerializer.Deserialize<bool?>(rawShowCardActors); }
+            catch (JsonException) { }
+        }
+        return NormalizeMovieWallDisplay(new(orientation, size, wallImageSource, detailImageSource, defaultViewMode, cropMode, browseMode, cardScale, showCardBadges, showCardActors));
     }
 
     private async Task<SearchSettingsDto> ReadSearchAsync(CancellationToken token)
@@ -779,9 +800,7 @@ public sealed class SettingsSaveCoordinator(
     {
         if (string.IsNullOrWhiteSpace(databasePath) || !File.Exists(databasePath)) return true;
         try {
-            await using var connection = new SqliteConnection(new SqliteConnectionStringBuilder {
-                DataSource = databasePath, Mode = SqliteOpenMode.ReadOnly, Cache = SqliteCacheMode.Private
-            }.ToString());
+            await using var connection = SqliteQueryHelpers.CreateConnection(databasePath, SqliteOpenMode.ReadOnly);
             await connection.OpenAsync(token);
             await SqlitePriority.ConfigureConnectionAsync(connection, SqliteOpenMode.ReadOnly, token);
             await using SqliteCommand cmd = connection.CreateCommand();
@@ -911,7 +930,9 @@ public sealed class SettingsSaveCoordinator(
             ? (size == "small" ? 73 : size == "large" ? 127 : 100)
             : (size == "small" ? 79 : size == "large" ? 126 : 100);
         int cardScale = Math.Clamp(input.CardScale is > 0 ? input.CardScale.Value : presetScale, 70, 150);
-        return new(orientation, size, wallSource, detailSource, viewMode, cropMode, browseMode, cardScale);
+        bool showCardBadges = input.ShowCardBadges ?? true;
+        bool showCardActors = input.ShowCardActors ?? true;
+        return new(orientation, size, wallSource, detailSource, viewMode, cropMode, browseMode, cardScale, showCardBadges, showCardActors);
     }
 
     private static SearchSettingsDto NormalizeSearch(SearchSettingsDto? input)
@@ -1146,7 +1167,6 @@ public sealed class SettingsSaveCoordinator(
         await MetadataHealthRules.WriteHideRepeatedNoResultAsync(connection, transaction, clean.HideRepeatedNoResult, token);
         await transaction.CommitAsync(token);
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         return clean;
     }
 
@@ -1358,11 +1378,7 @@ public sealed class SettingsSaveCoordinator(
     {
         var result = new Dictionary<string, JsonObject>(StringComparer.OrdinalIgnoreCase);
         if (string.IsNullOrWhiteSpace(legacyConfigDatabasePath) || !File.Exists(legacyConfigDatabasePath)) return result;
-        await using var connection = new SqliteConnection(new SqliteConnectionStringBuilder {
-            DataSource = legacyConfigDatabasePath,
-            Mode = SqliteOpenMode.ReadOnly,
-            Cache = SqliteCacheMode.Private,
-        }.ToString());
+        await using var connection = new SqliteConnection(SqliteQueryHelpers.BuildConnectionString(legacyConfigDatabasePath, SqliteOpenMode.ReadOnly));
         await connection.OpenAsync(token);
         await using SqliteCommand command = connection.CreateCommand();
         command.CommandText = "SELECT ConfigName, ConfigValue FROM app_configs";
@@ -1565,7 +1581,7 @@ public static class SettingsDefaults
         new("", true),
         new("dark"),
         MediaStorageForEnvironment(installRoot, databasePath),
-        new("portrait", "medium", "poster", "fanart", "grid", "AutoFace", "pagination", 100),
+        new("portrait", "medium", "poster", "fanart", "grid", "AutoFace", "pagination", 100, true, true),
         new("newest", "all"),
         new(true, 3, 10),
         new(0),

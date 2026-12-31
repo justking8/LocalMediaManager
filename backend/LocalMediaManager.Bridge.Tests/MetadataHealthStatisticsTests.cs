@@ -364,15 +364,18 @@ public sealed class MetadataHealthStatisticsTests : IAsyncLifetime
         Scenario scenario = await CreateScenarioAsync();
         await AddCompleteMetadataAsync(scenario);
 
+        // Legacy saved config containing removed "userTags" must be silently ignored.
+        IReadOnlyList<string> normalized = MetadataHealthRules.NormalizeEnabledFields(["code", "title", "userTags"]);
+        Assert.DoesNotContain("userTags", normalized, StringComparer.OrdinalIgnoreCase);
+
         MetadataHealthSummary withoutUserTag = await AnalyzeAsync(scenario);
         await AddUserTagAsync(scenario.Database);
         MetadataHealthSummary withUserTag = await AnalyzeAsync(scenario);
 
         Assert.Equal(1, withoutUserTag.CompleteMovies);
         Assert.Equal(1, withUserTag.CompleteMovies);
-        Assert.Equal(1, Field(withoutUserTag, "userTags").Missing);
-        Assert.Equal(0, Field(withUserTag, "userTags").Missing);
-        Assert.False(Field(withUserTag, "userTags").Required);
+        Assert.DoesNotContain(withoutUserTag.Fields, f => f.Key.Equals("userTags", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(withUserTag.Fields, f => f.Key.Equals("userTags", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]

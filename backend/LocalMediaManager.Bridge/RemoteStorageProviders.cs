@@ -103,10 +103,11 @@ internal sealed class OpenListStorageProvider(
         var entries = new List<RemoteDirectoryEntry>();
         if (data.TryGetProperty("content", out JsonElement content) && content.ValueKind == JsonValueKind.Array) {
             foreach (JsonElement item in content.EnumerateArray()) {
-                string name = item.TryGetProperty("name", out JsonElement n) ? n.GetString() ?? "" : "";
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                string name = item.TryGetProperty("name", out JsonElement n) && n.ValueKind == JsonValueKind.String ? n.GetString() ?? "" : "";
                 if (string.IsNullOrWhiteSpace(name)) continue;
                 bool isDir = item.TryGetProperty("is_dir", out JsonElement d) && d.ValueKind == JsonValueKind.True;
-                long size = item.TryGetProperty("size", out JsonElement s) && s.TryGetInt64(out long sizeValue) ? sizeValue : 0;
+                long size = item.TryGetProperty("size", out JsonElement s) && s.ValueKind == JsonValueKind.Number && s.TryGetInt64(out long sizeValue) ? sizeValue : 0;
                 string? modified = item.TryGetProperty("modified", out JsonElement m)
                     && m.ValueKind is not JsonValueKind.Null and not JsonValueKind.Undefined
                     ? (m.ValueKind == JsonValueKind.String ? m.GetString() : m.ToString())
@@ -114,7 +115,7 @@ internal sealed class OpenListStorageProvider(
                 entries.Add(new(name, JoinPath(normalized, name), isDir, size, modified));
             }
         }
-        long total = data.TryGetProperty("total", out JsonElement totalElement) && totalElement.TryGetInt64(out long totalValue)
+        long total = data.TryGetProperty("total", out JsonElement totalElement) && totalElement.ValueKind == JsonValueKind.Number && totalElement.TryGetInt64(out long totalValue)
             ? totalValue : entries.Count;
         return new(normalized, entries, total, Math.Max(1, page), Math.Clamp(pageSize, 1, 200), FromCache: !refresh);
     }
@@ -266,8 +267,8 @@ internal sealed class OpenListStorageProvider(
             }
             using JsonDocument document = JsonDocument.Parse(body);
             JsonElement root = document.RootElement;
-            if (root.TryGetProperty("code", out JsonElement code) && code.TryGetInt32(out int codeValue) && codeValue != 200) {
-                string message = root.TryGetProperty("message", out JsonElement messageElement)
+            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("code", out JsonElement code) && code.ValueKind == JsonValueKind.Number && code.TryGetInt32(out int codeValue) && codeValue != 200) {
+                string message = root.TryGetProperty("message", out JsonElement messageElement) && messageElement.ValueKind == JsonValueKind.String
                     ? messageElement.GetString() ?? "" : "";
                 if (codeValue == 401 && attempt == 0) {
                     TokenCache.TryRemove(context.ConnectionId, out _);
@@ -311,8 +312,8 @@ internal sealed class OpenListStorageProvider(
             }
             using JsonDocument document = JsonDocument.Parse(body);
             JsonElement root = document.RootElement;
-            if (root.TryGetProperty("code", out JsonElement code) && code.TryGetInt32(out int codeValue) && codeValue != 200) {
-                string message = root.TryGetProperty("message", out JsonElement messageElement)
+            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("code", out JsonElement code) && code.ValueKind == JsonValueKind.Number && code.TryGetInt32(out int codeValue) && codeValue != 200) {
+                string message = root.TryGetProperty("message", out JsonElement messageElement) && messageElement.ValueKind == JsonValueKind.String
                     ? messageElement.GetString() ?? "" : "";
                 // OpenList reports an expired cached JWT as HTTP 200 + {"code":401}.
                 // Drop the token so EnsureTokenAsync re-authenticates once.
@@ -395,7 +396,7 @@ internal sealed class OpenListStorageProvider(
                 JsonElement root = document.RootElement;
                 if (root.ValueKind != JsonValueKind.Object)
                     throw new HttpRequestException("OpenList 登录响应格式异常。");
-                if (root.TryGetProperty("code", out JsonElement codeEl) && codeEl.TryGetInt32(out int codeValue) && codeValue != 200) {
+                if (root.TryGetProperty("code", out JsonElement codeEl) && codeEl.ValueKind == JsonValueKind.Number && codeEl.TryGetInt32(out int codeValue) && codeValue != 200) {
                     string upstreamMsg = root.TryGetProperty("message", out JsonElement msgEl) && msgEl.ValueKind == JsonValueKind.String
                         ? msgEl.GetString()?.Trim() ?? ""
                         : "";

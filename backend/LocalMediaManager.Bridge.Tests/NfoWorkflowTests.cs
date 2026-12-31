@@ -145,7 +145,9 @@ public sealed class NfoWorkflowTests : IAsyncLifetime
         Assert.Equal("标题 & <测试>", await Text(verify, "SELECT Title FROM Movies WHERE Id=1"));
         Assert.Equal("Imported plot", await Text(verify, "SELECT Description FROM Movies WHERE Id=1"));
         Assert.Equal(1, await Scalar(verify, "SELECT COUNT(*) FROM Actors a JOIN MovieActors ma ON ma.ActorId=a.Id WHERE ma.MovieId=1 AND a.Name='演员 B'"));
-        Assert.Equal(1, await Scalar(verify, "SELECT COUNT(*) FROM Tags t JOIN MovieTags mt ON mt.TagId=t.Id WHERE mt.MovieId=1 AND t.Name='导入标签'"));
+        Assert.Equal(0, await Scalar(verify, "SELECT COUNT(*) FROM Tags t JOIN MovieTags mt ON mt.TagId=t.Id WHERE mt.MovieId=1 AND t.Name='导入标签'"));
+        Assert.Equal(1, await Scalar(verify, "SELECT COUNT(*) FROM Genres g JOIN MovieGenres mg ON mg.GenreId=g.Id WHERE mg.MovieId=1 AND g.Name='导入标签'"));
+        Assert.Equal(1, await Scalar(verify, "SELECT COUNT(*) FROM Genres g JOIN MovieGenres mg ON mg.GenreId=g.Id WHERE mg.MovieId=1 AND g.Name='喜剧'"));
     }
 
     [Fact]
@@ -231,6 +233,7 @@ public sealed class NfoWorkflowTests : IAsyncLifetime
               <title>NFO New Title</title>
               <plot>NFO New Plot</plot>
               <actor><name>NFO Actor</name></actor>
+              <genre>ExistingGenre</genre>
               <tag>ExcludedTag</tag>
               <tag>AllowedTag</tag>
             </movie>
@@ -259,7 +262,8 @@ public sealed class NfoWorkflowTests : IAsyncLifetime
         Assert.Equal(1, await Scalar(verify, "SELECT COUNT(*) FROM MovieActors WHERE MovieId=1"));
         Assert.Equal(0, await Scalar(verify, "SELECT COUNT(*) FROM MovieActors ma JOIN Actors a ON a.Id=ma.ActorId WHERE ma.MovieId=1 AND a.Name='NFO Actor'"));
         Assert.Equal(0, await Scalar(verify, "SELECT COUNT(*) FROM MovieTags WHERE MovieId=1 AND TagId=50"));
-        Assert.Equal(1, await Scalar(verify, "SELECT COUNT(*) FROM MovieTags mt JOIN Tags t ON t.Id=mt.TagId WHERE mt.MovieId=1 AND t.Name='AllowedTag'"));
+        Assert.Equal(0, await Scalar(verify, "SELECT COUNT(*) FROM MovieTags mt JOIN Tags t ON t.Id=mt.TagId WHERE mt.MovieId=1 AND t.Name='AllowedTag'"));
+        Assert.Equal(1, await Scalar(verify, "SELECT COUNT(*) FROM Genres g JOIN MovieGenres mg ON mg.GenreId=g.Id WHERE mg.MovieId=1 AND g.Name='AllowedTag'"));
     }
 
     [Fact]

@@ -213,7 +213,7 @@ public sealed class MovieMetadataEditorTests : IAsyncLifetime
 
         Assert.Equal("SONE-248", parsed.Code);
         Assert.Equal("2024-06-25", parsed.ReleaseDate);
-        Assert.Contains(FilenameSuffixTagService.SubtitleTag, parsed.Genres);
+        Assert.DoesNotContain(FilenameSuffixTagService.SubtitleTag, parsed.Genres);
         Assert.Contains(FilenameSuffixTagService.SubtitleTag, parsed.Tags);
     }
 

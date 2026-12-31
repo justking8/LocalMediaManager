@@ -446,7 +446,7 @@ public sealed class DataSafetyService(string databasePath, string configDatabase
             Check("logs", "日志目录可写", CanWriteDirectory(LogRoot), LogRoot),
         };
         try {
-            await using var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = SqliteOpenMode.ReadOnly, Cache = SqliteCacheMode.Private }.ToString());
+            await using var c = SqliteQueryHelpers.CreateConnection(databasePath, SqliteOpenMode.ReadOnly);
             await c.OpenAsync(token);
             await SqlitePriority.ConfigureConnectionAsync(c, SqliteOpenMode.ReadOnly, token);
             await using var cmd = c.CreateCommand();
@@ -513,7 +513,7 @@ public sealed class DataSafetyService(string databasePath, string configDatabase
     {
         if (!File.Exists(databasePath)) return 10;
         try {
-            await using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = SqliteOpenMode.ReadOnly, Cache = SqliteCacheMode.Private }.ToString());
+            await using var connection = SqliteQueryHelpers.CreateConnection(databasePath, SqliteOpenMode.ReadOnly);
             await connection.OpenAsync(token);
             await SqlitePriority.ConfigureConnectionAsync(connection, SqliteOpenMode.ReadOnly, token);
             await using var command = connection.CreateCommand();

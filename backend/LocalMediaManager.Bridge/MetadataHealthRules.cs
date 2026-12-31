@@ -65,7 +65,7 @@ public static class MetadataHealthRules
     public const int NormalSyncNoResultThreshold = 3;
     public const int DeepSyncNoResultThreshold = 1;
     public const int AiEnrichNoResultThreshold = 1;
-    public const int SubtitleNoResultThreshold = 1;
+    public const int SubtitleNoResultThreshold = 3;
 
     public static readonly IReadOnlyList<MetadataHealthFieldDefinition> AllFields = [
         new("code", "标准化番号", true),
@@ -77,12 +77,11 @@ public static class MetadataHealthRules
         new("poster", "封面", true),
         new("fanart", "背景图", true),
         new("nfo", "NFO 文件", true),
-        new("subtitle", "中文字幕", true),
+        new("subtitle", "中文字幕", false),
         new("director", "导演", false),
         new("series", "系列", false),
         new("description", "剧情简介", false),
         new("duration", "影片时长", false),
-        new("userTags", "我的标签", false),
         new("preview", "剧照 / 预览图", false),
         new("screenshot", "视频截图", false),
     ];
@@ -104,6 +103,11 @@ public static class MetadataHealthRules
 
     public static bool IsSubtitleField(string? key) =>
         !string.IsNullOrWhiteSpace(key) && string.Equals(key.Trim(), "subtitle", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsCoreField(string? key) =>
+        !string.IsNullOrWhiteSpace(key)
+        && FieldByKey.TryGetValue(key.Trim(), out MetadataHealthFieldDefinition? def)
+        && def.DefaultEnabled;
 
     public static bool IsSubtitleCheckEnabled(IEnumerable<string>? fields) =>
         NormalizeEnabledFields(fields).Any(IsSubtitleField);
@@ -191,7 +195,6 @@ public static class MetadataHealthRules
         "series" => MetadataHealthDefinition.Series(movieAlias),
         "description" => MetadataHealthDefinition.Description(movieAlias),
         "duration" => MetadataHealthDefinition.Duration(movieAlias),
-        "userTags" => MetadataHealthDefinition.UserTags(movieAlias),
         "preview" => MetadataHealthDefinition.ImagePhysical(movieAlias, "Preview", allowNetworkAccess),
         "screenshot" => MetadataHealthDefinition.ImagePhysical(movieAlias, "Screenshot", allowNetworkAccess),
         _ => "1=1",
@@ -209,21 +212,7 @@ public static class MetadataHealthRules
         try {
             string[]? parsed = JsonSerializer.Deserialize<string[]>(raw);
             if (parsed is null) return DefaultEnabledFields;
-            IReadOnlyList<string> normalized = NormalizeEnabledFields(parsed);
-            // Existing databases saved before "subtitle" was added should inherit default-enabled "subtitle"
-            // until the user explicitly saves rules via MetadataHealthRulesDialog.
-            if (!normalized.Any(IsSubtitleField)) {
-                await using SqliteCommand cfgCmd = connection.CreateCommand();
-                cfgCmd.CommandText = "SELECT ValueJson FROM AppSettings WHERE Key=$key";
-                cfgCmd.Parameters.AddWithValueSafe("$key", SubtitleRuleConfiguredSettingKey);
-                string? configuredRaw = Convert.ToString(await cfgCmd.ExecuteScalarAsync(token));
-                bool configured = !string.IsNullOrWhiteSpace(configuredRaw)
-                    && (string.Equals(configuredRaw.Trim(), "true", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(configuredRaw.Trim(), "\"true\"", StringComparison.OrdinalIgnoreCase));
-                if (!configured)
-                    normalized = NormalizeEnabledFields(normalized.Append("subtitle"));
-            }
-            return normalized;
+            return NormalizeEnabledFields(parsed);
         } catch (JsonException) {
             return DefaultEnabledFields;
         }
@@ -243,24 +232,15 @@ public static class MetadataHealthRules
         catch (JsonException) { return string.Equals(raw.Trim(), "true", StringComparison.OrdinalIgnoreCase); }
     }
 
-    public static async Task WriteHideRepeatedNoResultAsync(SqliteConnection connection, SqliteTransaction? transaction,
-        bool hideRepeatedNoResult, CancellationToken token = default)
-    {
-        await using SqliteCommand command = connection.CreateCommand();
-        command.Transaction = transaction;
-        command.CommandText = """
-            INSERT INTO AppSettings(Key,ValueJson,ValueType,UpdatedAt)
-            VALUES($key,$json,'boolean',$at)
-            ON CONFLICT(Key) DO UPDATE SET
-                ValueJson=excluded.ValueJson,
-                ValueType=excluded.ValueType,
-                UpdatedAt=excluded.UpdatedAt
-            """;
-        command.Parameters.AddWithValueSafe("$key", HideRepeatedNoResultSettingKey);
-        command.Parameters.AddWithValueSafe("$json", JsonSerializer.Serialize(hideRepeatedNoResult));
-        command.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
-        await command.ExecuteNonQueryAsync(token);
-    }
+    public static Task WriteHideRepeatedNoResultAsync(SqliteConnection connection, SqliteTransaction? transaction,
+        bool hideRepeatedNoResult, CancellationToken token = default) =>
+        SqliteQueryHelpers.WriteSettingAsync(
+            connection,
+            transaction,
+            HideRepeatedNoResultSettingKey,
+            JsonSerializer.Serialize(hideRepeatedNoResult),
+            "boolean",
+            token: token);
 
     public static async Task<HashSet<long>> ReadManualIgnoredMovieIdsAsync(SqliteConnection connection, CancellationToken token = default, SqliteTransaction? transaction = null)
     {
@@ -389,33 +369,81 @@ public static class MetadataHealthRules
             if (state.Subtitle >= SubtitleNoResultThreshold)
                 suppressed.Add(movieId);
         }
+        return suppressed;
+    }
 
-        // Also incorporate existing SubtitleCat no-result cooldown entries (respecting manual ResetAt).
-        if (await SqlitePriority.TableExistsAsync(connection, "AppSettings", token, transaction)) {
-            await using SqliteCommand cmd = connection.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = "SELECT ValueJson FROM AppSettings WHERE Key=$key";
-            cmd.Parameters.AddWithValueSafe("$key", SubtitleNoResultCooldownSettingKey);
-            string? raw = Convert.ToString(await cmd.ExecuteScalarAsync(token));
-            if (!string.IsNullOrWhiteSpace(raw)) {
-                try {
-                    var cooldown = JsonSerializer.Deserialize<Dictionary<string, long>>(raw);
-                    if (cooldown is not null) {
-                        foreach (var (entryKey, unixSeconds) in cooldown) {
-                            int sep = entryKey.IndexOf(':');
-                            string idPart = sep > 0 ? entryKey[..sep] : entryKey;
-                            if (!long.TryParse(idPart, out long movieId) || movieId <= 0) continue;
-                            string entryIso = DateTimeOffset.FromUnixTimeSeconds(unixSeconds).ToString("O");
-                            if (map.TryGetValue(movieId, out var st) && !string.IsNullOrWhiteSpace(st.ResetAt)
-                                && string.CompareOrdinal(entryIso, st.ResetAt) <= 0)
-                                continue;
-                            suppressed.Add(movieId);
-                        }
-                    }
-                } catch (JsonException) { }
+    /// <summary>
+    /// Single-source count of active standard (non-public, non-cinema) movies that currently have
+    /// unresolved issues under <paramref name="enabledFields"/>, are not manually ignored, and meet
+    /// the automatic repeated-no-result threshold. Shared across Dashboard quick-read, Dashboard counts
+    /// refresh, and MetadataHealthReader so all views display identical numbers.
+    /// </summary>
+    public static async Task<long> CountActiveAutoSuppressedMoviesAsync(
+        SqliteConnection connection,
+        IReadOnlyList<string> enabledFields,
+        CancellationToken token = default)
+    {
+        HashSet<long> autoSuppressed = await ReadAutoSuppressedMovieIdsAsync(connection, token);
+        bool subtitleEnabled = IsSubtitleCheckEnabled(enabledFields);
+        HashSet<long> autoSuppressedSubtitles = subtitleEnabled
+            ? await ReadAutoSuppressedSubtitleMovieIdsAsync(connection, token)
+            : [];
+        if (autoSuppressed.Count == 0 && autoSuppressedSubtitles.Count == 0)
+            return 0;
+
+        bool hasFolderColumn = await SqlitePriority.ColumnExistsAsync(connection, "Libraries", "IsFolder", token);
+        bool hasIsPublicSpace = await SqlitePriority.ColumnExistsAsync(connection, "Libraries", "IsPublicSpace", token);
+        bool hasIsTmdbMovie = await SqlitePriority.ColumnExistsAsync(connection, "Libraries", "IsTmdbMovie", token);
+        bool hasNfoDocuments = await SqlitePriority.TableExistsAsync(connection, "NfoDocuments", token);
+        bool hasDirectors = await SqlitePriority.TableExistsAsync(connection, "Directors", token)
+            && await SqlitePriority.TableExistsAsync(connection, "MovieDirectors", token);
+
+        string standard = MetadataHealthDefinition.StandardMovie("m", hasFolderColumn);
+        string notPublicOrCinema = MetadataHealthDefinition.NotPublicOrCinemaMovie("m", hasIsPublicSpace, hasIsTmdbMovie);
+        var activeQualified = new HashSet<long>();
+
+        if (autoSuppressed.Count > 0) {
+            HashSet<long> manualIgnored = await ReadManualIgnoredMovieIdsAsync(connection, token);
+            long[] candidateIds = autoSuppressed.Where(id => !manualIgnored.Contains(id)).ToArray();
+            if (candidateIds.Length > 0) {
+                string completeCondition = MetadataHealthDefinition.Complete("m", enabledFields, hasNfoDocuments, hasDirectors);
+                await using SqliteCommand cmd = connection.CreateCommand();
+                cmd.CommandText = $"""
+                    SELECT m.Id
+                      FROM Movies m
+                     WHERE m.Id IN (SELECT value FROM json_each($ids))
+                       AND {standard}
+                       AND {notPublicOrCinema}
+                       AND NOT ({completeCondition})
+                    """;
+                cmd.Parameters.AddWithValueSafe("$ids", JsonSerializer.Serialize(candidateIds));
+                await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(token);
+                while (await reader.ReadAsync(token)) activeQualified.Add(reader.GetInt64(0));
             }
         }
-        return suppressed;
+
+        if (autoSuppressedSubtitles.Count > 0) {
+            HashSet<long> manualIgnoredSub = await ReadManualIgnoredSubtitleMovieIdsAsync(connection, token);
+            HashSet<long> hardcodedSub = await ReadHardcodedSubtitleMovieIdsAsync(connection, token);
+            long[] subCandidateIds = autoSuppressedSubtitles
+                .Where(id => !manualIgnoredSub.Contains(id) && !hardcodedSub.Contains(id) && !activeQualified.Contains(id))
+                .ToArray();
+            if (subCandidateIds.Length > 0) {
+                await using SqliteCommand cmd = connection.CreateCommand();
+                cmd.CommandText = $"""
+                    SELECT m.Id
+                      FROM Movies m
+                     WHERE m.Id IN (SELECT value FROM json_each($ids))
+                       AND {standard}
+                       AND {notPublicOrCinema}
+                    """;
+                cmd.Parameters.AddWithValueSafe("$ids", JsonSerializer.Serialize(subCandidateIds));
+                await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(token);
+                while (await reader.ReadAsync(token)) activeQualified.Add(reader.GetInt64(0));
+            }
+        }
+
+        return activeQualified.Count;
     }
 
     public static async Task<HashSet<long>> ReadManualIgnoredSubtitleMovieIdsAsync(SqliteConnection connection, CancellationToken token = default, SqliteTransaction? transaction = null) =>
@@ -546,39 +574,20 @@ public static class MetadataHealthRules
                 }
             }
             if (!removedAny) return;
-            await using SqliteCommand writeCmd = connection.CreateCommand();
-            writeCmd.Transaction = tx;
-            writeCmd.CommandText = """
-                INSERT INTO AppSettings(Key,ValueJson,ValueType,UpdatedAt)
-                VALUES($key,$json,'json',$at)
-                ON CONFLICT(Key) DO UPDATE SET ValueJson=excluded.ValueJson, UpdatedAt=excluded.UpdatedAt
-                """;
-            writeCmd.Parameters.AddWithValueSafe("$key", SubtitleNoResultCooldownSettingKey);
-            writeCmd.Parameters.AddWithValueSafe("$json", JsonSerializer.Serialize(cooldown));
-            writeCmd.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
-            await writeCmd.ExecuteNonQueryAsync(token);
+            await SqliteQueryHelpers.WriteSettingAsync(
+                connection, tx, SubtitleNoResultCooldownSettingKey, JsonSerializer.Serialize(cooldown), "json", token: token);
         } catch (JsonException) { }
     }
 
-    private static async Task WriteNoResultAttemptMapAsync(SqliteConnection connection, SqliteTransaction tx,
-        Dictionary<long, MetadataHealthNoResultState> map, CancellationToken token)
-    {
-        var serialized = map.ToDictionary(kv => kv.Key.ToString(), kv => kv.Value);
-        await using SqliteCommand cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
-            INSERT INTO AppSettings(Key,ValueJson,ValueType,UpdatedAt)
-            VALUES($key,$json,'json',$at)
-            ON CONFLICT(Key) DO UPDATE SET
-                ValueJson=excluded.ValueJson,
-                ValueType=excluded.ValueType,
-                UpdatedAt=excluded.UpdatedAt
-            """;
-        cmd.Parameters.AddWithValueSafe("$key", NoResultAttemptsSettingKey);
-        cmd.Parameters.AddWithValueSafe("$json", JsonSerializer.Serialize(serialized));
-        cmd.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
-        await cmd.ExecuteNonQueryAsync(token);
-    }
+    private static Task WriteNoResultAttemptMapAsync(SqliteConnection connection, SqliteTransaction tx,
+        Dictionary<long, MetadataHealthNoResultState> map, CancellationToken token) =>
+        SqliteQueryHelpers.WriteSettingAsync(
+            connection,
+            tx,
+            NoResultAttemptsSettingKey,
+            JsonSerializer.Serialize(map.ToDictionary(kv => kv.Key.ToString(), kv => kv.Value)),
+            "json",
+            token: token);
 
     public static string IgnoredMovieIdsSqlCondition(string movieAlias, IReadOnlyCollection<long> ignoredIds) =>
         ignoredIds.Count == 0 ? "0=1" : $"{movieAlias}.Id IN ({string.Join(',', ignoredIds)})";
@@ -586,35 +595,12 @@ public static class MetadataHealthRules
     public static async Task WriteEnabledFieldsAsync(SqliteConnection connection, SqliteTransaction? transaction,
         IReadOnlyList<string> enabledFields, CancellationToken token = default)
     {
+        string at = DateTimeOffset.UtcNow.ToString("O");
         IReadOnlyList<string> normalized = NormalizeEnabledFields(enabledFields);
-        await using SqliteCommand command = connection.CreateCommand();
-        command.Transaction = transaction;
-        command.CommandText = """
-            INSERT INTO AppSettings(Key,ValueJson,ValueType,UpdatedAt)
-            VALUES($key,$json,'json',$at)
-            ON CONFLICT(Key) DO UPDATE SET
-                ValueJson=excluded.ValueJson,
-                ValueType=excluded.ValueType,
-                UpdatedAt=excluded.UpdatedAt
-            """;
-        command.Parameters.AddWithValueSafe("$key", EnabledFieldsSettingKey);
-        command.Parameters.AddWithValueSafe("$json", JsonSerializer.Serialize(normalized));
-        command.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
-        await command.ExecuteNonQueryAsync(token);
-
-        await using SqliteCommand cfgCmd = connection.CreateCommand();
-        cfgCmd.Transaction = transaction;
-        cfgCmd.CommandText = """
-            INSERT INTO AppSettings(Key,ValueJson,ValueType,UpdatedAt)
-            VALUES($key,'true','boolean',$at)
-            ON CONFLICT(Key) DO UPDATE SET
-                ValueJson=excluded.ValueJson,
-                ValueType=excluded.ValueType,
-                UpdatedAt=excluded.UpdatedAt
-            """;
-        cfgCmd.Parameters.AddWithValueSafe("$key", SubtitleRuleConfiguredSettingKey);
-        cfgCmd.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
-        await cfgCmd.ExecuteNonQueryAsync(token);
+        await SqliteQueryHelpers.WriteSettingAsync(
+            connection, transaction, EnabledFieldsSettingKey, JsonSerializer.Serialize(normalized), "json", at, token);
+        await SqliteQueryHelpers.WriteSettingAsync(
+            connection, transaction, SubtitleRuleConfiguredSettingKey, "true", "boolean", at, token);
     }
 
     public static async Task<MetadataHealthIgnoreResult> UpdateIgnoredMovieIdsAsync(
@@ -677,20 +663,8 @@ public static class MetadataHealthRules
 
         long[] sorted = current.OrderBy(id => id).ToArray();
         if (manualChanged) {
-            await using SqliteCommand writeCmd = connection.CreateCommand();
-            writeCmd.Transaction = transaction;
-            writeCmd.CommandText = """
-                INSERT INTO AppSettings(Key,ValueJson,ValueType,UpdatedAt)
-                VALUES($key,$json,'json',$at)
-                ON CONFLICT(Key) DO UPDATE SET
-                    ValueJson=excluded.ValueJson,
-                    ValueType=excluded.ValueType,
-                    UpdatedAt=excluded.UpdatedAt
-                """;
-            writeCmd.Parameters.AddWithValueSafe("$key", IgnoredMovieIdsSettingKey);
-            writeCmd.Parameters.AddWithValueSafe("$json", JsonSerializer.Serialize(sorted));
-            writeCmd.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
-            await writeCmd.ExecuteNonQueryAsync(token);
+            await SqliteQueryHelpers.WriteSettingAsync(
+                connection, transaction, IgnoredMovieIdsSettingKey, JsonSerializer.Serialize(sorted), "json", token: token);
         }
 
         if (changedCount > 0) await transaction.CommitAsync(token);
@@ -769,20 +743,8 @@ public static class MetadataHealthRules
 
         long[] sorted = current.OrderBy(id => id).ToArray();
         if (manualChanged) {
-            await using SqliteCommand writeCmd = connection.CreateCommand();
-            writeCmd.Transaction = transaction;
-            writeCmd.CommandText = """
-                INSERT INTO AppSettings(Key,ValueJson,ValueType,UpdatedAt)
-                VALUES($key,$json,'json',$at)
-                ON CONFLICT(Key) DO UPDATE SET
-                    ValueJson=excluded.ValueJson,
-                    ValueType=excluded.ValueType,
-                    UpdatedAt=excluded.UpdatedAt
-                """;
-            writeCmd.Parameters.AddWithValueSafe("$key", SubtitleIgnoredMovieIdsSettingKey);
-            writeCmd.Parameters.AddWithValueSafe("$json", JsonSerializer.Serialize(sorted));
-            writeCmd.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
-            await writeCmd.ExecuteNonQueryAsync(token);
+            await SqliteQueryHelpers.WriteSettingAsync(
+                connection, transaction, SubtitleIgnoredMovieIdsSettingKey, JsonSerializer.Serialize(sorted), "json", token: token);
         }
 
         if (changedCount > 0) await transaction.CommitAsync(token);
@@ -816,6 +778,13 @@ public static class MetadataHealthRules
         HashSet<long> current = await ReadHardcodedSubtitleMovieIdsAsync(connection, token, transaction);
         long changedCount = 0;
         var newlyMarked = new List<long>();
+        var unmarkedIds = new List<long>();
+        long? touchedSubtitleTagId = null;
+        bool hasTagsAndLinks = await SqlitePriority.TableExistsAsync(connection, "Tags", token, transaction)
+            && await SqlitePriority.TableExistsAsync(connection, "MovieTags", token, transaction);
+        bool hasExclusions = await SqlitePriority.TableExistsAsync(connection, "MovieTagExclusions", token, transaction);
+        bool hasTagSortCache = await SqlitePriority.TableExistsAsync(connection, "TagSortCache", token, transaction);
+
         if (hardcoded) {
             var validIds = new HashSet<long>();
             await using (SqliteCommand checkCmd = connection.CreateCommand()) {
@@ -832,8 +801,7 @@ public static class MetadataHealthRules
                 }
             }
             // Attach existing "字幕" tag so badges/filters/browser extension immediately reflect HasSubtitle=true.
-            if (validIds.Count > 0 && await SqlitePriority.TableExistsAsync(connection, "Tags", token, transaction)
-                && await SqlitePriority.TableExistsAsync(connection, "MovieTags", token, transaction)) {
+            if (validIds.Count > 0 && hasTagsAndLinks) {
                 string now = DateTimeOffset.UtcNow.ToString("O");
                 string tagName = FilenameSuffixTagService.SubtitleTag;
                 string normalizedTag = tagName.Trim().ToLowerInvariant();
@@ -872,6 +840,7 @@ public static class MetadataHealthRules
                     if (inserted is not null && inserted != DBNull.Value) tagId = Convert.ToInt64(inserted);
                 }
                 if (tagId.HasValue) {
+                    touchedSubtitleTagId = tagId.Value;
                     foreach (long id in validIds) {
                         await using SqliteCommand linkCmd = connection.CreateCommand();
                         linkCmd.Transaction = transaction;
@@ -880,6 +849,14 @@ public static class MetadataHealthRules
                         linkCmd.Parameters.AddWithValueSafe("$t", tagId.Value);
                         linkCmd.Parameters.AddWithValueSafe("$now", now);
                         await linkCmd.ExecuteNonQueryAsync(token);
+                        if (hasExclusions) {
+                            await using SqliteCommand clrExcl = connection.CreateCommand();
+                            clrExcl.Transaction = transaction;
+                            clrExcl.CommandText = "DELETE FROM MovieTagExclusions WHERE MovieId=$m AND TagId=$t";
+                            clrExcl.Parameters.AddWithValueSafe("$m", id);
+                            clrExcl.Parameters.AddWithValueSafe("$t", tagId.Value);
+                            await clrExcl.ExecuteNonQueryAsync(token);
+                        }
                     }
                 }
             }
@@ -887,26 +864,56 @@ public static class MetadataHealthRules
                 await RemoveSubtitleCooldownEntriesAsync(connection, transaction, newlyMarked, token);
         } else {
             foreach (long id in targetIds) {
-                if (current.Remove(id)) changedCount++;
+                if (current.Remove(id)) {
+                    changedCount++;
+                    unmarkedIds.Add(id);
+                }
+            }
+            // When cancelling "自带字幕", also remove the auto-attached exact "字幕" tag if the movie has
+            // no real file-level, sidecar, managed, or cloud subtitle so badges and SubtitleCat sync heal immediately.
+            if (unmarkedIds.Count > 0 && hasTagsAndLinks) {
+                long? subTagId = null;
+                await using (SqliteCommand findTag = connection.CreateCommand()) {
+                    findTag.Transaction = transaction;
+                    findTag.CommandText = "SELECT Id FROM Tags WHERE Name=$name LIMIT 1";
+                    findTag.Parameters.AddWithValueSafe("$name", FilenameSuffixTagService.SubtitleTag);
+                    object? found = await findTag.ExecuteScalarAsync(token);
+                    if (found is not null && found != DBNull.Value) subTagId = Convert.ToInt64(found);
+                }
+                if (subTagId.HasValue) {
+                    foreach (long id in unmarkedIds) {
+                        bool hasRealSub = await FilenameSuffixTagService.MovieHasRealFileOrExternalSubtitleAsync(
+                            connection, transaction, id, token);
+                        if (!hasRealSub) {
+                            await using SqliteCommand delCmd = connection.CreateCommand();
+                            delCmd.Transaction = transaction;
+                            delCmd.CommandText = "DELETE FROM MovieTags WHERE MovieId=$m AND TagId=$t";
+                            delCmd.Parameters.AddWithValueSafe("$m", id);
+                            delCmd.Parameters.AddWithValueSafe("$t", subTagId.Value);
+                            if (await delCmd.ExecuteNonQueryAsync(token) > 0)
+                                touchedSubtitleTagId = subTagId.Value;
+                        }
+                    }
+                }
             }
         }
 
         long[] sorted = current.OrderBy(id => id).ToArray();
         if (changedCount > 0) {
-            await using SqliteCommand writeCmd = connection.CreateCommand();
-            writeCmd.Transaction = transaction;
-            writeCmd.CommandText = """
-                INSERT INTO AppSettings(Key,ValueJson,ValueType,UpdatedAt)
-                VALUES($key,$json,'json',$at)
-                ON CONFLICT(Key) DO UPDATE SET
-                    ValueJson=excluded.ValueJson,
-                    ValueType=excluded.ValueType,
-                    UpdatedAt=excluded.UpdatedAt
-                """;
-            writeCmd.Parameters.AddWithValueSafe("$key", HardcodedSubtitleMovieIdsSettingKey);
-            writeCmd.Parameters.AddWithValueSafe("$json", JsonSerializer.Serialize(sorted));
-            writeCmd.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
-            await writeCmd.ExecuteNonQueryAsync(token);
+            await SqliteQueryHelpers.WriteSettingAsync(
+                connection, transaction, HardcodedSubtitleMovieIdsSettingKey, JsonSerializer.Serialize(sorted), "json", token: token);
+
+            if (touchedSubtitleTagId.HasValue && hasTagSortCache) {
+                await using SqliteCommand cacheCmd = connection.CreateCommand();
+                cacheCmd.Transaction = transaction;
+                cacheCmd.CommandText = "DELETE FROM TagSortCache WHERE TagId=$t";
+                cacheCmd.Parameters.AddWithValueSafe("$t", touchedSubtitleTagId.Value);
+                await cacheCmd.ExecuteNonQueryAsync(token);
+            }
+
+            foreach (long id in hardcoded ? newlyMarked : unmarkedIds)
+                await FilenameSuffixTagService.ReconcileMovieEditionsAndPrimaryAsync(connection, transaction, id, token);
+
             await transaction.CommitAsync(token);
         } else {
             await transaction.RollbackAsync(token);

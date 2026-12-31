@@ -459,7 +459,6 @@ public sealed class MediaStorageRootMigrationTaskService(
             // Step 4: Post-commit cache invalidation, legacy dir cleanup & fnOS reconcile.
             pathResolver?.InvalidateSettingsCache();
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
             healthService?.Invalidate();
             dashboards?.Invalidate();
             subtitleSync?.InvalidateCache();

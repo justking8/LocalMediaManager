@@ -37,10 +37,12 @@ public static class LibraryCacheVersion
             MetadataVersionsByDatabase.AddOrUpdate(key, 1, static (_, current) => current + 1);
             UserStateOnlyDashboardRevisions.TryRemove(key, out _);
             UserStateOnlyHealthStamps.TryRemove(key, out _);
+            SmartOrganizationReader.Invalidate(key);
         } else {
             Interlocked.Increment(ref globalMetadataVersion);
             UserStateOnlyDashboardRevisions.Clear();
             UserStateOnlyHealthStamps.Clear();
+            SmartOrganizationReader.InvalidateAll();
         }
     }
 

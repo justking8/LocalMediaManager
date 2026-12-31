@@ -339,11 +339,7 @@ internal static class SettingsReader
 
     private static async Task<SqliteConnection> OpenReadOnlyAsync(string databasePath)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder {
-            DataSource = databasePath,
-            Mode = SqliteOpenMode.ReadOnly,
-            Cache = SqliteCacheMode.Private,
-        }.ToString());
+        var connection = new SqliteConnection(SqliteQueryHelpers.BuildConnectionString(databasePath, SqliteOpenMode.ReadOnly));
         await connection.OpenAsync();
         return connection;
     }

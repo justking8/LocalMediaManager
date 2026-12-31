@@ -432,11 +432,13 @@ public sealed class LocalSidecarImportService(
             try {
                 using JsonDocument doc = JsonDocument.Parse(resultJson);
                 JsonElement root = doc.RootElement;
-                if (root.TryGetProperty("importedCount", out JsonElement imp)) imported = imp.GetInt32();
-                if (root.TryGetProperty("skippedCount", out JsonElement skp)) skipped = skp.GetInt32();
-                if (root.TryGetProperty("failedCount", out JsonElement fld)) failed = fld.GetInt32();
-                if (root.TryGetProperty("warnings", out JsonElement warn) && warn.ValueKind == JsonValueKind.Array)
-                    warnings = warn.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString()!).ToArray();
+                if (root.ValueKind == JsonValueKind.Object) {
+                    if (root.TryGetProperty("importedCount", out JsonElement imp) && imp.ValueKind == JsonValueKind.Number && imp.TryGetInt32(out int iv)) imported = iv;
+                    if (root.TryGetProperty("skippedCount", out JsonElement skp) && skp.ValueKind == JsonValueKind.Number && skp.TryGetInt32(out int sv)) skipped = sv;
+                    if (root.TryGetProperty("failedCount", out JsonElement fld) && fld.ValueKind == JsonValueKind.Number && fld.TryGetInt32(out int fv)) failed = fv;
+                    if (root.TryGetProperty("warnings", out JsonElement warn) && warn.ValueKind == JsonValueKind.Array)
+                        warnings = warn.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString()!).ToArray();
+                }
             } catch { }
         }
         return new(
@@ -618,9 +620,8 @@ public sealed class LocalSidecarImportService(
         }
 
         NfoData? nfo = item.NfoData;
-        // 方案 A：Emby/MDCX NFO 仅含 <tag> 而无 <genre> 时，自动将 <tag> 写入「来源标签」以防误判缺项，且不重复塞入「我的标签」。
-        bool tagsFallbackToGenres = nfo is not null && nfo.Genres.Count == 0 && nfo.Tags.Count > 0;
-        IReadOnlyList<string> importedGenres = tagsFallbackToGenres ? nfo!.Tags : (nfo?.Genres ?? []);
+        // 统一复用 NfoService.ResolveIncomingTagsAndGenres（方案 A）：Emby/MDCX NFO 仅含 <tag> 而无 <genre> 时，归入「来源标签」且不重复塞入「我的标签」。
+        (_, IReadOnlyList<string> importedGenres, bool tagsFallbackToGenres) = NfoService.ResolveIncomingTagsAndGenres(nfo);
         string code = !string.IsNullOrWhiteSpace(item.Movie.Code)
             ? item.Movie.Code
             : (!string.IsNullOrWhiteSpace(nfo?.Code) ? nfo.Code : MetadataNamingPolicy.NormalizeMovieNumber(item.Movie.Code, item.Movie.Id));
@@ -842,6 +843,14 @@ public sealed class LocalSidecarImportService(
                 UpdatedAt=excluded.UpdatedAt
             """, token, ("$movie", movieId), ("$path", managedNfoPath), ("$hash", hash), ("$at", at));
 
+        await ExecuteAsync(connection, transaction, """
+            DELETE FROM NfoDocuments
+             WHERE MovieId=$movie
+               AND COALESCE(Ownership,'User')='LMM'
+               AND COALESCE(IsLocked,0)=0
+               AND lower(FilePath)<>lower($path)
+            """, token, ("$movie", movieId), ("$path", managedNfoPath));
+
         if (!skipTagsImport && nfoData.Tags.Count > 0) {
             HashSet<long> excludedTagIds = await MovieManualEditLocks.ReadExcludedTagIdsAsync(connection, transaction, movieId, token);
             TagGovernanceRules tagRules = await TagGovernanceStore.ReadRulesAsync(connection, transaction, token);
@@ -915,7 +924,7 @@ public sealed class LocalSidecarImportService(
                         if (name is "extrafanart" or "extrapic" or "previews" or "preview") {
                             foreach (string img in Directory.EnumerateFiles(sub, "*", SearchOption.TopDirectoryOnly)
                                 .Where(f => ImageExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()))
-                                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+                                .OrderBy(f => f, LocalMediaManager.Migration.NaturalFileNameComparer.FileNameInstance))
                                 extraFiles.Add(img);
                         }
                     }

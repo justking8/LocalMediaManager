@@ -169,12 +169,7 @@ public sealed class PlaybackSettingsService(string databasePath, string legacyCo
         string? resolved = null;
         try
         {
-            await using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
-            {
-                DataSource = legacyConfigDatabasePath,
-                Mode = SqliteOpenMode.ReadOnly,
-                Cache = SqliteCacheMode.Private,
-            }.ToString());
+            await using var connection = new SqliteConnection(SqliteQueryHelpers.BuildConnectionString(legacyConfigDatabasePath, SqliteOpenMode.ReadOnly));
             await connection.OpenAsync(cancellationToken);
             await SqlitePriority.ConfigureForegroundConnectionAsync(connection, SqliteOpenMode.ReadOnly, cancellationToken);
             await using SqliteCommand command = connection.CreateCommand();
@@ -201,12 +196,7 @@ public sealed class PlaybackSettingsService(string databasePath, string legacyCo
 
     private async Task<SqliteConnection> OpenAsync(SqliteOpenMode mode, CancellationToken token)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
-        {
-            DataSource = databasePath,
-            Mode = mode,
-            Cache = SqliteCacheMode.Private,
-        }.ToString());
+        var connection = new SqliteConnection(SqliteQueryHelpers.BuildConnectionString(databasePath, mode));
         await connection.OpenAsync(token);
         await SqlitePriority.ConfigureForegroundConnectionAsync(connection, mode, token);
         return connection;

@@ -584,7 +584,7 @@ public sealed class ActorProfileProviderService(string databasePath, MetadataPro
 
     private async Task<SqliteConnection> OpenReadOnlyAsync(CancellationToken cancellationToken)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = SqliteOpenMode.ReadOnly, Cache = SqliteCacheMode.Private }.ToString());
+        var connection = SqliteQueryHelpers.CreateConnection(databasePath, SqliteOpenMode.ReadOnly);
         await connection.OpenAsync(cancellationToken);
         await SqlitePriority.ConfigureConnectionAsync(connection, SqliteOpenMode.ReadOnly, cancellationToken);
         return connection;
@@ -712,7 +712,7 @@ public sealed class ActorProfileProviderService(string databasePath, MetadataPro
         """;
     }
 
-    private static async Task<string> BuildNonStandardCustomExclusionClauseAsync(SqliteConnection connection, CancellationToken cancellationToken)
+    internal static async Task<string> BuildNonStandardCustomExclusionClauseAsync(SqliteConnection connection, CancellationToken cancellationToken)
     {
         bool hasSource = await SqlitePriority.ColumnExistsAsync(connection, "Actors", "Source", cancellationToken);
         bool hasCategory = await SqlitePriority.ColumnExistsAsync(connection, "Actors", "CategoryId", cancellationToken);
@@ -732,17 +732,8 @@ public sealed class ActorProfileProviderService(string databasePath, MetadataPro
             _ => "0=1",
         };
         bool hasIsPublicSpace = await SqlitePriority.ColumnExistsAsync(connection, "Libraries", "IsPublicSpace", cancellationToken);
-        string cinemaAndPublicExclusion = hasSource
-            ? " AND LOWER(COALESCE(a.Source,'')) NOT IN ('douban','itunes','tmdb')"
-            : "";
-        if (hasIsPublicSpace) {
-            cinemaAndPublicExclusion += """
-                AND NOT (
-                    EXISTS(SELECT 1 FROM MovieActors ma JOIN MediaFiles mf ON mf.MovieId=ma.MovieId JOIN Libraries l ON l.Id=mf.LibraryId WHERE ma.ActorId=a.Id AND mf.MediaType='Video' AND COALESCE(l.IsPublicSpace,0)=1)
-                    AND NOT EXISTS(SELECT 1 FROM MovieActors ma JOIN MediaFiles mf ON mf.MovieId=ma.MovieId LEFT JOIN Libraries l ON l.Id=mf.LibraryId WHERE ma.ActorId=a.Id AND mf.MediaType='Video' AND COALESCE(l.IsPublicSpace,0)=0)
-                )
-                """;
-        }
+        bool hasIsTmdbMovie = await SqlitePriority.ColumnExistsAsync(connection, "Libraries", "IsTmdbMovie", cancellationToken);
+        string cinemaAndPublicExclusion = ActorCatalogService.BuildExcludeCinemaAndPublicActorsSql(hasSource, hasIsPublicSpace, hasIsTmdbMovie);
         // Skip custom creators who ONLY appear in non-standard (Local/Folder) libraries (e.g. OnlyFans/网红/博主),
         // and skip cinema/public-space actors (Douban/iTunes/TMDB or public-only libraries).
         return $"""
@@ -1635,7 +1626,9 @@ public sealed class MetaTubeActorProfileProvider(IHttpClientFactory? clients = n
 public sealed class ActorProfileCompleteTaskService(
     string databasePath,
     ActorProfileProviderService profiles,
-    TaskLogService logs) : BackgroundService
+    TaskLogService logs,
+    MetadataHealthAnalysisService? healthService = null,
+    DashboardSnapshotService? dashboards = null) : BackgroundService
 {
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, CancellationTokenSource> cancellations = new();
     internal bool IsExecuting(long id) => cancellations.ContainsKey(id);
@@ -1659,7 +1652,7 @@ public sealed class ActorProfileCompleteTaskService(
         string payload = JsonSerializer.Serialize(normalized);
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite, cancellationToken);
         await using SqliteCommand existing = connection.CreateCommand();
-        existing.CommandText = "SELECT Id,Status,TotalItems,PayloadJson FROM Tasks WHERE TaskType='ActorProfileComplete' AND Status NOT IN ('Completed','CompletedWithErrors','Failed','Cancelled') ORDER BY Id DESC";
+        existing.CommandText = $"SELECT Id,Status,TotalItems,PayloadJson FROM Tasks WHERE TaskType='ActorProfileComplete' AND Status NOT IN {TaskLifecycleCatalog.TerminalStatusesSql} ORDER BY Id DESC";
         await using (SqliteDataReader reader = await existing.ExecuteReaderAsync(cancellationToken)) {
             while (await reader.ReadAsync(cancellationToken)) {
                 long existingId = reader.GetInt64(0);
@@ -1789,12 +1782,17 @@ public sealed class ActorProfileCompleteTaskService(
         string summary = $"已检查 {result.Checked} 个演员，更新资料 {result.UpdatedProfiles} 个，补头像 {result.DownloadedAvatars} 张，无新资料 {result.Skipped} 个。";
         string status = result.Warnings.Count > 0 ? "CompletedWithErrors" : "Completed";
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite, token);
-        await ExecuteAsync(connection, """
+        await ExecuteAsync(connection, $"""
             UPDATE Tasks SET Status=$status,Stage='Completed',Progress=100,CompletedItems=$completed,ResultJson=$result,
                 ResultSummary=$summary,ErrorMessage=NULL,CompletedAt=$at,UpdatedAt=$at
-             WHERE Id=$id AND Status IN ('Preparing','Running')
+             WHERE Id=$id AND Status IN {TaskLifecycleCatalog.RunningStatusesSql}
             """, ("$status", status), ("$completed", completed), ("$result", JsonSerializer.Serialize(result)), ("$summary", summary), ("$at", Now()), ("$id", id));
         await logs.WriteAsync(id, "Info", summary, token);
+        if (result.UpdatedProfiles > 0 || result.DownloadedAvatars > 0) {
+            SmartOrganizationReader.Invalidate(databasePath);
+            healthService?.Invalidate();
+            dashboards?.Invalidate();
+        }
         foreach (string warning in result.Warnings) {
             if (emittedWarnings.TryAdd(warning, 0))
                 await logs.WriteAsync(id, "Warning", warning, token);
@@ -1804,9 +1802,9 @@ public sealed class ActorProfileCompleteTaskService(
     private async Task<long?> ClaimAsync(CancellationToken token)
     {
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite, token);
-        long id = await ScalarLongAsync(connection, "SELECT COALESCE(MIN(Id),0) FROM Tasks WHERE TaskType='ActorProfileComplete' AND Status IN ('Pending','Retrying')", ("$none", 0));
+        long id = await ScalarLongAsync(connection, $"SELECT COALESCE(MIN(Id),0) FROM Tasks WHERE TaskType='ActorProfileComplete' AND Status IN {TaskLifecycleCatalog.QueuedStatusesSql}", ("$none", 0));
         if (id == 0) return null;
-        await ExecuteAsync(connection, "UPDATE Tasks SET Status='Preparing',Stage='Preparing',StartedAt=COALESCE(StartedAt,$at),UpdatedAt=$at WHERE Id=$id AND Status IN ('Pending','Retrying')", ("$at", Now()), ("$id", id));
+        await ExecuteAsync(connection, $"UPDATE Tasks SET Status='Preparing',Stage='Preparing',StartedAt=COALESCE(StartedAt,$at),UpdatedAt=$at WHERE Id=$id AND Status IN {TaskLifecycleCatalog.QueuedStatusesSql}", ("$at", Now()), ("$id", id));
         return id;
     }
 
@@ -1821,14 +1819,14 @@ public sealed class ActorProfileCompleteTaskService(
     private async Task UpdateProgressAsync(long id, string stage, int total, int completed, double progress, string? provider, CancellationToken token)
     {
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite, token);
-        await ExecuteAsync(connection, "UPDATE Tasks SET Status='Running',Stage=$stage,Progress=$progress,TotalItems=$total,CompletedItems=$completed,Provider=$provider,UpdatedAt=$at WHERE Id=$id AND Status IN ('Preparing','Running')",
+        await ExecuteAsync(connection, $"UPDATE Tasks SET Status='Running',Stage=$stage,Progress=$progress,TotalItems=$total,CompletedItems=$completed,Provider=$provider,UpdatedAt=$at WHERE Id=$id AND Status IN {TaskLifecycleCatalog.RunningStatusesSql}",
             ("$stage", stage), ("$progress", progress), ("$total", total), ("$completed", completed), ("$provider", provider), ("$at", Now()), ("$id", id));
     }
 
     private async Task RecoverInterruptedAsync(CancellationToken token)
     {
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite, token);
-        await ExecuteAsync(connection, "UPDATE Tasks SET Status='Pending',Stage='Pending',ErrorMessage='上次运行异常中断，已恢复到队列。',UpdatedAt=$at WHERE TaskType='ActorProfileComplete' AND Status IN ('Preparing','Running')", ("$at", Now()));
+        await ExecuteAsync(connection, $"UPDATE Tasks SET Status='Pending',Stage='Pending',ErrorMessage='上次运行异常中断，已恢复到队列。',UpdatedAt=$at WHERE TaskType='ActorProfileComplete' AND Status IN {TaskLifecycleCatalog.RunningStatusesSql}", ("$at", Now()));
     }
     private async Task MarkCancelledAsync(long id)
     {

@@ -98,7 +98,7 @@ public sealed class SmartTaggingAndRecommendationsTests : IAsyncLifetime
         }
 
         FilenameSuffixBackfillResult first = await FilenameSuffixTagService.BackfillAllMoviesAsync(Database);
-        Assert.True(first.TagsAdded >= 4);
+        Assert.True(first.TagsAdded >= 3);
 
         await using (var verify = await OpenWriteAsync()) {
             // Movie 1: native uncensored -> 无码 only (no AI-破解, no 有码)
@@ -110,28 +110,29 @@ public sealed class SmartTaggingAndRecommendationsTests : IAsyncLifetime
             Assert.Equal(1, await ScalarLongAsync(verify, "SELECT COUNT(*) FROM MovieTags mt JOIN Tags t ON t.Id=mt.TagId WHERE mt.MovieId=2 AND t.Name='AI-破解'"));
             Assert.Equal(0, await ScalarLongAsync(verify, "SELECT COUNT(*) FROM MovieTags mt JOIN Tags t ON t.Id=mt.TagId WHERE mt.MovieId=2 AND t.Name='无码'"));
 
-            // Movie 3: standard scraped -> 有码 only; objective genre 白虎 & rating genre 五星 are NEVER auto-tagged.
+            // Movie 3 (ABP-103): high-confidence commercial censored prefix -> 有码; objective genre 白虎 & rating genre 五星 are NEVER auto-tagged.
             Assert.Equal(1, await ScalarLongAsync(verify, "SELECT COUNT(*) FROM MovieTags mt JOIN Tags t ON t.Id=mt.TagId WHERE mt.MovieId=3 AND t.Name='有码'"));
             Assert.Equal(0, await ScalarLongAsync(verify, "SELECT COUNT(*) FROM MovieTags mt JOIN Tags t ON t.Id=mt.TagId WHERE mt.MovieId=3 AND t.Name='白虎'"));
             Assert.Equal(0, await ScalarLongAsync(verify, "SELECT COUNT(*) FROM MovieTags mt JOIN Tags t ON t.Id=mt.TagId WHERE mt.MovieId=3 AND t.Name='五星'"));
 
-            // Movie 4: sidecar .srt -> 字幕
+            // Movie 4 (SUB-901): sidecar .srt -> 字幕 only; unknown prefix never guessed as 有码.
             Assert.Equal(1, await ScalarLongAsync(verify, "SELECT COUNT(*) FROM MovieTags mt JOIN Tags t ON t.Id=mt.TagId WHERE mt.MovieId=4 AND t.Name='字幕'"));
+            Assert.Equal(0, await ScalarLongAsync(verify, "SELECT COUNT(*) FROM MovieTags mt JOIN Tags t ON t.Id=mt.TagId WHERE mt.MovieId=4 AND t.Name='有码'"));
         }
 
-        long censoredTagId;
+        long uncensoredTagId;
         await using (var readId = await OpenWriteAsync()) {
-            censoredTagId = await ScalarLongAsync(readId, "SELECT Id FROM Tags WHERE Name='有码' AND Source='User' LIMIT 1");
+            uncensoredTagId = await ScalarLongAsync(readId, "SELECT Id FROM Tags WHERE Name='无码' AND Source='User' LIMIT 1");
         }
 
-        // User manually removes 有码 from Movie 3 -> exclusion recorded; backfill must NOT re-add it.
+        // User manually removes 无码 from Movie 1 -> exclusion recorded; backfill must NOT re-add it.
         var writer = new ProductWriter(Database);
-        await writer.UpdateMovieTagsAsync(3, new MovieTagsCommand(RemoveTagIds: [censoredTagId]));
+        await writer.UpdateMovieTagsAsync(1, new MovieTagsCommand(RemoveTagIds: [uncensoredTagId]));
         await FilenameSuffixTagService.BackfillAllMoviesAsync(Database);
 
         await using (var verifyExcl = await OpenWriteAsync()) {
-            Assert.Equal(0, await ScalarLongAsync(verifyExcl, $"SELECT COUNT(*) FROM MovieTags WHERE MovieId=3 AND TagId={censoredTagId}"));
-            Assert.Equal(1, await ScalarLongAsync(verifyExcl, $"SELECT COUNT(*) FROM MovieTagExclusions WHERE MovieId=3 AND TagId={censoredTagId}"));
+            Assert.Equal(0, await ScalarLongAsync(verifyExcl, $"SELECT COUNT(*) FROM MovieTags WHERE MovieId=1 AND TagId={uncensoredTagId}"));
+            Assert.Equal(1, await ScalarLongAsync(verifyExcl, $"SELECT COUNT(*) FROM MovieTagExclusions WHERE MovieId=1 AND TagId={uncensoredTagId}"));
         }
     }
 
@@ -159,7 +160,7 @@ public sealed class SmartTaggingAndRecommendationsTests : IAsyncLifetime
             Assert.Equal(10, await ScalarLongAsync(verify, "SELECT Id FROM MediaFiles WHERE MovieId=1 AND IsPrimary=1"));
             Assert.Equal("无码 · 字幕", await ScalarTextAsync(verify, "SELECT Edition FROM MediaFiles WHERE Id=12"));
             Assert.Equal("AI-破解", await ScalarTextAsync(verify, "SELECT Edition FROM MediaFiles WHERE Id=11"));
-            Assert.Equal("有码", await ScalarTextAsync(verify, "SELECT Edition FROM MediaFiles WHERE Id=10"));
+            Assert.Equal("有码", await ScalarTextAsync(verify, "SELECT COALESCE(Edition,'') FROM MediaFiles WHERE Id=10"));
             // Movie 1 must NOT get 有码 tag when 无码/AI-破解 exist.
             Assert.Equal(0, await ScalarLongAsync(verify, "SELECT COUNT(*) FROM MovieTags mt JOIN Tags t ON t.Id=mt.TagId WHERE mt.MovieId=1 AND t.Name='有码'"));
             // Movie 2 keeps Part 1 (20) as primary even though Part 2 (21) has a -C subtitle suffix.

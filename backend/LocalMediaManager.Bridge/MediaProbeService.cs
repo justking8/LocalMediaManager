@@ -7,6 +7,9 @@ namespace LocalMediaManager.Bridge;
 public sealed record MediaProbeResult(long MediaFileId, int DurationSeconds, int Width, int Height,
     string VideoCodec, string AudioCodec, string Message);
 
+public sealed record ObservedResolutionCommand(long? MediaFileId, int Width, int Height, double? DurationSeconds = null);
+public sealed record ObservedResolutionResult(bool Updated, long MediaFileId, int Width, int Height);
+
 public sealed class MediaProbeService(
     string databasePath,
     FfmpegLocator ffmpegLocator,
@@ -64,7 +67,83 @@ public sealed class MediaProbeService(
 
         MediaProbeResult parsed = ParseProbeJson(mediaFileId, await output);
         await SaveAsync(mediaFileId, parsed, token);
+        LibraryCacheVersion.BumpMetadata(databasePath);
         return parsed;
+    }
+
+    /// <summary>
+    /// Zero-extra-request resolution backfill reported by the built-in HTML5 player
+    /// when a native (non-transcoded) stream loads metadata. Only fills missing
+    /// dimensions so authoritative ffprobe readings are never overwritten.
+    /// </summary>
+    public async Task<ObservedResolutionResult> RecordObservedResolutionAsync(
+        long movieId,
+        ObservedResolutionCommand command,
+        CancellationToken token = default)
+    {
+        if (movieId <= 0 || command.Width is < 64 or > 16384 || command.Height is < 64 or > 16384)
+            return new(false, command.MediaFileId ?? 0, 0, 0);
+
+        long targetFileId = 0;
+        int updated = 0;
+        await SqliteBusyRetry.ExecuteAsync(async ct => {
+            await using SqliteConnection connection = await SqlitePriority.OpenAsync(databasePath, SqliteOpenMode.ReadWrite, ct);
+            if (command.MediaFileId is > 0) {
+                await using SqliteCommand check = connection.CreateCommand();
+                check.CommandText = "SELECT Id FROM MediaFiles WHERE Id=$fid AND MovieId=$mid AND MediaType='Video' LIMIT 1";
+                check.Parameters.AddWithValueSafe("$fid", command.MediaFileId.Value);
+                check.Parameters.AddWithValueSafe("$mid", movieId);
+                targetFileId = Convert.ToInt64(await check.ExecuteScalarAsync(ct) ?? 0L);
+            }
+            if (targetFileId <= 0) {
+                await using SqliteCommand primary = connection.CreateCommand();
+                primary.CommandText = """
+                    SELECT Id FROM MediaFiles
+                     WHERE MovieId=$mid AND MediaType='Video' AND COALESCE(ExistsState,'')<>'Missing'
+                     ORDER BY IsPrimary DESC, Id ASC LIMIT 1
+                    """;
+                primary.Parameters.AddWithValueSafe("$mid", movieId);
+                targetFileId = Convert.ToInt64(await primary.ExecuteScalarAsync(ct) ?? 0L);
+            }
+            if (targetFileId <= 0) return;
+
+            long dur = command.DurationSeconds is > 1d and < 86400d
+                ? Math.Max(1L, (long)Math.Round(command.DurationSeconds.Value))
+                : 0L;
+            string at = DateTimeOffset.UtcNow.ToString("O");
+            await using SqliteCommand update = connection.CreateCommand();
+            update.CommandText = """
+                UPDATE MediaFiles
+                   SET ResolutionWidth = CASE WHEN COALESCE(ResolutionWidth,0)<=0 THEN $w ELSE ResolutionWidth END,
+                       ResolutionHeight = CASE WHEN COALESCE(ResolutionHeight,0)<=0 THEN $h ELSE ResolutionHeight END,
+                       DurationSeconds = CASE WHEN COALESCE(DurationSeconds,0)<=0 AND $dur>0 THEN $dur ELSE DurationSeconds END,
+                       UpdatedAt = $at
+                 WHERE Id = $fid
+                   AND (COALESCE(ResolutionWidth,0)<=0 OR COALESCE(ResolutionHeight,0)<=0 OR (COALESCE(DurationSeconds,0)<=0 AND $dur>0))
+                """;
+            update.Parameters.AddWithValueSafe("$w", command.Width);
+            update.Parameters.AddWithValueSafe("$h", command.Height);
+            update.Parameters.AddWithValueSafe("$dur", dur);
+            update.Parameters.AddWithValueSafe("$at", at);
+            update.Parameters.AddWithValueSafe("$fid", targetFileId);
+            updated = await update.ExecuteNonQueryAsync(ct);
+
+            if (dur > 0) {
+                HashSet<string> locks = await MovieManualEditLocks.ReadLockedFieldsAsync(connection, null, movieId, ct);
+                if (!MovieManualEditLocks.IsLocked(locks, "DurationSeconds")) {
+                    await using SqliteCommand mCmd = connection.CreateCommand();
+                    mCmd.CommandText = "UPDATE Movies SET DurationSeconds=$dur, UpdatedAt=$at WHERE Id=$mid AND COALESCE(DurationSeconds,0)<=0";
+                    mCmd.Parameters.AddWithValueSafe("$dur", dur);
+                    mCmd.Parameters.AddWithValueSafe("$at", at);
+                    mCmd.Parameters.AddWithValueSafe("$mid", movieId);
+                    await mCmd.ExecuteNonQueryAsync(ct);
+                }
+            }
+        }, token, maxAttempts: 3);
+
+        if (updated > 0)
+            LibraryCacheVersion.BumpMetadata(databasePath);
+        return new(updated > 0, targetFileId, command.Width, command.Height);
     }
 
     internal static MediaProbeResult ParseProbeJson(long mediaFileId, string json)
@@ -72,19 +151,25 @@ public sealed class MediaProbeService(
         using JsonDocument document = JsonDocument.Parse(json);
         JsonElement root = document.RootElement;
         double duration = 0;
-        if (root.TryGetProperty("format", out JsonElement format)
+        if (root.ValueKind == JsonValueKind.Object
+            && root.TryGetProperty("format", out JsonElement format)
+            && format.ValueKind == JsonValueKind.Object
             && format.TryGetProperty("duration", out JsonElement durationElement)
+            && durationElement.ValueKind == JsonValueKind.String
             && double.TryParse(durationElement.GetString(), System.Globalization.CultureInfo.InvariantCulture, out double seconds))
             duration = seconds;
         int width = 0, height = 0;
         string videoCodec = "", audioCodec = "";
-        if (root.TryGetProperty("streams", out JsonElement streamsElement) && streamsElement.ValueKind == JsonValueKind.Array) {
+        if (root.ValueKind == JsonValueKind.Object
+            && root.TryGetProperty("streams", out JsonElement streamsElement)
+            && streamsElement.ValueKind == JsonValueKind.Array) {
             foreach (JsonElement stream in streamsElement.EnumerateArray()) {
-                string type = stream.TryGetProperty("codec_type", out JsonElement codecType) ? codecType.GetString() ?? "" : "";
-                string codec = stream.TryGetProperty("codec_name", out JsonElement codecName) ? codecName.GetString() ?? "" : "";
+                if (stream.ValueKind != JsonValueKind.Object) continue;
+                string type = stream.TryGetProperty("codec_type", out JsonElement codecType) && codecType.ValueKind == JsonValueKind.String ? codecType.GetString() ?? "" : "";
+                string codec = stream.TryGetProperty("codec_name", out JsonElement codecName) && codecName.ValueKind == JsonValueKind.String ? codecName.GetString() ?? "" : "";
                 if (type == "video" && width == 0) {
-                    width = stream.TryGetProperty("width", out JsonElement w) && w.TryGetInt32(out int widthValue) ? widthValue : 0;
-                    height = stream.TryGetProperty("height", out JsonElement h) && h.TryGetInt32(out int heightValue) ? heightValue : 0;
+                    width = stream.TryGetProperty("width", out JsonElement w) && w.ValueKind == JsonValueKind.Number && w.TryGetInt32(out int widthValue) ? widthValue : 0;
+                    height = stream.TryGetProperty("height", out JsonElement h) && h.ValueKind == JsonValueKind.Number && h.TryGetInt32(out int heightValue) ? heightValue : 0;
                     videoCodec = codec;
                 } else if (type == "audio" && audioCodec.Length == 0) {
                     audioCodec = codec;

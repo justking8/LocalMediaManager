@@ -368,6 +368,15 @@ public sealed class AccessLockService
         }
     }
 
+    public AccessLockResultDto LockAllDevices(HttpContext context)
+    {
+        lock (sync) {
+            ClearSessions();
+            ClearCookie(context);
+            return new(true, configCorrupted || config?.Enabled == true, "已锁定并注销全部已记住设备，所有设备需重新输入密码。");
+        }
+    }
+
     private void RecordVerificationFailure(bool persistAttempt = false)
     {
         failures++;

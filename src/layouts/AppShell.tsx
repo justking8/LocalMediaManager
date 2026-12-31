@@ -241,13 +241,14 @@ export default function AppShell(){
       return
     }
     let active=true
+    let lockPaused=false
     let timer:number|undefined
     let debounceTimer:number|undefined
     let controller:AbortController|undefined
     const isHidden=()=>document.visibilityState==='hidden'
     const isTaskMutationPath=(path:string)=>['/tasks','/sync','/scan','/generate','/organizer','/delete','/backfill','/orphan-resources','/metadata-completion','/metadata-repair','/sidecar-import','/duplicates'].some(fragment=>path.includes(fragment))
     const check=async()=>{
-      if(isHidden())return
+      if(isHidden()||lockPaused)return
       controller?.abort()
       const currentController=new AbortController()
       controller=currentController
@@ -258,17 +259,23 @@ export default function AppShell(){
         const count=Math.max(0,Number(page.total||0))
         setActiveTaskCount(current=>current===count?current:count)
         nextDelay=count>0?4000:15000
-      }catch{
+      }catch(reason){
         if(!active||currentController.signal.aborted)return
+        const message=reason instanceof Error?reason.message:''
+        if(message.includes('访问密码锁')||message.includes('请先解锁')||message.includes('401')){
+          lockPaused=true
+          return
+        }
         nextDelay=15000
       }finally{
-        if(active&&!isHidden()){
+        if(active&&!isHidden()&&!lockPaused){
           if(timer!==undefined)window.clearTimeout(timer)
           timer=window.setTimeout(()=>{void check()},nextDelay)
         }
       }
     }
     const scheduleImmediate=()=>{
+      if(lockPaused)return
       if(debounceTimer!==undefined)window.clearTimeout(debounceTimer)
       debounceTimer=window.setTimeout(()=>{
         debounceTimer=undefined
@@ -289,14 +296,25 @@ export default function AppShell(){
       const path=(event as CustomEvent<{path?:string}>).detail?.path??''
       if(path&&isTaskMutationPath(path))scheduleImmediate()
     }
+    const onAccessLockChanged=()=>{
+      lockPaused=false
+      controller?.abort()
+      if(timer!==undefined){window.clearTimeout(timer);timer=undefined}
+      if(debounceTimer!==undefined){window.clearTimeout(debounceTimer);debounceTimer=undefined}
+      if(document.visibilityState!=='hidden'){
+        timer=window.setTimeout(()=>void check(),2500)
+      }
+    }
     document.addEventListener('visibilitychange',onVisibility)
     window.addEventListener(LMM_DATA_CHANGED_EVENT,onDataChanged)
+    window.addEventListener('lmm:access-lock-changed',onAccessLockChanged)
     void check()
     return()=>{
       active=false
       controller?.abort()
       document.removeEventListener('visibilitychange',onVisibility)
       window.removeEventListener(LMM_DATA_CHANGED_EVENT,onDataChanged)
+      window.removeEventListener('lmm:access-lock-changed',onAccessLockChanged)
       if(debounceTimer!==undefined)window.clearTimeout(debounceTimer)
       if(timer!==undefined)window.clearTimeout(timer)
     }

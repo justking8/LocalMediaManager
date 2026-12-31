@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { readMovieDetailBundle } from './_helpers/readSplitSource.ts'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -131,7 +132,7 @@ test('Dev V6: Player single-click fix, unified left-time/right-marker hover card
   assert.match(cinema, /justifyContent:\s*'space-between'/)
   assert.doesNotMatch(cinema, /hoveredMediaMarker && typeof hoveredMediaMarker\.captureSeconds === 'number' && duration > 0 && \(\s*<Box/)
 
-  const detail = read('src/pages/MovieDetailPage.tsx')
+  const detail = readMovieDetailBundle()
   assert.match(detail, /shot-capture-time-auto/)
   assert.match(detail, /left:\s*6,\s*top:\s*hasTopLeftTag \? 28 : 6/)
 

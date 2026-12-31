@@ -153,12 +153,7 @@ public sealed class AutomationMaintenanceHandler
         {
             token.ThrowIfCancellationRequested();
             await SqlitePriority.WaitForBackgroundTurnAsync(token);
-            await using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
-            {
-                DataSource = databasePath,
-                Mode = SqliteOpenMode.ReadWrite,
-                Cache = SqliteCacheMode.Private,
-            }.ToString());
+            await using var connection = new SqliteConnection(SqliteQueryHelpers.BuildConnectionString(databasePath, SqliteOpenMode.ReadWrite));
             await connection.OpenAsync(token);
             await SqlitePriority.ConfigureConnectionAsync(connection, SqliteOpenMode.ReadWrite, token);
             await using var tx = (SqliteTransaction)await connection.BeginTransactionAsync(token);
@@ -292,12 +287,7 @@ public sealed class AutomationMaintenanceHandler
         try
         {
             await SqlitePriority.WaitForBackgroundTurnAsync(token);
-            await using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
-            {
-                DataSource = databasePath,
-                Mode = SqliteOpenMode.ReadWrite,
-                Cache = SqliteCacheMode.Private,
-            }.ToString());
+            await using var connection = new SqliteConnection(SqliteQueryHelpers.BuildConnectionString(databasePath, SqliteOpenMode.ReadWrite));
             await connection.OpenAsync(token);
             await SqlitePriority.ConfigureConnectionAsync(connection, SqliteOpenMode.ReadWrite, token);
             await using var prune = connection.CreateCommand();

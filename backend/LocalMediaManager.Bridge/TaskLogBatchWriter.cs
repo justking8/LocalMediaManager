@@ -260,7 +260,7 @@ internal sealed class TaskLogBatchWriter : IAsyncDisposable
             try
             {
                 long timerStart = Stopwatch.GetTimestamp();
-                await using SqliteConnection connection = new(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = SqliteOpenMode.ReadWrite, Cache = SqliteCacheMode.Private }.ToString());
+                await using SqliteConnection connection = new(SqliteQueryHelpers.BuildConnectionString(databasePath, SqliteOpenMode.ReadWrite));
                 await connection.OpenAsync().ConfigureAwait(false);
                 await SqlitePriority.ConfigureConnectionAsync(connection, SqliteOpenMode.ReadWrite).ConfigureAwait(false);
                 SqliteLockDiagnostics.AttachConnection(connection, "TaskLogBatchWriter", "write");

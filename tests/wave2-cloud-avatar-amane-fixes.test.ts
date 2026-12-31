@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { readSettingsBundle } from './_helpers/readSplitSource.ts'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -127,13 +128,13 @@ test('LibrariesPage moves force refresh onto remote_cloud cards and externalizes
 })
 
 test('SettingsPage exposes Amane 单次等待超时（秒） and 最大同步并发数 inputs (#10)', () => {
-  const source = read('src/pages/SettingsPage.tsx')
+  const source = readSettingsBundle()
   assert.match(source, /单次等待超时（秒）/)
   assert.match(source, /最大同步并发数/)
 })
 
 test('RuntimeLogsSection, AutomationSection, Amane defaults, WSL tip, and TasksPage wrapping match 3.6.x polish', () => {
-  const settings = read('src/pages/SettingsPage.tsx')
+  const settings = readSettingsBundle()
   // Amane desktop default URL and enabled-first status badge
   assert.doesNotMatch(settings, /http:\/\/amane:8000\//)
   assert.match(settings, /baseUrl: 'http:\/\/127\.0\.0\.1:18086\/'/)

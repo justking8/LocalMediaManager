@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { extractCodeFromHref, extractCodeFromText, isStrictUncensoredCode, normalizeCode } from '../src/shared/codeExtractor.ts'
 import { detectCookieSiteFromUrl, formatCookieHeader, isJavBusDomain, isLtxDomain, mergeJavBusMirrors } from '../src/shared/siteConfig.ts'
 import { decodePairCode, isApiOnlyServerUrl, normalizeConfig, normalizeServerUrl } from '../src/shared/storage.ts'
+import { buildExtensionReleaseUrl, compareDotVersions, isServerVersionNewer, LMM_RELEASES_URL } from '../src/shared/versionCompare.ts'
 import { buildOwnedEditionBadges, formatRatingBadgeText, resolveCardDisplayStatus } from '../src/content/siteTagEngine.ts'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -205,4 +206,18 @@ test('extension privacy hardening: neutral manifest/popup copy and zero contextM
 
   const sw = fs.readFileSync(path.join(extRoot, 'src', 'background', 'serviceWorker.ts'), 'utf8')
   assert.equal(sw.includes('contextMenus'), false, 'serviceWorker.ts must not register contextMenus')
+})
+
+test('versionCompare detects newer server version and builds release download URL', () => {
+  assert.equal(compareDotVersions('3.7.3', '3.7.4'), -1)
+  assert.equal(compareDotVersions('v3.7.4', '3.7.4'), 0)
+  assert.equal(compareDotVersions('3.7.5', '3.7.4'), 1)
+  assert.equal(isServerVersionNewer('3.7.3', '3.7.4'), true)
+  assert.equal(isServerVersionNewer('3.7.4', '3.7.4'), false)
+  assert.equal(isServerVersionNewer('3.7.5', '3.7.4'), false)
+  assert.equal(
+    buildExtensionReleaseUrl('3.7.4'),
+    'https://github.com/xiaoxuan19911030-commits/LocalMediaManager/releases/tag/v3.7.4',
+  )
+  assert.equal(buildExtensionReleaseUrl('invalid'), LMM_RELEASES_URL)
 })

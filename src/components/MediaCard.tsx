@@ -3,9 +3,9 @@ import CollectionsBookmarkRoundedIcon from '@mui/icons-material/CollectionsBookm
 import FolderRoundedIcon from '@mui/icons-material/FolderRounded'
 import StorageRoundedIcon from '@mui/icons-material/StorageRounded'
 import MoreVertRoundedIcon from '@mui/icons-material/MoreVertRounded'
-import NewReleasesRoundedIcon from '@mui/icons-material/NewReleasesRounded'
+import PersonRoundedIcon from '@mui/icons-material/PersonRounded'
 import PlayArrowRoundedIcon from '@mui/icons-material/PlayArrowRounded'
-import { Box, Card, CardContent, Checkbox, Chip, IconButton, Rating, Tooltip, Typography } from '@mui/material'
+import { Box, Card, CardContent, Checkbox, IconButton, Rating, Tooltip, Typography } from '@mui/material'
 import { alpha } from '@mui/material/styles'
 import { Children, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import { SmartImage } from '@/components/SmartImage'
@@ -24,14 +24,84 @@ const isRecent = (value: string) => {
   return Number.isFinite(time) && Date.now() - time < 30 * 24 * 60 * 60 * 1000
 }
 
-const overlayBadgeSx = {
-  height: 20,
-  fontSize: '0.6875rem',
-  fontWeight: 700,
-  borderRadius: 9999,
-  '& .MuiChip-label': { px: 0.75, lineHeight: 1 },
-  '& .MuiChip-icon': { fontSize: 13, ml: 0.5, mr: -0.25 },
-} as const
+const BADGE_BASE_HEIGHT = 18
+const BADGE_BASE_FONT_SIZE = 9.5
+const BADGE_DARK_GLASS_BG = 'rgba(10, 14, 22, 0.50)'
+const BADGE_DARK_GLASS_BORDER = '1px solid rgba(255, 255, 255, 0.12)'
+const BADGE_DARK_GLASS_TEXT = 'rgba(241, 245, 249, 0.90)'
+
+function computeOverlayBadgeMetrics(cardScale: number, isMobile: boolean) {
+  const factor = isMobile
+    ? 0.84
+    : cardScale <= 100
+      ? 1 - (100 - cardScale) * 0.0073
+      : 1 + (cardScale - 100) * 0.0044
+  return {
+    height: +(BADGE_BASE_HEIGHT * factor).toFixed(1),
+    fontSize: +(Math.max(7.6, BADGE_BASE_FONT_SIZE * factor)).toFixed(1),
+    px: +(Math.max(3.5, 5 * factor)).toFixed(1),
+    radius: +(Math.max(3.5, 4.5 * factor)).toFixed(1),
+    gap: +(Math.max(2, 3 * factor)).toFixed(1),
+    dotGap: +(Math.max(2.5, 3.5 * factor)).toFixed(1),
+    dotSize: +(Math.max(3.8, 5 * factor)).toFixed(1),
+    inset: +(Math.max(4, 5.5 * factor)).toFixed(1),
+    iconSize: +(Math.max(9, 10.5 * factor)).toFixed(1),
+  }
+}
+
+type OverlayBadgeMetrics = ReturnType<typeof computeOverlayBadgeMetrics>
+
+function OverlayBadge({
+  label,
+  dotColor,
+  borderColor,
+  icon,
+  metrics,
+}: {
+  label: string
+  dotColor?: string
+  borderColor?: string
+  icon?: ReactNode
+  metrics: OverlayBadgeMetrics
+}) {
+  return (
+    <Box
+      component="span"
+      sx={{
+        height: `${metrics.height}px`,
+        px: `${metrics.px}px`,
+        borderRadius: `${metrics.radius}px`,
+        fontSize: `${metrics.fontSize}px`,
+        fontWeight: 500,
+        lineHeight: 1,
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: `${metrics.dotGap}px`,
+        bgcolor: BADGE_DARK_GLASS_BG,
+        border: borderColor ? `1px solid ${borderColor}` : BADGE_DARK_GLASS_BORDER,
+        color: BADGE_DARK_GLASS_TEXT,
+        whiteSpace: 'nowrap',
+        userSelect: 'none',
+      }}
+    >
+      {icon}
+      {!icon && dotColor && (
+        <Box
+          component="span"
+          aria-hidden="true"
+          sx={{
+            width: `${metrics.dotSize}px`,
+            height: `${metrics.dotSize}px`,
+            borderRadius: '50%',
+            bgcolor: dotColor,
+            flexShrink: 0,
+          }}
+        />
+      )}
+      {label}
+    </Box>
+  )
+}
 
 function originalPosterUrl(url: string) {
   try {
@@ -216,9 +286,34 @@ export const MediaCard = memo(function MediaCard({ item, display = defaultMovieW
     setCoverFailed(true)
   }, [coverFallback, coverUrl, item.coverUrl])
   const recent = isRecent(item.importedAt)
-  const compact = movieWallCompactCard(display.cardScale ?? 100)
+  const cardScale = display.cardScale ?? 100
+  const compact = movieWallCompactCard(cardScale)
+  const badgeMetrics = useMemo(() => computeOverlayBadgeMetrics(cardScale, isMobile), [cardScale, isMobile])
   const isCollection = Boolean(item.isFolderCollection)
   const isStandardLibrary = !item.libraryType || item.libraryType === 'Standard'
+  const metadataStatus = item.metadataStatus
+  const showCardBadges = display.showCardBadges !== false
+  const showCardActors = display.showCardActors !== false
+  const actorText = !isCollection && showCardActors && item.actors?.trim() ? item.actors.trim() : ''
+  const hasStorageBadge = !isCollection && Boolean(item.storageType) && item.storageType !== 'local'
+  const hasMultiFiles = !isCollection && ((item.fileCount ?? 1) > 1 || (item.segmentCount ?? 0) > 1)
+  const showMetadataStatusBadge = !isCollection && !isMobile && isStandardLibrary && metadataStatus.state !== 'complete'
+  const specMosaic = !isCollection && showCardBadges
+    && (item.mosaicEdition === '无码' || item.mosaicEdition === '破解')
+    ? item.mosaicEdition
+    : null
+  const specSub = !isCollection && showCardBadges && Boolean(item.hasChineseSubtitle)
+  const specRes = !isCollection && showCardBadges && item.resolutionLabel?.trim()
+    ? item.resolutionLabel.trim()
+    : null
+  const hasAnyBottomOverlayBadge = hasStorageBadge
+    || isCollection
+    || Boolean(specMosaic)
+    || specSub
+    || Boolean(specRes)
+    || (!isCollection && recent)
+    || showMetadataStatusBadge
+    || hasMultiFiles
   const displayTitle = item.title && !item.title.includes('\uFFFD') ? item.title : ''
   const primaryText = isCollection
     ? (displayTitle || item.folderPath || item.code || `合集 ${item.dataId}`)
@@ -227,7 +322,6 @@ export const MediaCard = memo(function MediaCard({ item, display = defaultMovieW
     ? `${item.folderSubfolderCount ? `${item.folderSubfolderCount} 个子目录 · ` : ''}${item.folderLibraryName || '文件夹合集'}`
     : (displayTitle && displayTitle !== item.code ? displayTitle : '')
   const episodeCount = item.folderItemCount ?? item.fileCount ?? 0
-  const metadataStatus = item.metadataStatus
   const metadataStatusTooltip = metadataStatus.state === 'partial' && metadataStatus.missingItems.length > 0
     ? `${metadataStatus.label}：${metadataStatus.missingItems.join('、')}`
     : metadataStatus.label
@@ -263,102 +357,115 @@ export const MediaCard = memo(function MediaCard({ item, display = defaultMovieW
             <Typography variant="caption" color="inherit">{isCollection ? '暂无封面' : '暂无海报'}</Typography>
           </Box>
         )}
-        {!isCollection && item.storageType && item.storageType !== 'local' && (
-          <Tooltip title={item.storageType === 'cloud_mount' ? '网盘挂载' : '远程网盘'}>
-            <Box sx={{
-              position: 'absolute', left: isMobile ? 5 : 7, bottom: isMobile ? 5 : 7, zIndex: 2,
-              width: 20, height: 20, borderRadius: 1,
-              display: 'grid', placeItems: 'center',
-              bgcolor: 'rgba(10,13,20,.68)', color: 'common.white',
-              border: '1px solid rgba(255,255,255,.28)', boxShadow: '0 2px 8px rgba(0,0,0,.28)',
-            }}>
-              {item.storageType === 'cloud_mount'
-                ? <StorageRoundedIcon sx={{ fontSize: 13 }}/>
-                : <CloudQueueRoundedIcon sx={{ fontSize: 14, color: '#a5f3fc' }}/>}
-            </Box>
-          </Tooltip>
+        {hasAnyBottomOverlayBadge && (
+          <Box
+            aria-hidden="true"
+            sx={{
+              position: 'absolute',
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: '32%',
+              background: 'linear-gradient(180deg, rgba(6,8,14,0) 0%, rgba(6,8,14,0.16) 52%, rgba(6,8,14,0.54) 100%)',
+              pointerEvents: 'none',
+              zIndex: 1,
+            }}
+          />
         )}
-        {!isMobile && <Box className="media-vignette" aria-hidden="true" sx={{ position: 'absolute', inset: 0, pointerEvents: 'none', opacity: 0, transition: 'opacity .24s ease', background: 'linear-gradient(180deg, rgba(6,8,14,.14) 0%, rgba(6,8,14,0) 42%, rgba(6,8,14,.58) 100%)' }}/>}
+        {!isMobile && <Box className="media-vignette" aria-hidden="true" sx={{ position: 'absolute', inset: 0, zIndex: 1, pointerEvents: 'none', opacity: 0, transition: 'opacity .24s ease', background: 'linear-gradient(180deg, rgba(6,8,14,.14) 0%, rgba(6,8,14,0) 42%, rgba(6,8,14,.58) 100%)' }}/>}
         {onSelect && !isCollection && (
           <Checkbox
             checked={Boolean(selected)}
             onClick={(event) => event.stopPropagation()}
             onChange={(_, checked) => onSelect(item, checked)}
             slotProps={{ input: { 'aria-label': `选择 ${primaryText}` } }}
-            sx={{ position: 'absolute', top: isMobile ? 4 : 5, left: isMobile ? 4 : 5, zIndex: 2, p: isMobile ? .25 : .5, bgcolor: 'rgba(10,13,20,.78)', borderRadius: 1.5, color: 'common.white', '&.Mui-checked': { color: 'primary.light' } }}
+            sx={{ position: 'absolute', top: isMobile ? 4 : 5, left: isMobile ? 4 : 5, zIndex: 3, p: isMobile ? .25 : .5, bgcolor: 'rgba(10,13,20,.78)', borderRadius: 1.5, color: 'common.white', '&.Mui-checked': { color: 'primary.light' } }}
           />
         )}
-        <Box
-          sx={{
-            position: 'absolute',
-            top: isMobile ? 4 : 6,
-            left: isMobile ? (onSelect && !isCollection ? 28 : 4) : (onSelect && !isCollection ? 36 : 6),
-            right: isMobile ? (onContextMenu && !isCollection ? 28 : (onSelect && !isCollection ? 28 : 4)) : (onSelect && !isCollection ? 36 : 6),
-            display: 'flex',
-            gap: isMobile ? .35 : .5,
-            alignItems: 'center',
-            justifyContent: 'center',
-            flexWrap: 'nowrap',
-            overflow: 'hidden',
-            pointerEvents: 'none',
-            '& > *': { pointerEvents: 'auto', flexShrink: 1, minWidth: 0 },
-          }}
-        >
-          {isCollection && (
-            <Chip
-              size="small"
-              color="primary"
-              icon={isMobile ? undefined : <CollectionsBookmarkRoundedIcon sx={{ color: 'inherit !important' }}/>}
-              label={isMobile ? `${episodeCount}集` : `合集 · ${episodeCount} 集`}
-              sx={{
-                ...overlayBadgeSx,
-                bgcolor: (theme) => alpha(theme.palette.primary.main, .92),
-                color: 'primary.contrastText',
-              }}
-            />
-          )}
-          {!isCollection && recent && (
-            <Chip
-              size="small"
-              color="success"
-              icon={isMobile ? undefined : <NewReleasesRoundedIcon sx={{ color: 'inherit !important' }}/>}
-              label={isMobile ? '新' : '新加入'}
-              sx={{
-                ...overlayBadgeSx,
-                display: (
-                  (isMobile && ((item.fileCount ?? 1) > 1 || (item.segmentCount ?? 0) > 1))
-                  || (!isMobile && ((item.fileCount ?? 1) > 1 || (item.segmentCount ?? 0) > 1) && metadataStatus.state !== 'complete')
-                ) ? 'none' : 'inline-flex',
-              }}
-            />
-          )}
-          {!isCollection && ((item.fileCount ?? 1) > 1 || (item.segmentCount ?? 0) > 1) && (
-            <Chip
-              size="small"
-              color="info"
-              label={(item.segmentCount ?? 0) > 1 ? (isMobile ? `${item.segmentCount}段` : `${item.segmentCount} 个分段`) : (isMobile ? `${item.fileCount ?? 0}文件` : `${item.fileCount ?? 0} 个文件`)}
-              sx={{
-                ...overlayBadgeSx,
-                bgcolor: 'rgba(10,13,20,.78)',
-                color: 'common.white',
-              }}
-            />
-          )}
-          {!isCollection && !isMobile && isStandardLibrary && metadataStatus.state !== 'complete' && <Tooltip title={metadataStatusTooltip}>
-            <Chip
-              size="small"
-              variant="outlined"
-              color={metadataStatus.state === 'partial' ? 'warning' : 'default'}
-              label={metadataStatus.label}
-              sx={{
-                ...overlayBadgeSx,
-                bgcolor: 'rgba(10,13,20,.78)',
-                color: 'common.white',
-                borderColor: 'rgba(255,255,255,.32)',
-              }}
-            />
-          </Tooltip>}
-        </Box>
+        {hasAnyBottomOverlayBadge && (
+          <Box
+            data-lmm-card-bottom-badges="1"
+            sx={{
+              position: 'absolute',
+              zIndex: 2,
+              bottom: `${badgeMetrics.inset}px`,
+              left: `${badgeMetrics.inset}px`,
+              right: isMobile ? 34 : `${badgeMetrics.inset}px`,
+              display: 'flex',
+              flexWrap: 'wrap-reverse',
+              alignItems: 'center',
+              alignContent: 'flex-end',
+              justifyContent: isMobile ? 'flex-start' : 'center',
+              gap: `${badgeMetrics.gap}px`,
+              pointerEvents: 'none',
+              '& > *': { pointerEvents: 'auto', flexShrink: 0 },
+            }}
+          >
+            {hasStorageBadge && (
+              <Tooltip title={item.storageType === 'cloud_mount' ? '网盘挂载' : '远程网盘'}>
+                <Box sx={{
+                  width: `${badgeMetrics.height}px`,
+                  height: `${badgeMetrics.height}px`,
+                  borderRadius: `${badgeMetrics.radius}px`,
+                  display: 'grid',
+                  placeItems: 'center',
+                  bgcolor: BADGE_DARK_GLASS_BG,
+                  color: BADGE_DARK_GLASS_TEXT,
+                  border: BADGE_DARK_GLASS_BORDER,
+                }}>
+                  {item.storageType === 'cloud_mount'
+                    ? <StorageRoundedIcon sx={{ fontSize: `${badgeMetrics.iconSize}px` }}/>
+                    : <CloudQueueRoundedIcon sx={{ fontSize: `${badgeMetrics.iconSize}px`, color: '#a5f3fc' }}/>}
+                </Box>
+              </Tooltip>
+            )}
+            {isCollection && (
+              <OverlayBadge
+                label={isMobile ? `${episodeCount}集` : `合集 · ${episodeCount} 集`}
+                icon={isMobile ? undefined : <CollectionsBookmarkRoundedIcon sx={{ fontSize: `${badgeMetrics.iconSize}px`, color: '#2dd4bf', flexShrink: 0 }}/>}
+                dotColor={isMobile ? '#2dd4bf' : undefined}
+                metrics={badgeMetrics}
+              />
+            )}
+            {specMosaic === '无码' && (
+              <OverlayBadge label="无码" dotColor="#fb7185" metrics={badgeMetrics} />
+            )}
+            {specMosaic === '破解' && (
+              <OverlayBadge label="破解" dotColor="#c084fc" metrics={badgeMetrics} />
+            )}
+            {specSub && (
+              <OverlayBadge label="中字" dotColor="#fbbf24" metrics={badgeMetrics} />
+            )}
+            {specRes && (
+              <OverlayBadge
+                label={specRes}
+                dotColor={specRes === '4K' ? '#fde047' : specRes === '2K' ? '#38bdf8' : undefined}
+                metrics={badgeMetrics}
+              />
+            )}
+            {!isCollection && recent && (
+              <OverlayBadge label={isMobile ? '新' : '新加入'} dotColor="#34d399" metrics={badgeMetrics} />
+            )}
+            {showMetadataStatusBadge && (
+              <Tooltip title={metadataStatusTooltip}>
+                <Box component="span" sx={{ display: 'inline-flex' }}>
+                  <OverlayBadge
+                    label={metadataStatus.label}
+                    dotColor={metadataStatus.state === 'partial' ? '#fbbf24' : '#94a3b8'}
+                    borderColor={metadataStatus.state === 'partial' ? 'rgba(251, 191, 36, 0.30)' : undefined}
+                    metrics={badgeMetrics}
+                  />
+                </Box>
+              </Tooltip>
+            )}
+            {hasMultiFiles && (
+              <OverlayBadge
+                label={(item.segmentCount ?? 0) > 1 ? (isMobile ? `${item.segmentCount}段` : `${item.segmentCount} 个分段`) : (isMobile ? `${item.fileCount ?? 0}文件` : `${item.fileCount ?? 0} 个文件`)}
+                metrics={badgeMetrics}
+              />
+            )}
+          </Box>
+        )}
         {onContextMenu && isMobile && !isCollection && (
           <IconButton
             size="small"
@@ -482,25 +589,79 @@ export const MediaCard = memo(function MediaCard({ item, display = defaultMovieW
                   </Tooltip>
                 </Box>
               </Box>
-              <Tooltip title={landscapeRow2Text.trim() || primaryText} placement="top">
-                <Typography
+              {actorText ? (
+                <Box
                   data-lmm-landscape-row2="1"
-                  variant="caption"
-                  color="text.secondary"
-                  align="center"
-                  noWrap
                   sx={{
-                    display: 'block',
-                    width: '100%',
-                    fontWeight: 400,
-                    fontSize: compact ? '0.72rem' : '0.78rem',
-                    lineHeight: 1.3,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 1,
                     mt: 'auto',
+                    minWidth: 0,
                   }}
                 >
-                  {landscapeRow2Text}
-                </Typography>
-              </Tooltip>
+                  <Tooltip title={landscapeRow2Text.trim() || primaryText} placement="top">
+                    <Typography
+                      variant="caption"
+                      color="text.secondary"
+                      align="left"
+                      noWrap
+                      sx={{
+                        flex: '1 1 auto',
+                        minWidth: 0,
+                        fontWeight: 400,
+                        fontSize: compact ? '0.72rem' : '0.78rem',
+                        lineHeight: 1.3,
+                      }}
+                    >
+                      {landscapeRow2Text}
+                    </Typography>
+                  </Tooltip>
+                  <Tooltip title={actorText} placement="top">
+                    <Box
+                      sx={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 0.35,
+                        color: 'primary.main',
+                        fontWeight: 700,
+                        fontSize: compact ? '0.68rem' : '0.72rem',
+                        lineHeight: 1.3,
+                        flexShrink: 0,
+                        maxWidth: '44%',
+                        minWidth: 0,
+                        overflow: 'hidden',
+                      }}
+                    >
+                      <PersonRoundedIcon sx={{ fontSize: 12, flexShrink: 0, opacity: 0.88 }} />
+                      <Box component="span" sx={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {actorText}
+                      </Box>
+                    </Box>
+                  </Tooltip>
+                </Box>
+              ) : (
+                <Tooltip title={landscapeRow2Text.trim() || primaryText} placement="top">
+                  <Typography
+                    data-lmm-landscape-row2="1"
+                    variant="caption"
+                    color="text.secondary"
+                    align="center"
+                    noWrap
+                    sx={{
+                      display: 'block',
+                      width: '100%',
+                      fontWeight: 400,
+                      fontSize: compact ? '0.72rem' : '0.78rem',
+                      lineHeight: 1.3,
+                      mt: 'auto',
+                    }}
+                  >
+                    {landscapeRow2Text}
+                  </Typography>
+                </Tooltip>
+              )}
             </>
           })()
         ) : (
@@ -508,23 +669,60 @@ export const MediaCard = memo(function MediaCard({ item, display = defaultMovieW
             <Tooltip title={primaryText} placement="top"><Typography align="center" noWrap sx={isMobile ? { fontWeight: 700, fontSize: compact ? '0.68rem' : '0.74rem', lineHeight: 1.25, height: compact ? 15 : 16 } : { fontWeight: 800, fontSize: compact ? '0.8rem' : '0.94rem', lineHeight: 1.25, height: compact ? 17 : 19 }}>{isCollection ? primaryText : (item.code || `#${item.dataId}`)}</Typography></Tooltip>
             <Tooltip title={secondaryTitle || primaryText} placement="top"><Typography variant="caption" color="text.secondary" noWrap align="center" sx={{ display: 'block', mt: .1, height: isMobile ? 14 : 15, ...(isMobile ? { fontSize: '0.65rem', lineHeight: 1.2 } : { lineHeight: 1.25 }) }}>{secondaryTitle || '\u00A0'}</Typography></Tooltip>
             {isMobile ? (
-              <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: .25, mt: .2, px: .1, height: 16 }}>
-                <Typography variant="caption" color="text.secondary" noWrap sx={{ fontSize: '0.64rem' }}>
-                  {isCollection ? (item.importedAt?.slice(0, 10) || '文件夹合集') : (item.releaseDate?.slice(0, 10) || item.importedAt?.slice(0, 10) || '日期未知')}
-                </Typography>
-                {item.grade > 0 && (
-                  <Typography variant="caption" sx={{ fontWeight: 750, color: 'warning.main', fontSize: '0.66rem', flexShrink: 0 }}>
-                    {`★ ${item.grade}`}
-                  </Typography>
-                )}
+              <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 0.35, mt: .2, px: .1, height: 16, minWidth: 0 }}>
+                {(() => {
+                  const rawMobileDate = isCollection
+                    ? (item.importedAt?.slice(0, 10) || '文件夹合集')
+                    : (item.releaseDate?.slice(0, 10) || item.importedAt?.slice(0, 10) || '日期未知')
+                  const mobileDateText = actorText && rawMobileDate.length === 10 && rawMobileDate[4] === '-'
+                    ? rawMobileDate.slice(5)
+                    : rawMobileDate
+                  return (
+                    <>
+                      <Typography variant="caption" color="text.secondary" noWrap sx={{ fontSize: '0.64rem', flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>
+                        {mobileDateText}
+                      </Typography>
+                      {actorText && (
+                        <Typography variant="caption" noWrap sx={{ fontSize: '0.63rem', fontWeight: 700, color: 'primary.main', minWidth: 0, flex: '1 1 auto', textAlign: 'center' }}>
+                          {actorText}
+                        </Typography>
+                      )}
+                      {item.grade > 0 && (
+                        <Typography variant="caption" sx={{ fontWeight: 750, color: 'warning.main', fontSize: '0.66rem', flexShrink: 0 }}>
+                          {actorText ? `★${item.grade}` : `★ ${item.grade}`}
+                        </Typography>
+                      )}
+                    </>
+                  )
+                })()}
               </Box>
             ) : (
               <Box sx={{ mt: 'auto' }}>
-                <Typography variant="body2" color="text.secondary" noWrap align="center" sx={{ mt: .2, fontSize: compact ? '0.72rem' : '0.78rem', lineHeight: 1.25, height: 17 }}>
-                  {isCollection
+                {(() => {
+                  const portraitDateText = isCollection
                     ? `${item.importedAt?.slice(0, 10) || '日期未知'}${item.folderTotalBytes ? ` · ${formatBytes(item.folderTotalBytes)}` : ''}`
-                    : (item.releaseDate?.slice(0, 10) || item.importedAt?.slice(0, 10) || '日期未知')}
-                </Typography>
+                    : (item.releaseDate?.slice(0, 10) || item.importedAt?.slice(0, 10) || '日期未知')
+                  return actorText ? (
+                    <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 0.5, mt: .2, height: 17, minWidth: 0 }}>
+                      <Typography variant="body2" color="text.secondary" noWrap sx={{ fontSize: compact ? '0.72rem' : '0.78rem', lineHeight: 1.25, flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>
+                        {portraitDateText}
+                      </Typography>
+                      <Typography variant="body2" color="text.disabled" sx={{ fontSize: compact ? '0.72rem' : '0.78rem', lineHeight: 1.25, flexShrink: 0 }}>·</Typography>
+                      <Tooltip title={actorText} placement="top">
+                        <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.3, color: 'primary.main', fontWeight: 700, fontSize: compact ? '0.7rem' : '0.76rem', lineHeight: 1.25, minWidth: 0, overflow: 'hidden' }}>
+                          <PersonRoundedIcon sx={{ fontSize: 12, flexShrink: 0, opacity: 0.88 }} />
+                          <Box component="span" sx={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {actorText}
+                          </Box>
+                        </Box>
+                      </Tooltip>
+                    </Box>
+                  ) : (
+                    <Typography variant="body2" color="text.secondary" noWrap align="center" sx={{ mt: .2, fontSize: compact ? '0.72rem' : '0.78rem', lineHeight: 1.25, height: 17, fontVariantNumeric: 'tabular-nums' }}>
+                      {portraitDateText}
+                    </Typography>
+                  )
+                })()}
                 <Box onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()} sx={{ display: 'flex', justifyContent: 'center', height: compact ? 20 : 23 }}>
                   <Tooltip title={onRatingClick && !isCollection ? '收藏评分：点击 1–5 星自动加入「我的收藏」' : ''}>
                     <Box sx={{ display: 'inline-flex' }}>

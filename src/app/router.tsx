@@ -90,6 +90,7 @@ function NotFoundRoute() {
 
 export const router = createHashRouter([{ path: '/', Component: AppShell, children: [
   { index: true, Component: HomePage },
+  { path: 'home', element: <Navigate to="/" replace /> },
   { path: 'media', Component: MediaPage },
   { path: 'folder-collection/:libraryId', Component: FolderCollectionPage },
   { path: 'movies/:id', Component: MovieDetailPage },

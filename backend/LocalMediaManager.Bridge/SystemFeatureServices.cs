@@ -169,7 +169,7 @@ public sealed class UpdateCheckService(
 
     private async Task<UpdateCheckResult> SaveResultAsync(UpdateCheckResult result, CancellationToken token)
     {
-        await using SqliteConnection connection = new(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = SqliteOpenMode.ReadWrite, Cache = SqliteCacheMode.Private }.ToString());
+        await using SqliteConnection connection = new(SqliteQueryHelpers.BuildConnectionString(databasePath, SqliteOpenMode.ReadWrite));
         await connection.OpenAsync(token);
         await using SqliteCommand command = connection.CreateCommand();
         command.CommandText = """

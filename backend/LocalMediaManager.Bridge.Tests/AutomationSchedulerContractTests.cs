@@ -316,7 +316,7 @@ public sealed class AutomationSchedulerContractTests
                 (AutomationSchedulerCore.HealthCheckPlanKey, "full", "weekly", "01:40", 64),
                 (AutomationSchedulerCore.MissingScreenshotBackfillPlanKey, "default", "daily", "01:45", 127),
                 (AutomationSchedulerCore.SubtitleAutoSyncPlanKey, "default", "daily", "02:10", 127),
-                (AutomationSchedulerCore.DatabaseBackupPlanKey, "default", "daily", "10:00", 127),
+                (AutomationSchedulerCore.DatabaseBackupPlanKey, "default", "daily", "01:55", 127),
             };
             foreach (var item in expected)
             {

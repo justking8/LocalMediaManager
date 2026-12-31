@@ -32,6 +32,7 @@ public sealed record ProviderMetadata(
     public string? TmdbMediaType { get; init; }
     public IReadOnlyDictionary<string, int>? ActorTmdbIds { get; init; }
     public IReadOnlyDictionary<string, int>? ActorGenders { get; init; }
+    public IReadOnlyList<string>? SkippedAmateurActors { get; init; }
 }
 
 internal static class MetadataRatingNormalizer
@@ -215,7 +216,7 @@ public static class MetadataTitlePolicy
 public static class MetadataCompletenessPolicy
 {
     public static IReadOnlyList<string> MissingFields(ProviderMetadata? metadata, string? moviePath = null,
-        bool includeWeakGenres = false)
+        bool includeWeakGenres = false, bool treatSkippedAmateurActorsAsSatisfied = false)
     {
         var missing = new List<string>();
         if (metadata is null) {
@@ -230,7 +231,9 @@ public static class MetadataCompletenessPolicy
         if (string.IsNullOrWhiteSpace(metadata.Director)) missing.Add("Director");
         if (metadata.DurationSeconds is not > 0) missing.Add("Duration");
         if (metadata.Genres.Count == 0 || (includeWeakGenres && metadata.Genres.Count < 2)) missing.Add("Genres");
-        if (metadata.Actors.Count == 0) missing.Add("Actors");
+        bool actorSatisfiedBySkippedAmateur = treatSkippedAmateurActorsAsSatisfied
+            && metadata.SkippedAmateurActors is { Count: > 0 };
+        if (metadata.Actors.Count == 0 && !actorSatisfiedBySkippedAmateur) missing.Add("Actors");
         if (!HasImage(metadata.Images, "Poster")) missing.Add("Poster");
         if (!HasImage(metadata.Images, "Fanart")) missing.Add("Fanart");
         if (string.IsNullOrWhiteSpace(metadata.ReleaseDate)) missing.Add("ReleaseDate");
@@ -238,8 +241,10 @@ public static class MetadataCompletenessPolicy
         return missing;
     }
 
-    public static bool HasCompletableGap(ProviderMetadata? metadata, string? moviePath = null) =>
-        MissingFields(metadata, moviePath, includeWeakGenres: true).Count > 0;
+    public static bool HasCompletableGap(ProviderMetadata? metadata, string? moviePath = null,
+        bool treatSkippedAmateurActorsAsSatisfied = false) =>
+        MissingFields(metadata, moviePath, includeWeakGenres: true,
+            treatSkippedAmateurActorsAsSatisfied: treatSkippedAmateurActorsAsSatisfied).Count > 0;
 
     public static bool HasImage(IReadOnlyList<MetadataImage>? images, string type) =>
         images is not null && images.Any(image => !string.IsNullOrWhiteSpace(image.Url)
@@ -699,8 +704,10 @@ public sealed class CompositeMetadataProvider(AmaneProvider amane, MetaTubeProvi
         IProviderSdk provider = providerManager.Resolve(targetSource);
         if (result.Provider.Equals("Composite", StringComparison.OrdinalIgnoreCase))
             return await CompositeAsync(result.Code, settings, cancellationToken);
-        if (provider.Descriptor.Name.Equals("JavBus", StringComparison.OrdinalIgnoreCase) || !settings.JavBus.Enabled || !string.IsNullOrWhiteSpace(settings.PreferredSource))
-            return await GetDetailSourceAsync(provider, result, settings, cancellationToken);
+        if (provider.Descriptor.Name.Equals("JavBus", StringComparison.OrdinalIgnoreCase) || !settings.JavBus.Enabled || !string.IsNullOrWhiteSpace(settings.PreferredSource)) {
+            ProviderMetadata? direct = await GetDetailSourceAsync(provider, result, settings, cancellationToken);
+            return await FinalizeSingleSourceActorsAsync(direct, settings, cancellationToken);
+        }
 
         ProviderMetadata? primary = null;
         Exception? primaryError = null;
@@ -711,15 +718,29 @@ public sealed class CompositeMetadataProvider(AmaneProvider amane, MetaTubeProvi
         }
 
         if (primary is not null && !settings.DeepRetry && !NeedsJavBusSupplement(primary))
-            return primary;
+            return await FinalizeSingleSourceActorsAsync(primary, settings, cancellationToken);
 
         ProviderMetadata? fallback = await TryJavBusAsync(result.Code, settings, cancellationToken);
         if (primary is null) {
-            if (fallback is not null) return fallback;
+            if (fallback is not null) return await FinalizeSingleSourceActorsAsync(fallback, settings, cancellationToken);
             if (primaryError is not null) throw primaryError;
             return null;
         }
-        return fallback is null ? primary : Merge(primary, fallback);
+        return await FinalizeSingleSourceActorsAsync(fallback is null ? primary : Merge(primary, fallback), settings, cancellationToken);
+    }
+
+    private static async Task<ProviderMetadata?> FinalizeSingleSourceActorsAsync(
+        ProviderMetadata? metadata,
+        MetadataProviderContext settings,
+        CancellationToken cancellationToken)
+    {
+        if (metadata is null) return null;
+        ProviderMetadata sanitized = SanitizeActors(metadata);
+        IReadOnlyList<string> skippedAmateur = sanitized.SkippedAmateurActors ?? [];
+        if (skippedAmateur.Count > 0) {
+            await LogAsync(settings, "演员过滤", $"已按素人化名规则跳过演员：{string.Join("、", skippedAmateur)}", cancellationToken);
+        }
+        return sanitized;
     }
 
     public Task<IReadOnlyList<MetadataImage>> GetImagesAsync(ProviderMetadata metadata, CancellationToken cancellationToken) =>
@@ -937,6 +958,14 @@ public sealed class CompositeMetadataProvider(AmaneProvider amane, MetaTubeProvi
         "Poster", "Fanart", "Preview",
     ];
 
+    // Core fields expected on the very first sync (non-deep):
+    // if an aggregate source (e.g. MetaTube) returns JavBus first without Description,
+    // continue serially to the next distinct sub-provider candidate (e.g. FANZA/DMM) to fill Description.
+    private static readonly HashSet<string> FirstSyncCoreFields = new(
+        ["Title", "Description", "Actors", "Poster", "Fanart", "ReleaseDate", "Studio"],
+        StringComparer.OrdinalIgnoreCase);
+    private const int FirstSyncMaxSubProviderCandidates = 3;
+
     private async Task<ProviderMetadata?> CompositeAsync(string code, MetadataProviderContext settings, CancellationToken cancellationToken)
     {
         ProviderMetadata? merged = null;
@@ -961,6 +990,7 @@ public sealed class CompositeMetadataProvider(AmaneProvider amane, MetaTubeProvi
             _ => "未查询", StringComparer.OrdinalIgnoreCase);
         bool stoppedBeforeExhausting = false;
         bool skippedUnsupportedSource = false;
+        var unsupportedSkippedSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string? stopReason = null;
         var initialTracked = new HashSet<string>(
             settings.RequestedFields is { Count: > 0 }
@@ -990,6 +1020,7 @@ public sealed class CompositeMetadataProvider(AmaneProvider amane, MetaTubeProvi
             }
             if (!MetadataProviderCapabilities.SupportsAny(sourceName, activeTargets)) {
                 skippedUnsupportedSource = true;
+                unsupportedSkippedSources.Add(sourceName);
                 sourceStatuses[sourceName] = "不负责目标字段";
                 await LogAsync(settings, sourceName, "跳过：该 Provider 不负责本次目标字段", cancellationToken);
                 continue;
@@ -1016,12 +1047,15 @@ public sealed class CompositeMetadataProvider(AmaneProvider amane, MetaTubeProvi
                 continue;
             }
             bool accepted = false;
-            int maxCandidates = deep ? 4 : 2;
+            int maxCandidates = deep ? 4 : FirstSyncMaxSubProviderCandidates;
             var distinctCandidates = new List<MetadataSearchResult>(maxCandidates);
             var seenSubProviders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (MetadataSearchResult result in results) {
-                string subProviderKey = string.IsNullOrWhiteSpace(result.Provider) ? sourceName : result.Provider;
-                if (deep && !seenSubProviders.Add(subProviderKey))
+            for (int resultIdx = 0; resultIdx < results.Count; resultIdx++) {
+                MetadataSearchResult result = results[resultIdx];
+                string subProviderKey = string.IsNullOrWhiteSpace(result.Provider)
+                    ? $"{sourceName}#{result.ExternalId ?? resultIdx.ToString()}"
+                    : result.Provider;
+                if (!seenSubProviders.Add(subProviderKey))
                     continue;
                 distinctCandidates.Add(result);
                 if (distinctCandidates.Count >= maxCandidates)
@@ -1118,7 +1152,10 @@ public sealed class CompositeMetadataProvider(AmaneProvider amane, MetaTubeProvi
                         await (settings.ProviderSuccess?.Invoke(sourceName, cancellationToken) ?? Task.CompletedTask);
                         await LogAsync(settings, sourceName, $"返回：{returned}", cancellationToken);
                         await LogAsync(settings, sourceName, $"补全：{added}", cancellationToken);
-                        if (!deep || remaining.Count == 0 || !MetadataProviderCapabilities.SupportsAny(sourceName, remaining))
+                        bool firstSyncCoreSatisfied = !deep && MetadataProviderCapabilities.Satisfies(merged, FirstSyncCoreFields);
+                        if (remaining.Count == 0
+                            || !MetadataProviderCapabilities.SupportsAny(sourceName, remaining)
+                            || firstSyncCoreSatisfied)
                             break;
                     }
                     catch (Exception error) when (error is not OperationCanceledException || !cancellationToken.IsCancellationRequested) {
@@ -1148,13 +1185,17 @@ public sealed class CompositeMetadataProvider(AmaneProvider amane, MetaTubeProvi
             }
         }
         IReadOnlyList<string> missingFields = MetadataCompletenessPolicy.MissingFields(merged, settings.CurrentMoviePath);
+        // Sources intentionally skipped because they do not support the targeted fields (e.g. JavBus for Description)
+        // are NOT "unqueried" and must not trigger bogus "部分来源未查完（未查询：JavBus）" warnings.
         IReadOnlyList<string> remainingProviders = orderedSources.Select(source => source.Descriptor.Name)
-            .Where(name => !queriedSources.Contains(name)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        bool hasFailuresOrSkips = providerFailures > 0 || failedSources.Count > 0 || skippedUnsupportedSource;
-        bool allQueried = remainingProviders.Count == 0 && !hasFailuresOrSkips;
+            .Where(name => !queriedSources.Contains(name) && !unsupportedSkippedSources.Contains(name))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        bool hasFailures = providerFailures > 0 || failedSources.Count > 0;
+        bool allCapableQueried = remainingProviders.Count == 0 && !hasFailures;
         bool exhausted = !stoppedBeforeExhausting
-            && !hasFailuresOrSkips
-            && (allQueried || string.Equals(stopReason, "目标字段已满足", StringComparison.Ordinal));
+            && !hasFailures
+            && (allCapableQueried || string.Equals(stopReason, "目标字段已满足", StringComparison.Ordinal));
         if (merged is null && providerFailures == 0 && queriedSources.Count == 0 && skippedUnsupportedSource) {
             settings.Completion?.Invoke(new(true, missingFields, remainingProviders, failedSources, "已启用来源不支持所请求字段"));
             throw new MetadataFieldUnsupportedException("当前已启用来源不支持所请求字段；请启用支持该字段的来源后重试。");
@@ -1170,21 +1211,36 @@ public sealed class CompositeMetadataProvider(AmaneProvider amane, MetaTubeProvi
             throw new HttpRequestException($"部分已启用数据源查询失败，尚不能认定全部来源均无结果；各来源状态：{statuses}{suffix}");
         }
         if (merged is not null) {
+            merged = SanitizeActors(merged);
+            missingFields = MetadataCompletenessPolicy.MissingFields(merged, settings.CurrentMoviePath);
+            IReadOnlyList<string> skippedAmateur = merged.SkippedAmateurActors ?? [];
+            if (skippedAmateur.Count > 0) {
+                await LogAsync(settings, "演员过滤", $"已按素人化名规则跳过演员：{string.Join("、", skippedAmateur)}", cancellationToken);
+            }
             await LogAsync(settings, "元数据合并", $"最终字段：{Describe(merged)}", cancellationToken);
-            string remainText = missingFields.Count == 0 ? "无" : string.Join("、", missingFields.Select(MetadataHealthRules.UserLabelFor));
+            bool actorsOnlyAmateur = merged.Actors.Count == 0 && skippedAmateur.Count > 0;
+            IReadOnlyList<string> sourceMissing = actorsOnlyAmateur
+                ? missingFields.Where(f => !string.Equals(f, "Actors", StringComparison.OrdinalIgnoreCase)).ToArray()
+                : missingFields;
+            string remainText = sourceMissing.Count == 0 ? "无" : string.Join("、", sourceMissing.Select(MetadataHealthRules.UserLabelFor));
+            string amateurNote = actorsOnlyAmateur ? $"（演员仅返回素人化名已跳过：{string.Join("、", skippedAmateur)}）" : "";
             if (deep) {
                 string contribText = providerContributions.Count > 0 ? string.Join("，", providerContributions) : "无新增缺失字段";
-                await LogAsync(settings, "深度同步汇总", $"已查完所有启用来源；来源贡献：{contribText}；仍缺字段：{remainText}", cancellationToken);
+                await LogAsync(settings, "深度同步汇总", $"已查完所有启用来源；来源贡献：{contribText}；仍缺字段：{remainText}{amateurNote}", cancellationToken);
             }
-            if (exhausted)
-                await LogAsync(settings, "元数据路由", $"已穷尽当前已启用来源，缺失字段为来源本身无数据：{remainText}", cancellationToken);
+            if (exhausted) {
+                string msg = sourceMissing.Count == 0 && actorsOnlyAmateur
+                    ? $"已穷尽当前已启用来源，演员仅返回素人化名已跳过：{string.Join("、", skippedAmateur)}"
+                    : $"已穷尽当前已启用来源，缺失字段为来源本身无数据：{remainText}{amateurNote}";
+                await LogAsync(settings, "元数据路由", msg, cancellationToken);
+            }
             else {
                 string reasonText = !string.IsNullOrWhiteSpace(stopReason)
                     ? stopReason
                     : failedSources.Count > 0
                         ? $"以下来源查询失败：{string.Join("、", failedSources)}"
                         : "部分来源失败或跳过";
-                await LogAsync(settings, "元数据路由", $"尚未查完全部启用来源（原因：{reasonText}），缺失字段：{remainText}", cancellationToken);
+                await LogAsync(settings, "元数据路由", $"尚未查完全部启用来源（原因：{reasonText}），缺失字段：{remainText}{amateurNote}", cancellationToken);
             }
         }
         settings.Completion?.Invoke(new(exhausted, missingFields, remainingProviders, failedSources, stopReason));
@@ -1211,6 +1267,11 @@ public sealed class CompositeMetadataProvider(AmaneProvider amane, MetaTubeProvi
     public static ProviderMetadata Merge(ProviderMetadata primary, ProviderMetadata fallback)
     {
         IReadOnlyList<MetadataImage> mergedImages = MergeImages(primary.Images, fallback.Images);
+        IReadOnlyList<string> mergedActors = MergeActorNamesWithSkipped(
+            primary.Actors,
+            fallback.Actors,
+            (primary.SkippedAmateurActors ?? []).Concat(fallback.SkippedAmateurActors ?? []).ToArray(),
+            out IReadOnlyList<string> skippedAmateurActors);
         return primary with {
             Title = MetadataTitlePolicy.IsPlaceholderTitle(primary.Title, primary.Code)
                 ? FirstText(fallback.Title, primary.Title)
@@ -1227,7 +1288,8 @@ public sealed class CompositeMetadataProvider(AmaneProvider amane, MetaTubeProvi
             Country = FirstText(primary.Country, fallback.Country),
             Rating = primary.Rating is > 0 ? primary.Rating : fallback.Rating,
             Genres = UnionValues(primary.Genres, fallback.Genres),
-            Actors = MergeActorNames(primary.Actors, fallback.Actors),
+            Actors = mergedActors,
+            SkippedAmateurActors = skippedAmateurActors.Count > 0 ? skippedAmateurActors : null,
             Images = mergedImages,
             FallbackImages = (primary.FallbackImages ?? [])
                 .Concat(CollectUnusedFallbackImages(mergedImages, primary.Images.Concat(fallback.Images).ToArray()))
@@ -1237,6 +1299,19 @@ public sealed class CompositeMetadataProvider(AmaneProvider amane, MetaTubeProvi
             Confidence = Math.Max(primary.Confidence, fallback.Confidence),
             FieldSources = MergeFieldSources(primary, fallback),
             RawResponseHash = MergeHashes(primary.RawResponseHash, fallback.RawResponseHash),
+        };
+    }
+
+    internal static ProviderMetadata SanitizeActors(ProviderMetadata metadata)
+    {
+        if (metadata.TmdbId is > 0 || string.Equals(metadata.Provider, "Douban", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(metadata.Provider, "iTunes", StringComparison.OrdinalIgnoreCase))
+            return metadata;
+        IReadOnlyList<string> clean = MergeActorNamesWithSkipped(
+            metadata.Actors, [], metadata.SkippedAmateurActors, out IReadOnlyList<string> skipped);
+        return metadata with {
+            Actors = clean,
+            SkippedAmateurActors = skipped.Count > 0 ? skipped : null,
         };
     }
 
@@ -1290,15 +1365,37 @@ public sealed class CompositeMetadataProvider(AmaneProvider amane, MetaTubeProvi
         primary.Concat(fallback).Where(value => !string.IsNullOrWhiteSpace(value))
             .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
-    internal static IReadOnlyList<string> MergeActorNames(IReadOnlyList<string> primary, IReadOnlyList<string> fallback)
+    internal static IReadOnlyList<string> MergeActorNames(IReadOnlyList<string> primary, IReadOnlyList<string> fallback) =>
+        MergeActorNamesWithSkipped(primary, fallback, null, out _);
+
+    internal static IReadOnlyList<string> MergeActorNamesWithSkipped(
+        IReadOnlyList<string> primary,
+        IReadOnlyList<string> fallback,
+        IReadOnlyList<string>? existingSkipped,
+        out IReadOnlyList<string> skippedAmateur)
     {
-        var raw = primary.Concat(fallback)
-            .Select(value => value?.Trim() ?? "")
-            .Where(value => value.Length > 0
-                && !ActorNameSanitizer.IsDirtyUiActorName(value)
-                && !ActorNameSanitizer.IsAmateurPersonaName(value))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        var skipped = new List<string>();
+        var skippedSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (existingSkipped is not null) {
+            foreach (string rawSkipped in existingSkipped) {
+                string clean = rawSkipped?.Trim() ?? string.Empty;
+                if (clean.Length > 0 && skippedSeen.Add(clean)) skipped.Add(clean);
+            }
+        }
+        var raw = new List<string>();
+        var rawSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string rawInput in primary.Concat(fallback)) {
+            string trimmed = rawInput?.Trim() ?? string.Empty;
+            if (trimmed.Length == 0) continue;
+            string normalized = ActorNameSanitizer.NormalizeIncomingActorName(trimmed);
+            if (normalized.Length == 0 || ActorNameSanitizer.IsDirtyUiActorName(normalized)) continue;
+            if (ActorNameSanitizer.IsAmateurPersonaName(normalized)) {
+                if (skippedSeen.Add(normalized)) skipped.Add(normalized);
+                continue;
+            }
+            if (rawSeen.Add(normalized)) raw.Add(normalized);
+        }
+        skippedAmateur = skipped;
         if (raw.Count <= 1) return raw;
 
         static string Compact(string value) =>
@@ -1548,7 +1645,8 @@ public sealed class JavBusProvider(IHttpClientFactory? clients = null) : IMetada
     private static IReadOnlyList<string> BuildSearchPaths(string normalized, IReadOnlyList<string> slugs)
     {
         string primary = slugs.FirstOrDefault() ?? normalized;
-        string? stripped = MovieNumberFallback.StripNumericStudioPrefix(primary);
+        string? stripped = MovieNumberFallback.StripNumericStudioPrefix(primary)
+            ?? MovieNumberFallback.StripKnownCrossSiteAliasPrefix(primary);
         bool uncensored = JavBusCode.IsLikelyUncensored(normalized);
         var paths = new List<string>(4);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

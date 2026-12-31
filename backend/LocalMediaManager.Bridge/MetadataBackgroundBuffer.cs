@@ -8,7 +8,7 @@ namespace LocalMediaManager.Bridge;
 public sealed record BufferedMetadataResult(
     long TaskId, SyncMovie Movie, ProviderMetadata Metadata, PreparedFiles Files,
     bool Overwrite, string BaseUpdatedAt, bool ForceUpdateCode = false, string ScrapeStatus = "complete",
-    string? PlaceholderTitle = null);
+    string? PlaceholderTitle = null, bool RebindIdentity = false);
 
 /// <summary>
 /// Durable, bounded hand-off for completed background metadata work. Only this
@@ -101,7 +101,7 @@ public sealed class MetadataBackgroundBufferService : BackgroundService
             string summary = await mainWriter.ExecuteBackgroundAsync(ct => writer.ApplyAsync(
                 result.TaskId, result.Movie, result.Metadata, result.Files, result.Overwrite, ct,
                 forceUpdateCode: result.ForceUpdateCode, scrapeStatus: result.ScrapeStatus,
-                placeholderTitle: result.PlaceholderTitle), stoppingToken,
+                placeholderTitle: result.PlaceholderTitle, rebindIdentity: result.RebindIdentity), stoppingToken,
                 $"buffer-task-{result.TaskId}");
             Emit($"MAINWRITER_TX taskId={result.TaskId} timestamp={DateTimeOffset.UtcNow:O}");
             await DeleteAsync(connection, id, stoppingToken);
@@ -233,7 +233,7 @@ public sealed class MetadataBackgroundBufferService : BackgroundService
 
     private async Task<SqliteConnection> OpenAsync(CancellationToken token)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = bufferPath, Mode = SqliteOpenMode.ReadWriteCreate, Cache = SqliteCacheMode.Private }.ToString());
+        var connection = SqliteQueryHelpers.CreateConnection(bufferPath, SqliteOpenMode.ReadWriteCreate);
         await connection.OpenAsync(token);
         SqliteLockDiagnostics.AttachConnection(connection, "MetadataBackgroundBuffer", "write");
         await using var pragma = connection.CreateCommand();

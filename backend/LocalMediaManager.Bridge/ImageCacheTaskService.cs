@@ -40,7 +40,7 @@ public sealed class ImageCacheTaskService(
     {
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite);
         await using (SqliteCommand existing = connection.CreateCommand()) {
-            existing.CommandText = "SELECT Id,Status,TotalItems FROM Tasks WHERE TaskType='ImageCacheRebuild' AND Status NOT IN ('Completed','Failed','Cancelled') ORDER BY Id DESC LIMIT 1";
+            existing.CommandText = $"SELECT Id,Status,TotalItems FROM Tasks WHERE TaskType='ImageCacheRebuild' AND Status NOT IN {TaskLifecycleCatalog.BasicTerminalStatusesSql} ORDER BY Id DESC LIMIT 1";
             await using SqliteDataReader reader = await existing.ExecuteReaderAsync();
             if (await reader.ReadAsync())
                 return new(reader.GetInt64(0), reader.GetString(1), reader.GetInt64(2), "图片缓存重建任务已在队列中。");
@@ -178,7 +178,7 @@ public sealed class ImageCacheTaskService(
     {
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite, token);
         await ExecuteAsync(connection,
-            "UPDATE Tasks SET Status='Pending',Stage='Pending',ErrorMessage='上次运行异常中断，已恢复到队列。',UpdatedAt=$at WHERE TaskType='ImageCacheRebuild' AND Status IN ('Preparing','Running')",
+            $"UPDATE Tasks SET Status='Pending',Stage='Pending',ErrorMessage='上次运行异常中断，已恢复到队列。',UpdatedAt=$at WHERE TaskType='ImageCacheRebuild' AND Status IN {TaskLifecycleCatalog.RunningStatusesSql}",
             ("$at", Now()));
     }
 
@@ -198,11 +198,7 @@ public sealed class ImageCacheTaskService(
 
     private async Task<SqliteConnection> OpenAsync(SqliteOpenMode mode, CancellationToken token = default)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder {
-            DataSource = databasePath,
-            Mode = mode,
-            Cache = SqliteCacheMode.Private,
-        }.ToString());
+        var connection = new SqliteConnection(SqliteQueryHelpers.BuildConnectionString(databasePath, mode));
         await connection.OpenAsync(token);
         await SqlitePriority.ConfigureConnectionAsync(connection, mode, token);
         SqliteLockDiagnostics.AttachConnection(connection, "ImageCacheTask", mode == SqliteOpenMode.ReadOnly ? "read" : "write");

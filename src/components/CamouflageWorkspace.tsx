@@ -9,6 +9,7 @@ import LightModeRoundedIcon from '@mui/icons-material/LightModeRounded'
 import MenuRoundedIcon from '@mui/icons-material/MenuRounded'
 import PlayArrowRoundedIcon from '@mui/icons-material/PlayArrowRounded'
 import SearchRoundedIcon from '@mui/icons-material/SearchRounded'
+import { formatBytes as formatByteSize, formatDurationMinutes } from '@/utils/format'
 import {
   Alert,
   AppBar,
@@ -309,14 +310,13 @@ function readInitialOrientation(): CamoOrientation {
 
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return ''
-  const gb = bytes / (1024 * 1024 * 1024)
-  if (gb >= 1) return `${gb.toFixed(1)} GB`
-  return `${Math.max(1, Math.round(bytes / (1024 * 1024)))} MB`
+  return bytes >= 1024 * 1024 * 1024
+    ? formatByteSize(bytes, { empty: '', decimals: 1 })
+    : `${Math.max(1, Math.round(bytes / (1024 * 1024)))} MB`
 }
 
 function formatDurationMin(seconds: number): string {
-  if (!seconds || seconds <= 0) return ''
-  return `${Math.max(1, Math.round(seconds / 60))} 分钟`
+  return formatDurationMinutes(seconds, '')
 }
 
 function paletteForId(id: number): [string, string, string] {

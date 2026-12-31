@@ -202,7 +202,7 @@ public sealed partial class MetadataSyncExecutor
                            AND COALESCE(f.ExistsState,'')<>'Missing'
                            AND (l.Id IS NULL OR (l.IsEnabled=1{(hasAvailabilityColumn ? " AND COALESCE(l.AvailabilityStatus,'Online')='Online'" : string.Empty)}))
                     )
-                    AND NOT EXISTS(SELECT 1 FROM Tasks t WHERE t.TaskType='Sync' AND t.CurrentMovieId=m.Id AND t.Status NOT IN ('Completed','CompletedWithErrors','CompletedWithWarnings','NoResult','Blocked','Failed','Cancelled'))
+                    AND NOT EXISTS(SELECT 1 FROM Tasks t WHERE t.TaskType='Sync' AND t.CurrentMovieId=m.Id AND t.Status NOT IN {TaskLifecycleCatalog.TerminalStatusesSql})
                     """;
                 insert.Parameters.AddWithValueSafe("$targets", targetJson);
                 insert.Parameters.AddWithValueSafe("$ids", JsonSerializer.Serialize(groupIds));
@@ -215,11 +215,11 @@ public sealed partial class MetadataSyncExecutor
             // Include an already queued image repair, but never claim an unrelated Sync
             // task as an image repair. Conflicts are explicit per-movie results.
             await using var read = db.CreateCommand();
-            read.CommandText = """
+            read.CommandText = $"""
                 SELECT m.Id,t.Id FROM Movies m LEFT JOIN Tasks t ON t.Id=(
                   SELECT MAX(Id) FROM Tasks WHERE TaskType='Sync' AND CurrentMovieId=m.Id
                     AND json_extract(PayloadJson,'$.Trigger')='ImageRepair'
-                    AND (CreatedAt=$at OR Status NOT IN ('Completed','CompletedWithErrors','CompletedWithWarnings','NoResult','Blocked','Failed','Cancelled')))
+                    AND (CreatedAt=$at OR Status NOT IN {TaskLifecycleCatalog.TerminalStatusesSql}))
                 WHERE m.Id IN (SELECT value FROM json_each($ids))
                 """;
             read.Parameters.AddWithValueSafe("$ids", JsonSerializer.Serialize(scrapeIds));

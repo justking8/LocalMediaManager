@@ -545,7 +545,6 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
         var fourKMovies = new HashSet<long>();
         var resolutionRankByMovie = new Dictionary<long, (int Rank, string Label)>();
         var movieCodesById = new Dictionary<long, string>();
-        var movieGenresById = new Dictionary<long, string[]>();
         var libraryNamesByMovie = new Dictionary<long, List<string>>();
         var actorsByMovie = new Dictionary<long, List<string>>();
         foreach (KeyValuePair<string, (long Id, double? Rating, string Title)> kv in ownedByNorm)
@@ -560,46 +559,14 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
                 map[movieId] = (rank, label);
         }
 
-        static (int Rank, string Label) ClassifyResolution(int width, int height, string fileName)
-        {
-            if (height >= 2000 || width >= 3600) return (5, "4K");
-            if (height >= 1400 || width >= 2500) return (4, "2K");
-            if (height >= 1000 || width >= 1800) return (3, "1080P");
-            if (height >= 680 || width >= 1200) return (2, "720P");
-            if (height > 0 || width > 0) return (1, "标清");
-            if (!string.IsNullOrWhiteSpace(fileName)) {
-                if (Regex.IsMatch(fileName, @"(?<![A-Z0-9])(?:4K|2160P|UHD)(?![A-Z0-9])", RegexOptions.IgnoreCase))
-                    return (5, "4K");
-                if (Regex.IsMatch(fileName, @"(?<![A-Z0-9])(?:2K|1440P)(?![A-Z0-9])", RegexOptions.IgnoreCase))
-                    return (4, "2K");
-                if (Regex.IsMatch(fileName, @"(?<![A-Z0-9])(?:1080P|FHD)(?![A-Z0-9])", RegexOptions.IgnoreCase))
-                    return (3, "1080P");
-                if (Regex.IsMatch(fileName, @"(?<![A-Z0-9])720P(?![A-Z0-9])", RegexOptions.IgnoreCase))
-                    return (2, "720P");
-            }
-            return (0, "");
-        }
+        static (int Rank, string Label) ClassifyResolution(int width, int height, string fileName) =>
+            ProductReader.ClassifyCardResolution(width, height, fileName);
 
         if (ownedMovieIds.Length > 0) {
             string idsJson = JsonSerializer.Serialize(ownedMovieIds);
-            bool hasHardcodedCol = await SqlitePriority.ColumnExistsAsync(conn, "Movies", "HasHardcodedSubtitle", token);
-            bool hasGenresCol = await SqlitePriority.ColumnExistsAsync(conn, "Movies", "Genres", token);
-            if (hasHardcodedCol || hasGenresCol) {
-                string hardExpr = hasHardcodedCol ? "COALESCE(HasHardcodedSubtitle, 0)" : "0";
-                string genreExpr = hasGenresCol ? "COALESCE(Genres, '')" : "''";
-                await using SqliteCommand mqMeta = conn.CreateCommand();
-                mqMeta.CommandText = $"SELECT Id, {hardExpr}, {genreExpr} FROM Movies WHERE Id IN (SELECT value FROM json_each($ids))";
-                mqMeta.Parameters.AddWithValueSafe("$ids", idsJson);
-                await using SqliteDataReader mr = await mqMeta.ExecuteReaderAsync(token);
-                while (await mr.ReadAsync(token)) {
-                    long mid = mr.GetInt64(0);
-                    if (mr.GetInt64(1) == 1) subMovies.Add(mid);
-                    string rawGenres = mr.IsDBNull(2) ? "" : mr.GetString(2);
-                    if (!string.IsNullOrWhiteSpace(rawGenres)) {
-                        string[] parsed = rawGenres.Split([',', '，', '/', '、', ';', '|'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                        if (parsed.Length > 0) movieGenresById[mid] = parsed;
-                    }
-                }
+            HashSet<long> hardcodedSubIds = await MetadataHealthRules.ReadHardcodedSubtitleMovieIdsAsync(conn, token);
+            foreach (long mid in ownedMovieIds) {
+                if (hardcodedSubIds.Contains(mid)) subMovies.Add(mid);
             }
             if (await SqlitePriority.TableExistsAsync(conn, "MovieTags", token)
                 && await SqlitePriority.TableExistsAsync(conn, "Tags", token)) {
@@ -615,10 +582,10 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
                 while (await tr.ReadAsync(token)) {
                     long mid = tr.GetInt64(0);
                     string tag = tr.IsDBNull(1) ? "" : tr.GetString(1);
-                    if (tag is "字幕" or "中字" or "中文字幕" or "subtitle" or "sub") subMovies.Add(mid);
-                    if (tag is "无码" or "無碼" or "无码流出" or "無碼流出" or "uncensored") uncensoredMovies.Add(mid);
-                    if (tag is "ai-破解" or "ai破解" or "破解" or "无码破解" or "無碼破解" or "去码" or "去碼" or "cracked") crackedMovies.Add(mid);
-                    if (tag is "有码" or "有碼" or "censored") censoredMovies.Add(mid);
+                    if (FilenameSuffixTagService.IsSubtitleCustomTag(tag)) subMovies.Add(mid);
+                    if (FilenameSuffixTagService.IsUncensoredCustomTag(tag)) uncensoredMovies.Add(mid);
+                    if (FilenameSuffixTagService.IsCrackedCustomTag(tag)) crackedMovies.Add(mid);
+                    if (FilenameSuffixTagService.IsCensoredCustomTag(tag)) censoredMovies.Add(mid);
                     if (tag is "4k" or "uhd" or "2160p") {
                         fourKMovies.Add(mid);
                         RecordResolution(resolutionRankByMovie, mid, 5, "4K");
@@ -646,17 +613,71 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
                         actorList.Add(actorName);
                 }
             }
+            var movieIsScraped = new HashSet<long>();
+            var movieIsStandard = new HashSet<long>();
+            var studiosByMovie = new Dictionary<long, List<string>>();
+            var externalProvidersByMovie = new Dictionary<long, List<string>>();
+            await using (SqliteCommand mq = conn.CreateCommand()) {
+                mq.CommandText = "SELECT Id, COALESCE(IsScraped, 0) FROM Movies WHERE Id IN (SELECT value FROM json_each($ids))";
+                mq.Parameters.AddWithValueSafe("$ids", idsJson);
+                await using SqliteDataReader mr = await mq.ExecuteReaderAsync(token);
+                while (await mr.ReadAsync(token)) {
+                    if (mr.GetInt64(1) != 0) movieIsScraped.Add(mr.GetInt64(0));
+                }
+            }
+            if (await SqlitePriority.TableExistsAsync(conn, "MovieStudios", token)
+                && await SqlitePriority.TableExistsAsync(conn, "Studios", token)) {
+                await using SqliteCommand sq = conn.CreateCommand();
+                sq.CommandText = """
+                    SELECT ms.MovieId, COALESCE(s.Name, '')
+                      FROM MovieStudios ms
+                      JOIN Studios s ON s.Id = ms.StudioId
+                     WHERE ms.MovieId IN (SELECT value FROM json_each($ids))
+                    """;
+                sq.Parameters.AddWithValueSafe("$ids", idsJson);
+                await using SqliteDataReader sr = await sq.ExecuteReaderAsync(token);
+                while (await sr.ReadAsync(token)) {
+                    long mid = sr.GetInt64(0);
+                    string sname = sr.IsDBNull(1) ? "" : sr.GetString(1).Trim();
+                    if (sname.Length == 0) continue;
+                    if (!studiosByMovie.TryGetValue(mid, out var sList)) studiosByMovie[mid] = sList = [];
+                    sList.Add(sname);
+                }
+            }
+            if (await SqlitePriority.TableExistsAsync(conn, "ExternalIds", token)) {
+                await using SqliteCommand eq = conn.CreateCommand();
+                eq.CommandText = """
+                    SELECT DISTINCT EntityId, COALESCE(Provider, '')
+                      FROM ExternalIds
+                     WHERE EntityType = 'Movie'
+                       AND EntityId IN (SELECT value FROM json_each($ids))
+                    """;
+                eq.Parameters.AddWithValueSafe("$ids", idsJson);
+                await using SqliteDataReader er = await eq.ExecuteReaderAsync(token);
+                while (await er.ReadAsync(token)) {
+                    long mid = er.GetInt64(0);
+                    string prov = er.IsDBNull(1) ? "" : er.GetString(1).Trim();
+                    if (prov.Length == 0) continue;
+                    if (!externalProvidersByMovie.TryGetValue(mid, out var pList)) externalProvidersByMovie[mid] = pList = [];
+                    pList.Add(prov);
+                }
+            }
             if (await SqlitePriority.TableExistsAsync(conn, "MediaFiles", token)) {
                 bool hasWidthCol = await SqlitePriority.ColumnExistsAsync(conn, "MediaFiles", "ResolutionWidth", token);
                 bool hasFilePathCol = await SqlitePriority.ColumnExistsAsync(conn, "MediaFiles", "FilePath", token);
                 bool hasLibrariesTable = await SqlitePriority.TableExistsAsync(conn, "Libraries", token);
+                bool hasLibTypeCol = hasLibrariesTable && await SqlitePriority.ColumnExistsAsync(conn, "Libraries", "LibraryType", token);
+                bool hasLibFolderCol = hasLibrariesTable && await SqlitePriority.ColumnExistsAsync(conn, "Libraries", "IsFolder", token);
                 string widthExpr = hasWidthCol ? "COALESCE(mf.ResolutionWidth, 0)" : "0";
                 string pathExpr = hasFilePathCol ? "COALESCE(mf.FilePath, '')" : "''";
                 string libJoin = hasLibrariesTable ? "LEFT JOIN Libraries l ON l.Id = mf.LibraryId" : "";
                 string libNameExpr = hasLibrariesTable ? "COALESCE(l.Name, '')" : "''";
+                string isStdExpr = hasLibrariesTable
+                    ? $"CASE WHEN {(hasLibFolderCol ? "COALESCE(l.IsFolder,0)=0 AND " : "")}{(hasLibTypeCol ? "LOWER(COALESCE(l.LibraryType,'Standard'))='standard'" : "1=1")} THEN 1 ELSE 0 END"
+                    : "1";
                 await using SqliteCommand fq = conn.CreateCommand();
                 fq.CommandText = $"""
-                    SELECT mf.MovieId, mf.MediaType, COALESCE(mf.FileName,''), {pathExpr}, {widthExpr}, COALESCE(mf.ResolutionHeight, 0), {libNameExpr}
+                    SELECT mf.MovieId, mf.MediaType, COALESCE(mf.FileName,''), {pathExpr}, {widthExpr}, COALESCE(mf.ResolutionHeight, 0), {libNameExpr}, {isStdExpr}
                       FROM MediaFiles mf
                       {libJoin}
                      WHERE mf.MovieId IN (SELECT value FROM json_each($ids))
@@ -673,6 +694,8 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
                     int width = fr.IsDBNull(4) ? 0 : fr.GetInt32(4);
                     int height = fr.IsDBNull(5) ? 0 : fr.GetInt32(5);
                     string libName = fr.IsDBNull(6) ? "" : fr.GetString(6).Trim();
+                    bool isStdLib = fr.GetInt64(7) == 1;
+                    if (isStdLib) movieIsStandard.Add(mid);
                     if (mediaType.Equals("Subtitle", StringComparison.OrdinalIgnoreCase)) {
                         subMovies.Add(mid);
                         continue;
@@ -689,13 +712,12 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
                         try { parentDir = Path.GetFileName(Path.GetDirectoryName(filePath)); } catch { }
                     }
                     movieCodesById.TryGetValue(mid, out string? codeForMovie);
-                    movieGenresById.TryGetValue(mid, out string[]? genresForMovie);
                     FileEditionInfo edition = FilenameSuffixTagService.DetectFileEdition(
                         string.IsNullOrWhiteSpace(filePath) ? fileName : filePath,
                         parentDir,
-                        isStandardScraped: true,
+                        isStandardScraped: false,
                         movieCode: codeForMovie,
-                        genres: genresForMovie,
+                        genres: null,
                         checkSidecarSubtitles: false);
                     if (edition.HasSubtitle) subMovies.Add(mid);
                     if (edition.IsUncensored) uncensoredMovies.Add(mid);
@@ -709,14 +731,25 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
                     }
                 }
             }
+            foreach (long mid in ownedMovieIds) {
+                if (uncensoredMovies.Contains(mid) || crackedMovies.Contains(mid) || censoredMovies.Contains(mid))
+                    continue;
+                movieCodesById.TryGetValue(mid, out string? codeForMovie);
+                studiosByMovie.TryGetValue(mid, out List<string>? sList);
+                externalProvidersByMovie.TryGetValue(mid, out List<string>? pList);
+                if (FilenameSuffixTagService.IsHighConfidenceCommercialCensored(
+                    codeForMovie, sList, pList, movieIsStandard.Contains(mid), movieIsScraped.Contains(mid))) {
+                    censoredMovies.Add(mid);
+                }
+            }
         }
 
-        string ResolveMosaicEdition(long movieId)
+        string? ResolveMosaicEdition(long movieId)
         {
             if (uncensoredMovies.Contains(movieId)) return "无码";
             if (crackedMovies.Contains(movieId)) return "破解";
             if (censoredMovies.Contains(movieId)) return "有码";
-            return "有码";
+            return null;
         }
 
         string? ResolveResolutionLabel(long movieId) =>
@@ -769,7 +802,7 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
 
             if (ownedByNorm.TryGetValue(norm, out var ownedExact)) {
                 ownedCount++;
-                string mosaic = ResolveMosaicEdition(ownedExact.Id);
+                string? mosaic = ResolveMosaicEdition(ownedExact.Id);
                 string? resLabel = ResolveResolutionLabel(ownedExact.Id);
                 results.Add(new(raw, norm, "owned", MovieId: ownedExact.Id, Rating: ownedExact.Rating, Title: ownedExact.Title,
                     Actors: ResolveActors(ownedExact.Id),
@@ -784,7 +817,7 @@ public sealed partial class DeletedMovieHistoryService(string databasePath, IMov
             }
             if (!strictUncensored && ownedByCompact.TryGetValue(compact, out var ownedFuzzy)) {
                 ownedCount++;
-                string mosaic = ResolveMosaicEdition(ownedFuzzy.Id);
+                string? mosaic = ResolveMosaicEdition(ownedFuzzy.Id);
                 string? resLabel = ResolveResolutionLabel(ownedFuzzy.Id);
                 results.Add(new(raw, norm, "owned", MovieId: ownedFuzzy.Id, Rating: ownedFuzzy.Rating, Title: ownedFuzzy.Title,
                     Actors: ResolveActors(ownedFuzzy.Id),

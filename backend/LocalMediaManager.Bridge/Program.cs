@@ -1,3 +1,4 @@
+using static BridgeHttpHelpers;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
@@ -153,7 +154,9 @@ builder.Services.AddSingleton(serviceProvider => new LibraryWorkflowService(
     safeDelete: serviceProvider.GetRequiredService<SafeDeleteWorkflowService>(),
     cloudScan: serviceProvider.GetRequiredService<CloudLibraryScanService>(),
     onSubtitlesAutoManaged: (libIds, ct) =>
-        serviceProvider.GetRequiredService<SubtitleCatSyncService>().TriggerPostScanSubtitleSyncIfEnabledAsync(libIds, ct)));
+        serviceProvider.GetRequiredService<SubtitleCatSyncService>().TriggerPostScanSubtitleSyncIfEnabledAsync(libIds, ct),
+    onLocalScanAdded: (libId, ct) =>
+        serviceProvider.GetRequiredService<MediaResolutionScanTaskService>().StartScanAsync(libId, triggeredByUpgrade: false, ct)));
 builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<LibraryWorkflowService>());
 var mediaStorageResolver = new MediaStoragePathResolver(databasePath, installRoot, configuredImageRoot);
 builder.Services.AddSingleton(mediaStorageResolver);
@@ -185,6 +188,11 @@ builder.Services.AddSingleton(serviceProvider => new MediaProbeService(
     serviceProvider.GetRequiredService<FfmpegLocator>(),
     serviceProvider.GetRequiredService<FfmpegPluginSettingsService>(),
     serviceProvider.GetRequiredService<RemoteMediaStreamService>()));
+builder.Services.AddSingleton(serviceProvider => new MediaResolutionScanTaskService(
+    databasePath,
+    serviceProvider.GetRequiredService<FfmpegLocator>(),
+    serviceProvider.GetRequiredService<FfmpegPluginSettingsService>(),
+    serviceProvider.GetRequiredService<TaskLogService>()));
 builder.Services.AddSingleton(new MetadataWriteService(databasePath));
 builder.Services.AddSingleton<MainWriter>();
 builder.Services.AddSingleton(serviceProvider => new MetadataBackgroundBufferService(
@@ -216,7 +224,12 @@ builder.Services.AddSingleton(serviceProvider => new AutomationMaintenanceHandle
     serviceProvider.GetRequiredService<LogMaintenanceService>(),
     serviceProvider.GetRequiredService<MediaStoragePathResolver>(),
     serviceProvider.GetService<RuntimeLogService>()));
-builder.Services.AddSingleton<UnifiedAutomationScheduler>();
+bool isDesktopLocalHost = OperatingSystem.IsWindows()
+    && string.IsNullOrWhiteSpace(fnosHostDataPath)
+    && !standardDockerMode;
+builder.Services.AddSingleton(serviceProvider => new UnifiedAutomationScheduler(
+    serviceProvider.GetRequiredService<AutomationPlanStore>(),
+    missedGraceWindow: isDesktopLocalHost ? TimeSpan.FromHours(2) : null));
 builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<UnifiedAutomationScheduler>());
 builder.Services.AddSingleton(new FfmpegLocator(databasePath, AppContext.BaseDirectory));
 builder.Services.AddSingleton(serviceProvider => new FfmpegPluginSettingsService(
@@ -249,7 +262,8 @@ builder.Services.AddSingleton(serviceProvider => new VisualDuplicateService(
     databasePath,
     serviceProvider.GetRequiredService<MediaStoragePathResolver>(),
     serviceProvider.GetRequiredService<FfmpegLocator>(),
-    serviceProvider.GetRequiredService<FfmpegPluginSettingsService>()));
+    serviceProvider.GetRequiredService<FfmpegPluginSettingsService>(),
+    serviceProvider.GetService<IMovieNumberExtractor>()));
 builder.Services.AddSingleton(serviceProvider => new ScraperVersionService(
     serviceProvider.GetRequiredService<MetadataProviderSettingsService>()));
 builder.Services.AddSingleton(serviceProvider => new FfmpegInstallService(
@@ -397,7 +411,9 @@ builder.Services.AddSingleton(serviceProvider => new ActorProfileProviderService
 builder.Services.AddSingleton(serviceProvider => new ActorProfileCompleteTaskService(
     databasePath,
     serviceProvider.GetRequiredService<ActorProfileProviderService>(),
-    serviceProvider.GetRequiredService<TaskLogService>()));
+    serviceProvider.GetRequiredService<TaskLogService>(),
+    serviceProvider.GetRequiredService<MetadataHealthAnalysisService>(),
+    serviceProvider.GetRequiredService<DashboardSnapshotService>()));
 builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<ActorProfileCompleteTaskService>());
 builder.Services.AddSingleton(serviceProvider => new AiActorDuplicateTaskService(
     databasePath,
@@ -534,7 +550,8 @@ builder.Services.AddSingleton(serviceProvider => new SafeDeleteWorkflowService(
 builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<SafeDeleteWorkflowService>());
 builder.Services.AddSingleton(serviceProvider => new DuplicateOrganizerWorkflowService(
     databasePath,
-    serviceProvider.GetRequiredService<SafeDeleteWorkflowService>()));
+    serviceProvider.GetRequiredService<SafeDeleteWorkflowService>(),
+    serviceProvider.GetService<IMovieNumberExtractor>()));
 builder.Services.AddSingleton(serviceProvider => new LocalSidecarImportService(
     databasePath,
     serviceProvider.GetRequiredService<MediaStoragePathResolver>(),
@@ -597,7 +614,8 @@ builder.Services.AddSingleton(serviceProvider => new TaskCommandService(database
     actorMovieRecalibration: serviceProvider.GetRequiredService<ActorMovieRecalibrationTaskService>(),
     mediaStorageRootMigration: serviceProvider.GetRequiredService<MediaStorageRootMigrationTaskService>(),
     backupDirectoryMigration: serviceProvider.GetRequiredService<BackupDirectoryMigrationTaskService>(),
-    subtitleSync: serviceProvider.GetRequiredService<SubtitleCatSyncService>()));
+    subtitleSync: serviceProvider.GetRequiredService<SubtitleCatSyncService>(),
+    mediaResolutionScan: serviceProvider.GetRequiredService<MediaResolutionScanTaskService>()));
 
 var app = builder.Build();
 // Register business adapters only after the complete service graph exists. Disabled
@@ -619,7 +637,12 @@ var app = builder.Build();
     SubtitleCatSyncService subtitleSync = app.Services.GetRequiredService<SubtitleCatSyncService>();
     scheduler.RegisterHandler(SubtitleCatSyncService.TaskTypeName, subtitleSync.ExecuteScheduledAsync);
     scheduler.RegisterHandler("SmartAutoTag", async (_, _, token) => {
-        await FilenameSuffixTagService.BackfillAllMoviesAsync(databasePath, null, token, background: true);
+        FilenameSuffixBackfillResult backfill = await FilenameSuffixTagService.BackfillAllMoviesAsync(databasePath, null, token, background: true);
+        if (backfill.TagsAdded > 0 || backfill.UpdatedMovies > 0 || backfill.MergedDuplicateCategories > 0) {
+            subtitleSync.InvalidateCache();
+            app.Services.GetRequiredService<MetadataHealthAnalysisService>().Invalidate();
+            app.Services.GetRequiredService<DashboardSnapshotService>().Invalidate();
+        }
         return null;
     });
     SafeDeleteWorkflowService safeDelete = app.Services.GetRequiredService<SafeDeleteWorkflowService>();
@@ -643,8 +666,19 @@ app.Lifetime.ApplicationStarted.Register(() => {
         _ = Task.Run(async () => {
             try {
                 await FilenameSuffixTagService.ReconcileLegacyMosaicCategoriesAsync(databasePath);
+                UpgradeTagReconciliationResult tagReconcile = await FilenameSuffixTagService.RunOneTimeUpgradeTagReconciliationAsync(databasePath, app.Lifetime.ApplicationStopping);
+                if (tagReconcile.CleanedIssue59 > 0 || tagReconcile.RestoredSubtitles > 0 || tagReconcile.CleanedLegacyCensored > 0) {
+                    app.Services.GetRequiredService<SubtitleCatSyncService>().InvalidateCache();
+                    app.Services.GetRequiredService<MetadataHealthAnalysisService>().Invalidate();
+                    app.Services.GetRequiredService<DashboardSnapshotService>().Invalidate();
+                    RuntimeLogHub.WriteApp("Info", "Migration",
+                        $"启动自动校对自定义标签完成：找回已下载/外挂字幕标签 {tagReconcile.RestoredSubtitles} 条，清理旧版来源误标 {tagReconcile.CleanedIssue59} 条，清理历史默认「有码」 {tagReconcile.CleanedLegacyCensored} 条。");
+                }
                 await app.Services.GetRequiredService<VisualDuplicateService>().RecoverInterruptedTasksAsync();
                 await app.Services.GetRequiredService<SubtitleCatSyncService>().RecoverInterruptedTasksAsync();
+                MediaResolutionScanTaskService resScan = app.Services.GetRequiredService<MediaResolutionScanTaskService>();
+                await resScan.RecoverInterruptedTasksAsync(app.Lifetime.ApplicationStopping);
+                _ = await resScan.EnsureOneTimeUpgradeScanAsync(app.Lifetime.ApplicationStopping);
             } catch { }
             try {
                 MetadataProviderSettingsService metadataSettings = app.Services.GetRequiredService<MetadataProviderSettingsService>();
@@ -1011,175 +1045,7 @@ app.Use(async (context, next) => {
     }
 });
 
-app.MapGet("/api/access-lock/status", async (HttpContext context, AccessLockService service, PublicCinemaService publicCinema, CancellationToken token) => {
-    AccessLockStatusDto status = service.Status(context);
-    bool hasPublicCinema = (status.CamouflageEnabled || !status.Locked)
-        && await publicCinema.HasEnabledPublicLibraryAsync(token);
-    return Results.Ok(status with { HasPublicCinemaLibrary = hasPublicCinema });
-});
-app.MapPost("/api/access-lock/unlock", (AccessLockUnlockCommand command, HttpContext context, AccessLockService service) => {
-    AccessLockResultDto result = service.Unlock(command, context);
-    return result.Success ? Results.Ok(result) : Results.Json(result, statusCode: result.RetryAfterSeconds > 0 ? StatusCodes.Status429TooManyRequests : StatusCodes.Status401Unauthorized);
-});
-app.MapPost("/api/access-lock/configure", (AccessLockCommand command, HttpContext context, AccessLockService service) => {
-    AccessLockResultDto result = service.Configure(command, context);
-    return result.Success
-        ? Results.Ok(result)
-        : Results.Json(result, statusCode: result.RetryAfterSeconds > 0 ? StatusCodes.Status429TooManyRequests : StatusCodes.Status400BadRequest);
-});
-app.MapPost("/api/access-lock/disable", (AccessLockDisableCommand command, HttpContext context, AccessLockService service) => {
-    AccessLockResultDto result = service.Disable(command.CurrentPassword, context);
-    return result.Success
-        ? Results.Ok(result)
-        : Results.Json(result, statusCode: result.RetryAfterSeconds > 0 ? StatusCodes.Status429TooManyRequests : StatusCodes.Status401Unauthorized);
-});
-app.MapPost("/api/access-lock/reset", (AccessLockResetCommand command, HttpContext context, AccessLockService service) => {
-    AccessLockResultDto result = service.Reset(command, context);
-    return result.Success ? Results.Ok(result) : Results.Json(result, statusCode: result.RetryAfterSeconds > 0 ? StatusCodes.Status429TooManyRequests : StatusCodes.Status401Unauthorized);
-});
-app.MapPost("/api/access-lock/idle-auto-lock", (AccessLockIdleAutoLockCommand command, HttpContext context, AccessLockService service) => {
-    AccessLockResultDto result = service.SetIdleAutoLock(command.Enabled, context);
-    return result.Success ? Results.Ok(result) : Results.Json(result, statusCode: StatusCodes.Status400BadRequest);
-});
-app.MapPost("/api/access-lock/camouflage", (AccessLockCamouflageCommand command, HttpContext context, AccessLockService service) => {
-    AccessLockResultDto result = service.SetCamouflage(command.Enabled, context);
-    return result.Success ? Results.Ok(result) : Results.Json(result, statusCode: StatusCodes.Status400BadRequest);
-});
-app.MapPost("/api/access-lock/lock", (HttpContext context, AccessLockService service) => Results.Ok(service.Lock(context)));
-
-// Strictly isolated Public Cinema Space read + playback API surface.
-// Allowed only when unlocked OR when CamouflageEnabled is active; every handler
-// independently enforces Libraries.IsEnabled = 1 AND Libraries.IsPublicSpace = 1.
-app.MapGet("/api/public-cinema/overview", async (PublicCinemaService publicCinema, CancellationToken token) =>
-    Results.Ok(await publicCinema.GetOverviewAsync(token)));
-
-app.MapGet("/api/public-cinema/movies", async (string? query, string? genre, long? actorId, long? libraryId,
-    string? resolution, string? sort, int? page, int? pageSize, PublicCinemaService publicCinema, CancellationToken token) =>
-    Results.Ok(await publicCinema.ListMoviesAsync(query, genre, actorId, libraryId, resolution, sort, page ?? 1, pageSize ?? 24, token)));
-
-app.MapGet("/api/public-cinema/movies/{movieId:long}", async (long movieId, PublicCinemaService publicCinema, CancellationToken token) => {
-    PublicCinemaMovieDetailDto? detail = await publicCinema.GetMovieDetailAsync(movieId, token);
-    return detail is null ? Results.NotFound(new { code = "NOT_FOUND", message = "影片不存在。" }) : Results.Ok(detail);
-});
-
-app.MapGet("/api/public-cinema/actors", async (string? query, PublicCinemaService publicCinema, CancellationToken token) =>
-    Results.Ok(await publicCinema.ListActorsAsync(query, token)));
-
-app.MapGet("/api/public-cinema/genres", async (PublicCinemaService publicCinema, CancellationToken token) =>
-    Results.Ok(await publicCinema.ListGenresAsync(token)));
-
-app.MapGet("/api/public-cinema/images/{movieId:long}/primary", async (long movieId, string? variant, string? source,
-    HttpContext context, PublicCinemaService publicCinema, ImageAssetService images, CancellationToken token) => {
-    if (!await publicCinema.IsPublicMovieAsync(movieId, token)) return Results.NotFound();
-    ImageAssetContent? content = await images.ResolveMovieAsync(movieId, variant ?? "original", source, token);
-    return content is null ? Results.NotFound() : CachedImageResult(context, content, longCache: false, accessLockEnabled: true);
-});
-
-app.MapGet("/api/public-cinema/image-assets/{imageId:long}/content", async (long imageId, string? variant,
-    HttpContext context, PublicCinemaService publicCinema, ImageAssetService images, CancellationToken token) => {
-    if (!await publicCinema.IsPublicImageAssetAsync(imageId, token)) return Results.NotFound();
-    ImageAssetContent? content = await images.ResolveAssetAsync(imageId, variant, token);
-    return content is null ? Results.NotFound() : CachedImageResult(context, content, longCache: false, accessLockEnabled: true);
-});
-
-app.MapGet("/api/public-cinema/actors/{actorId:long}/image", async (long actorId, string? variant,
-    HttpContext context, PublicCinemaService publicCinema, ImageAssetService images, CancellationToken token) => {
-    if (!await publicCinema.IsPublicActorAsync(actorId, token)) return Results.NotFound();
-    ImageAssetContent? content = await images.ResolveActorAsync(actorId, variant, token);
-    return content is null ? Results.NotFound() : CachedImageResult(context, content, longCache: false, accessLockEnabled: true);
-});
-
-app.MapGet("/api/public-cinema/movies/{movieId:long}/stream-ticket", async (long movieId, long? mediaFileId,
-    HttpContext context, PublicCinemaService publicCinema, ResourceAccessTicketService tickets,
-    AdaptivePlaybackHlsService adaptiveHls, VideoSubtitleService subtitles,
-    PlaybackSettingsService playbackSettings, CancellationToken token) => {
-    PublicCinemaPlayableFile? file = await publicCinema.ResolvePlayablePublicFileAsync(movieId, mediaFileId, token);
-    if (file is null)
-        return Results.NotFound(new { code = "NOT_FOUND", message = "未找到可播放的公开影片。" });
-
-    PublicCinemaPlaybackPrefsDto publicPrefs = new();
-    try {
-        PlaybackSettingsDto ps = await playbackSettings.ReadAsync(token);
-        publicPrefs = new(
-            ps.SeekForwardSeconds,
-            ps.SeekBackwardSeconds,
-            ps.DefaultMuted,
-            ps.RememberVolume,
-            ps.Volume,
-            ps.PlaybackRate,
-            ps.RememberProgress,
-            ps.SubtitleFontSize,
-            ps.DefaultMode);
-    } catch { }
-
-    ResourceAccessTicket streamTicket = tickets.Issue(file.MediaFileId);
-    string escapedTicket = Uri.EscapeDataString(streamTicket.Token);
-    var subtitleTracks = new List<PublicCinemaSubtitleTrackDto>();
-    try {
-        VideoSubtitleListDto subList = await subtitles.ListAsync(movieId, file.MediaFileId, token);
-        if (subList.Items.Count > 0) {
-            ResourceAccessTicket subTicket = tickets.Issue(movieId, "subtitle", TimeSpan.FromMinutes(30), "subtitle");
-            string escapedSubTicket = Uri.EscapeDataString(subTicket.Token);
-            foreach (VideoSubtitleTrackDto track in subList.Items) {
-                subtitleTracks.Add(new(
-                    track.Index,
-                    track.Label,
-                    track.Language,
-                    track.Format,
-                    $"/api/videos/{movieId}/subtitles/{track.Index}/content?mediaFileId={file.MediaFileId}&ticket={escapedSubTicket}"));
-            }
-        }
-    } catch { }
-
-    if (file.IsRemoteCloud) {
-        return Results.Ok(new PublicCinemaStreamTicketDto(
-            streamTicket.Token,
-            streamTicket.ExpiresAt,
-            $"/api/media/{file.MediaFileId}/stream?ticket={escapedTicket}",
-            "direct",
-            null,
-            null,
-            0,
-            null,
-            file.ResolutionHeight > 0 ? file.ResolutionHeight : null,
-            true,
-            file.MediaFileId,
-            subtitleTracks,
-            publicPrefs));
-    }
-
-    if (string.IsNullOrWhiteSpace(file.FilePath) || !File.Exists(file.FilePath) || !IsVideoFile(file.FilePath))
-        return Results.NotFound(new { code = "LOCAL_FILE_MISSING", message = "影片文件当前不可访问，请检查存储目录连接。" });
-
-    tickets.SetStreamFile(streamTicket.Token, file.MediaFileId, file.FilePath, VideoContentType(file.FilePath));
-    PlaybackPlanDto plan = new("direct", 0, null, false, true);
-    try { plan = await adaptiveHls.ProbePlaybackPlanAsync(file.FilePath, token, context.Request.Headers.UserAgent.ToString()); } catch { }
-    int resolvedHeight = file.ResolutionHeight > 0 ? file.ResolutionHeight : (plan.VideoHeight ?? 0);
-    string hlsBase = $"/api/videos/{movieId}/media-files/{file.MediaFileId}/stream/hls/index.m3u8";
-    string streamBase = BuildStreamEndpointPath($"/api/videos/{movieId}/media-files/{file.MediaFileId}/stream", file.FilePath);
-    return Results.Ok(new PublicCinemaStreamTicketDto(
-        streamTicket.Token,
-        streamTicket.ExpiresAt,
-        $"{streamBase}?ticket={escapedTicket}",
-        plan.Mode,
-        plan.Mode is not ("direct" or "direct-stream") ? $"{hlsBase}?ticket={escapedTicket}" : null,
-        $"{hlsBase}?ticket={escapedTicket}&mode=transcode",
-        plan.DurationSeconds,
-        plan.RepairReason,
-        resolvedHeight > 0 ? resolvedHeight : null,
-        false,
-        file.MediaFileId,
-        subtitleTracks,
-        publicPrefs));
-});
-
-app.MapPost("/api/public-cinema/hls/stop", (PlaybackHlsStopCommand? command, AdaptivePlaybackHlsService adaptiveHls, CompatVideoStreamService compatStream) => {
-    int stopped = adaptiveHls.StopSessions(command?.Ticket) + compatStream.StopSessions(command?.Ticket);
-    return Results.Ok(new { stopped });
-});
-app.MapGet("/api/settings/direct-web", (DirectWebAccessService service) => Results.Ok(service.Status()));
-app.MapPut("/api/settings/direct-web", (DirectWebAccessUpdateCommand command, DirectWebAccessService service) =>
-    Results.Ok(service.SetEnabled(command.Enabled)));
+app.MapPublicAccessEndpoints();
 string? devBuildTag = Environment.GetEnvironmentVariable("LMM_DEV_BUILD_TAG")?.Trim();
 if (string.IsNullOrWhiteSpace(devBuildTag)) devBuildTag = null;
 app.MapGet("/health", () => Results.Ok(new {
@@ -1197,16 +1063,6 @@ app.MapGet("/health", () => Results.Ok(new {
     legacyDatabaseUsedForRuntime = false,
 }));
 
-app.MapPost("/api/remote-auth/pairing-requests", async (RemotePairingCreateCommand command, RemoteDeviceAuthService auth, CancellationToken token) =>
-    Results.Ok(await auth.CreatePairingRequestAsync(command.DeviceName, token)));
-app.MapGet("/api/remote-auth/pairing-requests", async (int? limit, RemoteDeviceAuthService auth, CancellationToken token) => Results.Ok(await auth.GetPairingHistoryAsync(limit ?? 50, token)));
-app.MapGet("/api/remote-auth/pairing-requests/pending", async (RemoteDeviceAuthService auth, CancellationToken token) => Results.Ok(await auth.GetPendingPairingsAsync(token)));
-app.MapPost("/api/remote-auth/pairing-requests/{pairingId}/approve", async (string pairingId, RemoteDeviceAuthService auth, CancellationToken token) => { await auth.ApprovePairingAsync(pairingId, true, token); return Results.Ok(); });
-app.MapPost("/api/remote-auth/pairing-requests/{pairingId}/reject", async (string pairingId, RemoteDeviceAuthService auth, CancellationToken token) => { await auth.ApprovePairingAsync(pairingId, false, token); return Results.Ok(); });
-app.MapPost("/api/remote-auth/pairing-requests/{pairingId}/complete", async (string pairingId, RemotePairingCompleteCommand command, RemoteDeviceAuthService auth, CancellationToken token) => Results.Ok(await auth.CompletePairingAsync(pairingId, command.DeviceCode, token)));
-app.MapPost("/api/remote-auth/token/refresh", async (RemoteRefreshCommand command, RemoteDeviceAuthService auth, CancellationToken token) => Results.Ok(await auth.RefreshAsync(command.RefreshToken, token)));
-app.MapGet("/api/remote-auth/devices", async (RemoteDeviceAuthService auth, CancellationToken token) => Results.Ok(await auth.ListDevicesAsync(token)));
-app.MapPost("/api/remote-auth/devices/{deviceId}/revoke", async (string deviceId, RemoteDeviceAuthService auth, CancellationToken token) => { await auth.RevokeDeviceAsync(deviceId, token); return Results.Ok(); });
 
 app.MapGet("/api/server-info", () => Results.Ok(new ServerInfoDto(
     "Local Media Manager", ProductVersion.Current, "v1", RuntimeInformation.OSDescription, 21,
@@ -1491,14 +1347,32 @@ app.MapPost("/api/developer/providers/cache/clear", (ProviderPlaygroundService s
     Results.Ok(service.ClearCache()));
 app.MapGet("/api/actors/{actorId:long}/profile-preview", async (long actorId, string? source, ActorProfileProviderService service, CancellationToken token) =>
     Results.Ok(await service.PreviewAsync(actorId, source, token)));
-app.MapPost("/api/actors/{actorId:long}/profile-apply", async (long actorId, ActorProfileCandidate candidate, ActorProfileProviderService service, CancellationToken token) =>
-    Results.Ok(await service.ApplyAsync(actorId, candidate, token)));
-app.MapPost("/api/actors/{actorId:long}/ai/complete-profile", async (long actorId, ActorProfileProviderService service, CancellationToken token) =>
-    Results.Ok(await service.CompleteWithAiAsync(actorId, token)));
+app.MapPost("/api/actors/{actorId:long}/profile-apply", async (long actorId, ActorProfileCandidate candidate, ActorProfileProviderService service,
+    MetadataHealthAnalysisService healthService, DashboardSnapshotService dashboards, CancellationToken token) => {
+    var result = await service.ApplyAsync(actorId, candidate, token);
+    SmartOrganizationReader.Invalidate(databasePath);
+    healthService.Invalidate();
+    dashboards.Invalidate();
+    return Results.Ok(result);
+});
+app.MapPost("/api/actors/{actorId:long}/ai/complete-profile", async (long actorId, ActorProfileProviderService service,
+    MetadataHealthAnalysisService healthService, DashboardSnapshotService dashboards, CancellationToken token) => {
+    var result = await service.CompleteWithAiAsync(actorId, token);
+    SmartOrganizationReader.Invalidate(databasePath);
+    healthService.Invalidate();
+    dashboards.Invalidate();
+    return Results.Ok(result);
+});
 app.MapPost("/api/actors/profile-complete", async (ActorProfileCompleteCommand command, ActorProfileCompleteTaskService service, CancellationToken token) =>
     Results.Ok(await service.EnqueueAsync(command, token)));
-app.MapPost("/api/actors/{actorId:long}/avatar/refresh", async (long actorId, ActorProfileProviderService service, CancellationToken token) =>
-    Results.Ok(await service.RefreshActorAvatarAsync(actorId, token)));
+app.MapPost("/api/actors/{actorId:long}/avatar/refresh", async (long actorId, ActorProfileProviderService service,
+    MetadataHealthAnalysisService healthService, DashboardSnapshotService dashboards, CancellationToken token) => {
+    var result = await service.RefreshActorAvatarAsync(actorId, token);
+    SmartOrganizationReader.Invalidate(databasePath);
+    healthService.Invalidate();
+    dashboards.Invalidate();
+    return Results.Ok(result);
+});
 app.MapGet("/api/plugins/ffmpeg/status", async (FfmpegLocator ffmpeg, FfmpegPluginSettingsService settings, CancellationToken token) => {
     FfmpegPluginSettingsDto current = await settings.ReadAsync(token);
     return Results.Ok(ffmpeg.Status(current.ExecutablePath));
@@ -1644,7 +1518,7 @@ app.MapPost("/api/remote-connections", async (RemoteConnectionCommand command, H
 app.MapPut("/api/remote-connections/{id:long}", async (long id, RemoteConnectionCommand command, HttpContext context, RemoteConnectionService service, CancellationToken token) => {
     if (!BridgeRequestSecurity.HasValidInternalSession(context, sessionToken)) return Results.Unauthorized();
     try { return Results.Ok(await service.UpdateAsync(id, command, token)); }
-    catch (KeyNotFoundException) { return Results.NotFound(); }
+    catch (KeyNotFoundException) { return Results.NotFound(new { code = "REMOTE_CONNECTION_NOT_FOUND", message = "远程连接不存在或已被删除。" }); }
     catch (ArgumentException error) { return Results.BadRequest(new { message = error.Message }); }
 });
 app.MapDelete("/api/remote-connections/{id:long}", async (long id, HttpContext context, RemoteConnectionService service, CancellationToken token) => {
@@ -1663,42 +1537,52 @@ app.MapPost("/api/remote-connections/test", async (RemoteConnectionCommand comma
 app.MapPost("/api/remote-connections/{id:long}/test", async (long id, string? networkPolicy, HttpContext context, RemoteConnectionService service, CancellationToken token) => {
     if (!BridgeRequestSecurity.HasValidInternalSession(context, sessionToken)) return Results.Unauthorized();
     try { return Results.Ok(await service.TestAsync(id, networkPolicy, token)); }
-    catch (KeyNotFoundException) { return Results.NotFound(); }
+    catch (KeyNotFoundException) { return Results.NotFound(new { code = "REMOTE_CONNECTION_NOT_FOUND", message = "远程连接不存在或已被删除。" }); }
 });
 app.MapGet("/api/remote-connections/{id:long}/browse", async (long id, string? path, int? page, int? pageSize, bool? refresh, bool? forceRefresh, string? networkPolicy, HttpContext context, RemoteConnectionService service, CancellationToken token) => {
     if (!BridgeRequestSecurity.HasValidInternalSession(context, sessionToken)) return Results.Unauthorized();
     try { return Results.Ok(await service.BrowseAsync(id, path ?? "/", page ?? 1, pageSize ?? 100, refresh == true, networkPolicy, token, forceRefresh == true)); }
-    catch (KeyNotFoundException) { return Results.NotFound(); }
+    catch (KeyNotFoundException) { return Results.NotFound(new { code = "REMOTE_CONNECTION_NOT_FOUND", message = "远程连接不存在或已被删除。" }); }
     catch (ArgumentException error) { return Results.BadRequest(new { message = error.Message }); }
 });
 app.MapGet("/api/media/{id:long}/playback", async (long id, HttpContext context, RemoteMediaStreamService service, CancellationToken token) => {
     if (!BridgeRequestSecurity.HasValidInternalSession(context, sessionToken)) return Results.Unauthorized();
     try { return Results.Ok(await service.GetPlaybackInfoAsync(id, token)); }
-    catch (KeyNotFoundException) { return Results.NotFound(); }
+    catch (KeyNotFoundException) { return Results.NotFound(new { code = "MEDIA_FILE_NOT_FOUND", message = "媒体文件不存在或已被删除。" }); }
 });
 app.MapGet("/api/libraries/{libraryId:long}/cloud-scan-preview", async (long libraryId, bool? forceRefresh, HttpContext context, CloudLibraryScanService service, CancellationToken token) => {
     if (!BridgeRequestSecurity.HasValidInternalSession(context, sessionToken)) return Results.Unauthorized();
     try { return Results.Ok(await service.PreviewAsync(libraryId, forceRefresh == true, token)); }
-    catch (KeyNotFoundException) { return Results.NotFound(); }
+    catch (KeyNotFoundException) { return Results.NotFound(new { code = "LIBRARY_NOT_FOUND", message = "媒体库不存在或已被删除。" }); }
     catch (ArgumentException error) { return Results.BadRequest(new { message = error.Message }); }
 });
 app.MapPost("/api/libraries/{libraryId:long}/cloud-scan-import", async (long libraryId, bool? forceRefresh, HttpContext context, CloudLibraryScanService service, CancellationToken token) => {
     if (!BridgeRequestSecurity.HasValidInternalSession(context, sessionToken)) return Results.Unauthorized();
     try { return Results.Ok(await service.ImportAsync(libraryId, forceRefresh == true, token)); }
-    catch (KeyNotFoundException) { return Results.NotFound(); }
+    catch (KeyNotFoundException) { return Results.NotFound(new { code = "LIBRARY_NOT_FOUND", message = "媒体库不存在或已被删除。" }); }
     catch (ArgumentException error) { return Results.BadRequest(new { message = error.Message }); }
     catch (InvalidOperationException error) { return Results.BadRequest(new { message = error.Message }); }
 });
 app.MapPost("/api/media/{id:long}/probe", async (long id, HttpContext context, MediaProbeService service, CancellationToken token) => {
     if (!BridgeRequestSecurity.HasValidInternalSession(context, sessionToken)) return Results.Unauthorized();
     try { return Results.Ok(await service.ProbeAsync(id, token)); }
-    catch (KeyNotFoundException) { return Results.NotFound(); }
+    catch (KeyNotFoundException) { return Results.NotFound(new { code = "MEDIA_FILE_NOT_FOUND", message = "媒体文件不存在或已被删除。" }); }
     catch (InvalidOperationException error) { return Results.BadRequest(new { message = error.Message }); }
+});
+app.MapPost("/api/media/{movieId:long}/report-resolution", async (long movieId, ObservedResolutionCommand command, HttpContext context, MediaProbeService service, CancellationToken token) => {
+    if (!BridgeRequestSecurity.HasValidInternalSession(context, sessionToken)) return Results.Unauthorized();
+    if (!File.Exists(databasePath)) return Results.Problem($"找不到数据库：{databasePath}", statusCode: 503);
+    return Results.Ok(await service.RecordObservedResolutionAsync(movieId, command, token));
+});
+app.MapPost("/api/maintenance/resolution-scan", async (long? libraryId, HttpContext context, MediaResolutionScanTaskService service, CancellationToken token) => {
+    if (!BridgeRequestSecurity.HasValidInternalSession(context, sessionToken)) return Results.Unauthorized();
+    if (!File.Exists(databasePath)) return Results.Problem($"找不到数据库：{databasePath}", statusCode: 503);
+    return Results.Ok(await service.StartScanAsync(libraryId, triggeredByUpgrade: false, token));
 });
 app.MapGet("/api/media/{id:long}/stream-ticket", async (long id, HttpContext context, ResourceAccessTicketService tickets, RemoteMediaStreamService service, CancellationToken token) => {
     if (context.Items["LMM.HasSessionAuth"] is not true) return Results.Unauthorized();
     try { _ = await service.ResolveAsync(id, token); }
-    catch (KeyNotFoundException) { return Results.NotFound(); }
+    catch (KeyNotFoundException) { return Results.NotFound(new { code = "MEDIA_FILE_NOT_FOUND", message = "媒体文件不存在或已被删除。" }); }
     ResourceAccessTicket ticket = tickets.Issue(id, "stream", TimeSpan.FromHours(6), "video");
     return Results.Ok(new {
         token = ticket.Token,
@@ -1735,8 +1619,8 @@ app.MapMethods("/api/media/{id:long}/stream", ["GET", "HEAD"], async (long id, H
         }
         await service.StreamAsync(context, id, context.Request.Headers.Range.ToString(), context.RequestAborted);
         return Results.Empty;
-    } catch (KeyNotFoundException) { return Results.NotFound(); }
-    catch (FileNotFoundException) { return Results.NotFound(); }
+    } catch (KeyNotFoundException) { return Results.NotFound(new { code = "MEDIA_FILE_NOT_FOUND", message = "媒体文件不存在或已被删除。" }); }
+    catch (FileNotFoundException) { return Results.NotFound(new { code = "MEDIA_FILE_MISSING", message = "本地媒体文件不存在或暂时不可访问。" }); }
     catch (RemoteFileMissingException error) {
         return Results.Json(new { code = error.Code, message = error.Message }, statusCode: StatusCodes.Status404NotFound);
     }
@@ -1813,7 +1697,7 @@ app.MapGet("/api/tasks/page", async (int? limit, int? offset, string? status, st
 app.MapGet("/api/tasks/{taskId:long}", async (long taskId, CancellationToken token) => {
     if (!File.Exists(databasePath)) return Results.Problem($"找不到数据库：{databasePath}", statusCode: 503);
     TaskDto? task = await ProductReader.ReadTaskAsync(databasePath, taskId, token);
-    return task is null ? Results.NotFound() : Results.Ok(task);
+    return task is null ? Results.NotFound(new { code = "TASK_NOT_FOUND", message = "任务不存在或已被清理。" }) : Results.Ok(task);
 });
 app.MapGet("/api/tasks/{taskId:long}/logs", async (long taskId, int? limit, long? beforeId, CancellationToken token) => File.Exists(databasePath)
     ? Results.Ok(await ProductReader.ReadTaskLogsAsync(databasePath, taskId, Math.Clamp(limit ?? 200, 1, 1000), token, beforeId))
@@ -2134,11 +2018,11 @@ app.MapGet("/api/diagnostics", async (bool? deep) => File.Exists(databasePath)
     ? Results.Ok(await ProductReader.ReadDiagnosticsAsync(databasePath, deep == true))
     : Results.Problem($"找不到数据库：{databasePath}", statusCode: 503));
 
-app.MapGet("/api/duplicates", async (string? rule, int? limit) => File.Exists(databasePath)
-    ? Results.Ok(await ProductReader.ReadDuplicateResultsAsync(databasePath, rule ?? "all", Math.Clamp(limit ?? 100, 1, 200)))
+app.MapGet("/api/duplicates", async (string? rule, int? limit, IMovieNumberExtractor extractor) => File.Exists(databasePath)
+    ? Results.Ok(await ProductReader.ReadDuplicateResultsAsync(databasePath, rule ?? "all", Math.Clamp(limit ?? 100, 1, 200), extractor: extractor))
     : Results.Problem($"找不到数据库：{databasePath}", statusCode: 503));
-app.MapGet("/api/duplicates/multi-file", async (string? bucket, string? edition, long? libraryId, string? keepStrategy, int? limit) => File.Exists(databasePath)
-    ? Results.Ok(await ProductReader.ReadMultiFileDuplicatesAsync(databasePath, bucket ?? "all", edition ?? "all", libraryId, keepStrategy ?? "quality", Math.Clamp(limit ?? 200, 1, 500)))
+app.MapGet("/api/duplicates/multi-file", async (string? bucket, string? edition, long? libraryId, string? keepStrategy, int? limit, IMovieNumberExtractor extractor) => File.Exists(databasePath)
+    ? Results.Ok(await ProductReader.ReadMultiFileDuplicatesAsync(databasePath, bucket ?? "all", edition ?? "all", libraryId, keepStrategy ?? "quality", Math.Clamp(limit ?? 200, 1, 500), extractor))
     : Results.Problem($"找不到数据库：{databasePath}", statusCode: 503));
 app.MapPost("/api/duplicates/multi-file/clear-part-index", async (ProductWriter.ClearSuspectPartIndexCommand command, ProductWriter writer, CancellationToken token) => File.Exists(databasePath)
     ? Results.Ok(await writer.ClearSuspectPartIndexAsync(command, token))
@@ -2188,7 +2072,6 @@ app.MapPost("/api/smart-organization/subtitles/ignore", async (MetadataHealthIgn
     if (result.Changed) {
         subtitleSync.InvalidateCache();
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         healthService.Invalidate();
         dashboards.Invalidate();
     }
@@ -2201,7 +2084,6 @@ app.MapPost("/api/smart-organization/subtitles/unignore", async (MetadataHealthI
     if (result.Changed) {
         subtitleSync.InvalidateCache();
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         healthService.Invalidate();
         dashboards.Invalidate();
     }
@@ -2220,7 +2102,6 @@ app.MapPost("/api/subtitles/mark-hardcoded", async (HardcodedSubtitleMarkCommand
     if (result.Changed || deletedManaged > 0) {
         subtitleSync.InvalidateCache();
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         healthService.Invalidate();
         dashboards.Invalidate();
     }
@@ -2235,7 +2116,6 @@ app.MapPost("/api/smart-organization/metadata/ignore", async (MetadataHealthIgno
     MetadataHealthIgnoreResult result = await MetadataHealthRules.UpdateIgnoredMovieIdsAsync(databasePath, command.MovieIds, true, token);
     if (result.Changed) {
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         healthService.Invalidate();
         dashboards.Invalidate();
     }
@@ -2247,7 +2127,6 @@ app.MapPost("/api/smart-organization/metadata/unignore", async (MetadataHealthIg
     MetadataHealthIgnoreResult result = await MetadataHealthRules.UpdateIgnoredMovieIdsAsync(databasePath, command.MovieIds, false, token);
     if (result.Changed) {
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         healthService.Invalidate();
         dashboards.Invalidate();
     }
@@ -2329,7 +2208,8 @@ app.MapPost("/api/maintenance/number-repair/preview", async (BatchNumberRepairPr
     Results.Ok(await service.PreviewBatchRepairAsync(command ?? new(), token)));
 app.MapPost("/api/maintenance/number-repair/execute", async (BatchNumberRepairExecuteCommand command, MovieNumberManagementService service, CancellationToken token) =>
     Results.Ok(await service.ExecuteBatchRepairAsync(command, token)));
-app.MapPost("/api/tags/apply-filename-suffixes", async (long? libraryId, HttpRequest request, CancellationToken token) => {
+app.MapPost("/api/tags/apply-filename-suffixes", async (long? libraryId, HttpRequest request,
+    SubtitleCatSyncService subtitleSync, MetadataHealthAnalysisService healthService, DashboardSnapshotService dashboards, CancellationToken token) => {
     long? effectiveLibraryId = libraryId;
     if (effectiveLibraryId is null && request.ContentType?.Contains("json", StringComparison.OrdinalIgnoreCase) == true) {
         try {
@@ -2337,7 +2217,11 @@ app.MapPost("/api/tags/apply-filename-suffixes", async (long? libraryId, HttpReq
             if (body?.LibraryId is > 0) effectiveLibraryId = body.LibraryId;
         } catch { /* ignore empty/invalid optional body */ }
     }
-    return Results.Ok(await FilenameSuffixTagService.BackfillAllMoviesAsync(databasePath, effectiveLibraryId, token));
+    FilenameSuffixBackfillResult result = await FilenameSuffixTagService.BackfillAllMoviesAsync(databasePath, effectiveLibraryId, token);
+    subtitleSync.InvalidateCache();
+    healthService.Invalidate();
+    dashboards.Invalidate();
+    return Results.Ok(result);
 });
 
 app.MapPatch("/api/videos/{movieId:long}/state", async (long movieId, UserStateCommand command, ProductWriter writer) =>
@@ -2376,10 +2260,18 @@ app.MapPost("/api/tags/{tagId:long}/delete", async (long tagId, ConfirmCommand c
     Results.Ok(await writer.DeleteTagAsync(tagId, command)));
 app.MapPost("/api/operations/{auditId:long}/rollback", async (long auditId, ProductWriter writer) =>
     Results.Ok(await writer.RollbackAsync(auditId)));
-app.MapPatch("/api/videos/{movieId:long}/tags", async (long movieId, MovieTagsCommand command, ProductWriter writer) =>
-    Results.Ok(await writer.UpdateMovieTagsAsync(movieId, command)));
-app.MapPost("/api/videos/batch/tags", async (BatchTagsCommand command, ProductWriter writer) =>
-    Results.Ok(await writer.UpdateBatchTagsAsync(command)));
+app.MapPatch("/api/videos/{movieId:long}/tags", async (long movieId, MovieTagsCommand command, ProductWriter writer, SubtitleCatSyncService subtitleSync, DashboardSnapshotService dashboards) => {
+    MutationResult result = await writer.UpdateMovieTagsAsync(movieId, command);
+    subtitleSync.InvalidateCache();
+    dashboards.Invalidate();
+    return Results.Ok(result);
+});
+app.MapPost("/api/videos/batch/tags", async (BatchTagsCommand command, ProductWriter writer, SubtitleCatSyncService subtitleSync, DashboardSnapshotService dashboards) => {
+    MutationResult result = await writer.UpdateBatchTagsAsync(command);
+    subtitleSync.InvalidateCache();
+    dashboards.Invalidate();
+    return Results.Ok(result);
+});
 
 app.MapGet("/api/actors/groups", async (ActorCatalogService catalog) => Results.Ok(await catalog.ReadGroupsAsync(bridgeUrl)));
 app.MapPost("/api/actor-categories", async (ActorCategoryCommand command, ActorCatalogService catalog) => {
@@ -2396,8 +2288,13 @@ app.MapPost("/api/actors", async (CustomActorCreateCommand command, ActorCatalog
     var result = await catalog.CreateCustomActorAsync(command);
     return Results.Ok(new { id = result.Id, promoted = result.Promoted, linkedMovies = result.LinkedMovies, result.Result.Changed, result.Result.AuditId, result.Result.Message });
 });
-app.MapPut("/api/actors/{actorId:long}", async (long actorId, ActorCommand command, ProductWriter writer) =>
-    Results.Ok(await writer.UpdateActorAsync(actorId, command)));
+app.MapPut("/api/actors/{actorId:long}", async (long actorId, ActorCommand command, ProductWriter writer,
+    MetadataHealthAnalysisService healthService, DashboardSnapshotService dashboards) => {
+    var result = await writer.UpdateActorAsync(actorId, command);
+    healthService.Invalidate();
+    dashboards.Invalidate();
+    return Results.Ok(result);
+});
 app.MapPut("/api/actors/{actorId:long}/category", async (long actorId, ActorCategoryAssignmentCommand command, ActorCatalogService catalog) =>
     Results.Ok(await catalog.AssignCategoryAsync(actorId, command)));
 app.MapGet("/api/actors/duplicates", async (ActorCatalogService catalog) =>
@@ -2416,22 +2313,47 @@ app.MapPost("/api/actors/{actorId:long}/link-folders", async (long actorId, Acto
     Results.Ok(await catalog.LinkActorToFoldersAsync(actorId, command.FolderPaths, command.Folders, token)));
 app.MapPost("/api/actors/link-matched-all", async (ActorCatalogService catalog) =>
     Results.Ok(await catalog.LinkAllCustomActorsMatchedMoviesAsync()));
-app.MapPost("/api/actors/merge", async (ActorMergeCommand command, ActorCatalogService catalog) =>
-    Results.Ok(await catalog.MergeAsync(command)));
+app.MapPost("/api/actors/merge", async (ActorMergeCommand command, ActorCatalogService catalog,
+    MetadataHealthAnalysisService healthService, DashboardSnapshotService dashboards) => {
+    var result = await catalog.MergeAsync(command);
+    healthService.Invalidate();
+    dashboards.Invalidate();
+    return Results.Ok(result);
+});
 app.MapGet("/api/actors/{actorId:long}/delete-preview", async (long actorId, ActorCatalogService catalog) =>
     Results.Ok(await catalog.PreviewDeleteAsync(actorId)));
-app.MapPost("/api/actors/{actorId:long}/delete", async (long actorId, ActorDeleteCommand command, ActorCatalogService catalog) =>
-    Results.Ok(await catalog.DeleteAsync(actorId, command)));
+app.MapPost("/api/actors/{actorId:long}/delete", async (long actorId, ActorDeleteCommand command, ActorCatalogService catalog,
+    MetadataHealthAnalysisService healthService, DashboardSnapshotService dashboards) => {
+    var result = await catalog.DeleteAsync(actorId, command);
+    healthService.Invalidate();
+    dashboards.Invalidate();
+    return Results.Ok(result);
+});
 app.MapGet("/api/actors/empty-preview", async (bool? includeCustom, bool? includeUserEdited, bool? includeFavorites, bool? includeMaleActors, bool? includeDirtyNames, bool? includeAmateurNames, bool? includeShortKanaBuckets, ActorCatalogService catalog, CancellationToken token) =>
     Results.Ok(await catalog.PreviewEmptyActorsCleanAsync(includeCustom ?? false, includeUserEdited ?? false, token, includeFavorites ?? false, includeMaleActors ?? false, includeDirtyNames ?? false, includeAmateurNames ?? false, includeShortKanaBuckets ?? false)));
-app.MapPost("/api/actors/empty-clean", async (EmptyActorCleanCommand command, ActorCatalogService catalog, CancellationToken token) =>
-    Results.Ok(await catalog.CleanEmptyActorsAsync(command, token)));
+app.MapPost("/api/actors/empty-clean", async (EmptyActorCleanCommand command, ActorCatalogService catalog,
+    MetadataHealthAnalysisService healthService, DashboardSnapshotService dashboards, CancellationToken token) => {
+    var result = await catalog.CleanEmptyActorsAsync(command, token);
+    healthService.Invalidate();
+    dashboards.Invalidate();
+    return Results.Ok(result);
+});
 app.MapGet("/api/actors/profile-pollution/preview", async (ActorCatalogService catalog, CancellationToken token) =>
     Results.Ok(await catalog.PreviewProfilePollutionAsync(token)));
-app.MapPost("/api/actors/profile-pollution/repair", async (ActorProfilePollutionRepairCommand command, ActorCatalogService catalog, CancellationToken token) =>
-    Results.Ok(await catalog.RepairProfilePollutionAsync(command, token)));
-app.MapPost("/api/actors/{actorId:long}/unlink-movies", async (long actorId, ActorUnlinkMoviesCommand command, ActorCatalogService catalog, CancellationToken token) =>
-    Results.Ok(await catalog.UnlinkMoviesAsync(actorId, command, token)));
+app.MapPost("/api/actors/profile-pollution/repair", async (ActorProfilePollutionRepairCommand command, ActorCatalogService catalog,
+    MetadataHealthAnalysisService healthService, DashboardSnapshotService dashboards, CancellationToken token) => {
+    var result = await catalog.RepairProfilePollutionAsync(command, token);
+    healthService.Invalidate();
+    dashboards.Invalidate();
+    return Results.Ok(result);
+});
+app.MapPost("/api/actors/{actorId:long}/unlink-movies", async (long actorId, ActorUnlinkMoviesCommand command, ActorCatalogService catalog,
+    MetadataHealthAnalysisService healthService, DashboardSnapshotService dashboards, CancellationToken token) => {
+    var result = await catalog.UnlinkMoviesAsync(actorId, command, token);
+    healthService.Invalidate();
+    dashboards.Invalidate();
+    return Results.Ok(result);
+});
 app.MapGet("/api/actors/maintenance/mislinked-movies/preview", async (ActorCatalogService catalog, CancellationToken token) =>
     Results.Ok(await catalog.PreviewMislinkedActorMoviesAsync(token)));
 app.MapPost("/api/actors/maintenance/mislinked-movies/unlink", async (MislinkedActorMoviesUnlinkCommand command, ActorCatalogService catalog, CancellationToken token) =>
@@ -2690,9 +2612,9 @@ app.MapPost("/api/actors/{actorId:long}/image/from-movie", async (long actorId, 
         command.CropX, command.CropY, command.CropWidth, command.CropHeight)));
 
 app.MapGet("/api/actors/{actorId:long}", async (long actorId) => {
-    if (!File.Exists(databasePath)) return Results.NotFound();
+    if (!File.Exists(databasePath)) return Results.NotFound(new { code = "DATABASE_UNAVAILABLE", message = "找不到数据库。" });
     ActorDetailDto? actor = await ProductReader.ReadActorAsync(databasePath, actorId);
-    return actor is null ? Results.NotFound() : Results.Ok(actor);
+    return actor is null ? Results.NotFound(new { code = "ACTOR_NOT_FOUND", message = "演员不存在或已被删除。" }) : Results.Ok(actor);
 });
 
 app.MapGet("/api/videos/{dataId:long}/play-source", async (long dataId, FnosPathSelectionService fnosPaths,
@@ -3002,7 +2924,6 @@ app.MapPost("/api/videos/{movieId:long}/subtitles", async (long movieId, long? m
     VideoSubtitleListDto updated = await subtitles.UploadManagedSubtitleAsync(movieId, mediaFileId, file.FileName, stream, file.Length, token);
     subtitleSync.InvalidateCache();
     LibraryCacheVersion.BumpMetadata(databasePath);
-    SmartOrganizationReader.Invalidate(databasePath);
     healthService.Invalidate();
     dashboards.Invalidate();
     return Results.Ok(updated);
@@ -3013,7 +2934,6 @@ app.MapDelete("/api/videos/{movieId:long}/subtitles/{fileName}", async (long mov
     VideoSubtitleListDto updated = await subtitles.DeleteManagedSubtitleAsync(movieId, mediaFileId, fileName, token);
     subtitleSync.InvalidateCache();
     LibraryCacheVersion.BumpMetadata(databasePath);
-    SmartOrganizationReader.Invalidate(databasePath);
     healthService.Invalidate();
     dashboards.Invalidate();
     return Results.Ok(updated);
@@ -3271,260 +3191,7 @@ app.MapFallback(async context => {
 });
 await app.RunAsync();
 
-static string ResolveInstallRoot(string baseDirectory)
-{
-    string current = Path.GetFullPath(baseDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-    DirectoryInfo? directory = new(current);
-    if (directory.Name.Equals("bridge", StringComparison.OrdinalIgnoreCase)
-        && directory.Parent?.Name.Equals("resources", StringComparison.OrdinalIgnoreCase) == true
-        && directory.Parent.Parent is not null)
-    {
-        return directory.Parent.Parent.FullName;
-    }
-    if (directory.Name.Equals("resources", StringComparison.OrdinalIgnoreCase)
-        && directory.Parent is not null)
-    {
-        return directory.Parent.FullName;
-    }
-    return current;
-}
-
-static Task<SqliteConnection> OpenReadOnlyAsync(string databasePath) =>
-    SqlitePriority.OpenReadOnlyAsync(databasePath);
-
-static IResult CachedImageResult(HttpContext context, ImageAssetContent content, bool longCache = false, bool accessLockEnabled = false)
-{
-    bool diagEnabled = PerformanceDiagnosticsRuntime.Service?.Enabled == true;
-    long started = diagEnabled ? Stopwatch.GetTimestamp() : 0;
-    if (!ImageStatMemo.TryGet(content.Path, out long fileLength, out DateTime lastModifiedUtc, out string etag, out string lastModifiedHeader))
-        return Results.NotFound();
-    string? requestId = null;
-    string? pathKey = null;
-    if (diagEnabled)
-    {
-        requestId = PerformanceDiagnosticsRuntime.OperationId.Value ?? "unknown";
-        pathKey = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(content.Path)))).ToLowerInvariant()[..16];
-        PerformanceDiagnosticsRuntime.Service!.Record("Image", "Response", "IMAGE_FILE_OPEN", 0, "Success", null,
-            new Dictionary<string, object?> { ["pathKey"] = pathKey, ["sourceBytes"] = fileLength, ["mime"] = content.ContentType, ["requestId"] = requestId, ["responsePreparation"] = "file-metadata" });
-    }
-    // When access lock is off and the URL carries a version fingerprint (?v=...),
-    // allow the browser/WebView2 to keep the thumbnail across app/PC restarts so
-    // cold startups avoid HDD random-I/O bursts. When access lock is enabled,
-    // use no-store so protected images are never retained in browser disk cache.
-    context.Response.Headers.CacheControl = accessLockEnabled
-        ? "private, no-store"
-        : (longCache ? "private, max-age=2592000" : "private, max-age=600");
-    context.Response.Headers.ETag = etag;
-    context.Response.Headers.LastModified = lastModifiedHeader;
-    bool notModified = false;
-    string ifNoneMatch = context.Request.Headers.IfNoneMatch.ToString();
-    if (!string.IsNullOrWhiteSpace(ifNoneMatch)) {
-        foreach (string rawTag in ifNoneMatch.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)) {
-            string candidate = rawTag.StartsWith("W/", StringComparison.OrdinalIgnoreCase) ? rawTag[2..].Trim() : rawTag;
-            if (candidate == "*" || string.Equals(candidate, etag, StringComparison.Ordinal)) {
-                notModified = true;
-                break;
-            }
-        }
-    } else if (DateTimeOffset.TryParseExact(
-        context.Request.Headers.IfModifiedSince.ToString(),
-        "R",
-        System.Globalization.CultureInfo.InvariantCulture,
-        System.Globalization.DateTimeStyles.AssumeUniversal,
-        out DateTimeOffset ims)) {
-        long fileSeconds = lastModifiedUtc.Ticks / TimeSpan.TicksPerSecond;
-        long imsSeconds = ims.UtcDateTime.Ticks / TimeSpan.TicksPerSecond;
-        if (fileSeconds <= imsSeconds) notModified = true;
-    }
-    if (notModified)
-    {
-        if (diagEnabled)
-            PerformanceDiagnosticsRuntime.Service!.Record("Image", "Response", "IMAGE_RESPONSE_PREPARE", Stopwatch.GetElapsedTime(started).TotalMilliseconds, "NotModified", null,
-                new Dictionary<string, object?> { ["requestId"] = requestId, ["statusCode"] = 304, ["responseBytes"] = 0L, ["pathKey"] = pathKey });
-        return Results.StatusCode(StatusCodes.Status304NotModified);
-    }
-    if (diagEnabled)
-        PerformanceDiagnosticsRuntime.Service!.Record("Image", "Response", "IMAGE_RESPONSE_PREPARE", Stopwatch.GetElapsedTime(started).TotalMilliseconds, "Success", null,
-            new Dictionary<string, object?> { ["requestId"] = requestId, ["statusCode"] = 200, ["sourceBytes"] = fileLength, ["pathKey"] = pathKey, ["transportBoundary"] = "framework-file-result", ["responseBytesAvailable"] = false });
-    return Results.File(content.Path, content.ContentType, enableRangeProcessing: true);
-}
-
-static string CleanArgumentMessage(ArgumentException error)
-{
-    string msg = error.Message ?? string.Empty;
-    if (!string.IsNullOrEmpty(error.ParamName))
-    {
-        string suffix = $" (Parameter '{error.ParamName}')";
-        if (msg.EndsWith(suffix, StringComparison.Ordinal))
-            msg = msg[..^suffix.Length];
-    }
-    return msg.Trim();
-}
-
-static string ResolveDefaultDataRoot()
-{
-    string? explicitRoot = Environment.GetEnvironmentVariable("LMM_DATA_ROOT");
-    if (!string.IsNullOrWhiteSpace(explicitRoot)) return explicitRoot.Trim();
-    string? nextRoot = Environment.GetEnvironmentVariable("LMM_NEXT_DATA_ROOT");
-    if (!string.IsNullOrWhiteSpace(nextRoot)) return nextRoot.Trim();
-    string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-    if (!string.IsNullOrWhiteSpace(localAppData))
-        return Path.Combine(localAppData, "local.media.manager", "数据");
-    return Path.Combine(AppContext.BaseDirectory, "data-root");
-}
-
-async Task<bool> MovieHasCloudMediaFileAsync(long movieId, CancellationToken token, long? mediaFileId = null)
-{
-    if (!File.Exists(databasePath)) return false;
-    await using var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={databasePath}");
-    await connection.OpenAsync(token);
-    await using var command = connection.CreateCommand();
-    command.CommandText = mediaFileId is > 0
-        ? """
-          SELECT COALESCE(l.StorageType,'local')
-            FROM MediaFiles f LEFT JOIN Libraries l ON l.Id=f.LibraryId
-           WHERE f.Id=$file AND f.MovieId=$id
-          """
-        : """
-          SELECT EXISTS(
-              SELECT 1 FROM MediaFiles f JOIN Libraries l ON l.Id=f.LibraryId
-               WHERE f.MovieId=$id AND f.MediaType='Video'
-                 AND COALESCE(l.StorageType,'local') IN ('cloud_mount','remote_cloud'))
-            AND NOT EXISTS(
-              SELECT 1 FROM MediaFiles local JOIN Libraries ll ON ll.Id=local.LibraryId
-               WHERE local.MovieId=$id AND local.MediaType='Video' AND COALESCE(ll.StorageType,'local')='local')
-          """;
-    command.Parameters.AddWithValueSafe("$id", movieId);
-    if (mediaFileId is > 0) command.Parameters.AddWithValueSafe("$file", mediaFileId.Value);
-    object? value = await command.ExecuteScalarAsync(token);
-    if (mediaFileId is > 0)
-        return value is string storage && storage is "cloud_mount" or "remote_cloud";
-    return Convert.ToInt64(value ?? 0) != 0;
-}
-
-static string BuildStreamEndpointPath(string baseStreamPath, string? filePath)
-{
-    string ext = string.IsNullOrWhiteSpace(filePath) ? string.Empty : Path.GetExtension(filePath).ToLowerInvariant();
-    return ext is ".iso" or ".rmvb" or ".vob" or ".m2ts" or ".ts"
-        ? $"{baseStreamPath}/video{ext}"
-        : baseStreamPath;
-}
-
-static bool IsVideoFile(string path) => MediaFileExtensions.IsPlayableVideoFile(path);
-
-static string VideoContentType(string path) => Path.GetExtension(path).ToLowerInvariant() switch {
-    ".mp4" or ".m4v" => "video/mp4",
-    ".webm" => "video/webm",
-    ".mkv" => "video/x-matroska",
-    ".mov" => "video/quicktime",
-    ".ts" or ".m2ts" => "video/mp2t",
-    ".avi" => "video/x-msvideo",
-    ".wmv" => "video/x-ms-wmv",
-    ".flv" => "video/x-flv",
-    ".mpg" or ".mpeg" or ".vob" => "video/mpeg",
-    ".rmvb" => "application/vnd.rn-realmedia-vbr",
-    ".iso" => "application/x-iso9660-image",
-    _ => "application/octet-stream",
-};
-
-public sealed record PlaybackSourceDto(string Type, string? Path = null, string? Url = null, long? MediaFileId = null, string? Extension = null, string? FnosHostPath = null);
-public sealed record FolderCollectionCoverCommand(string Path, long MovieId);
-public sealed record PlaybackRecordCommand(long MediaFileId, DateTimeOffset StartedAt, DateTimeOffset EndedAt, string? PlayerName = null);
-public sealed record StreamTicketStateCommand(string Token, long ResourceId);
-public sealed record PlaybackHlsStopCommand(string? Ticket = null);
-public sealed record PlaybackPositionCommand(long PositionSeconds);
-public sealed record RemotePairingCreateCommand(string? DeviceName);
-public sealed record RemotePairingCompleteCommand(string? DeviceCode);
-public sealed record RemoteRefreshCommand(string? RefreshToken);
-public sealed record ImageTicketBatchCommand(long[] Ids);
-public sealed record FilenameSuffixBackfillCommand(long? LibraryId = null);
-public sealed record AmaneWebSessionCommand(string? BaseUrl = null, string? ApiToken = null);
-public sealed record AmaneWebSessionResult(string Mode, string TargetUrl, bool SameHost, string Message);
-public sealed record ServerInfoDto(string Product, string Version, string ApiVersion, string Platform, int DatabaseSchemaVersion, IReadOnlyDictionary<string, bool> Capabilities);
-
-internal static class AmaneWebSessionHelper
-{
-    public static async Task<IResult> PrepareAsync(
-        AmaneWebSessionCommand? command,
-        HttpContext context,
-        MetadataProviderSettingsService settingsService)
-    {
-        AmaneSettingsDto saved = await settingsService.ReadAmaneAsync();
-        string rawUrl = !string.IsNullOrWhiteSpace(command?.BaseUrl) ? command.BaseUrl!.Trim() : saved.BaseUrl.Trim();
-        string rawToken = !string.IsNullOrWhiteSpace(command?.ApiToken) ? command.ApiToken!.Trim() : saved.ApiToken.Trim();
-        return PrepareCore(rawUrl, rawToken, context);
-    }
-
-    internal static IResult PrepareCore(string rawUrl, string rawToken, HttpContext context)
-    {
-        if (string.IsNullOrWhiteSpace(rawUrl)
-            || rawUrl.Any(ch => char.IsWhiteSpace(ch) || char.IsControl(ch))
-            || !Uri.TryCreate(rawUrl, UriKind.Absolute, out Uri? target)
-            || target.Scheme is not ("http" or "https")
-            || string.IsNullOrWhiteSpace(target.Host)
-            || !string.IsNullOrEmpty(target.UserInfo))
-        {
-            throw new ArgumentException("Amane 服务地址必须是没有凭据的合法 HTTP 或 HTTPS 网址。");
-        }
-
-        string cleanToken = (rawToken ?? string.Empty).Trim();
-        string? requestHost = ResolveRequestHost(context);
-        bool sameHost = !string.IsNullOrWhiteSpace(requestHost)
-            && string.Equals(requestHost, target.Host, StringComparison.OrdinalIgnoreCase);
-
-        if (sameHost && !string.IsNullOrEmpty(cleanToken))
-        {
-            context.Response.Cookies.Append("amane_token", cleanToken, new CookieOptions
-            {
-                Path = "/api",
-                HttpOnly = true,
-                SameSite = Microsoft.AspNetCore.Http.SameSiteMode.Lax,
-                Secure = target.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase),
-                MaxAge = TimeSpan.FromDays(30),
-            });
-            return Results.Ok(new AmaneWebSessionResult(
-                "cookie",
-                target.AbsoluteUri,
-                true,
-                "已自动写入同主机登录会话，正在打开 Amane 网页。"));
-        }
-
-        if (!string.IsNullOrEmpty(cleanToken))
-        {
-            return Results.Ok(new AmaneWebSessionResult(
-                "clipboard",
-                target.AbsoluteUri,
-                false,
-                "Amane 与当前网页不在同一主机，已尝试复制 API Token，打开后粘贴即可登录。"));
-        }
-
-        return Results.Ok(new AmaneWebSessionResult(
-            "open",
-            target.AbsoluteUri,
-            sameHost,
-            "当前未填写 Amane API Token，已直接打开 Amane 网页。"));
-    }
-
-    internal static string? ResolveRequestHost(HttpContext context)
-    {
-        string? forwarded = context.Request.Headers["X-Forwarded-Host"].FirstOrDefault();
-        string? raw = !string.IsNullOrWhiteSpace(forwarded)
-            ? forwarded.Split(',')[0].Trim()
-            : context.Request.Host.HasValue ? context.Request.Host.Host : null;
-        if (string.IsNullOrWhiteSpace(raw)) return null;
-        if (raw.StartsWith('[') && raw.Contains(']'))
-        {
-            int close = raw.IndexOf(']');
-            return raw[..(close + 1)];
-        }
-        int colon = raw.IndexOf(':');
-        return colon > 0 ? raw[..colon] : raw;
-    }
-}
-
-public sealed record AutoNetworkDetectCommand(
-    ProviderNetworkSettingsDto? Network = null,
-    bool? ForceRefresh = true,
-    bool? AutoSave = true);
+Task<bool> MovieHasCloudMediaFileAsync(long movieId, CancellationToken token, long? mediaFileId = null) =>
+    BridgeHttpHelpers.MovieHasCloudMediaFileAsync(databasePath, movieId, token, mediaFileId);
 
 public sealed class BridgeProgram { }

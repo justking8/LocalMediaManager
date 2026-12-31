@@ -263,11 +263,14 @@ public sealed class AiActorDuplicateTaskService(
 
     private static async Task<int> CountActorsAsync(SqliteConnection connection, string? query, CancellationToken token)
     {
+        bool hasSource = await SqlitePriority.ColumnExistsAsync(connection, "Actors", "Source", token);
+        bool hasIsPublicSpace = await SqlitePriority.ColumnExistsAsync(connection, "Libraries", "IsPublicSpace", token);
+        string excludePublic = ActorCatalogService.BuildExcludeCinemaAndPublicActorsSql(hasSource, hasIsPublicSpace);
         await using SqliteCommand command = connection.CreateCommand();
         string filter = string.IsNullOrWhiteSpace(query)
             ? string.Empty
             : " AND (a.Name LIKE $like OR COALESCE(a.Alias,'') LIKE $like)";
-        command.CommandText = $"SELECT COUNT(*) FROM Actors a WHERE a.Id>0{filter}";
+        command.CommandText = $"SELECT COUNT(*) FROM Actors a WHERE a.Id>0{excludePublic}{filter}";
         if (!string.IsNullOrWhiteSpace(query))
             command.Parameters.AddWithValueSafe("$like", $"%{query.Trim()}%");
         return Convert.ToInt32(await command.ExecuteScalarAsync(token) ?? 0);
@@ -297,11 +300,11 @@ public sealed class AiActorDuplicateTaskService(
     {
         double progress = total <= 0 ? 0 : Math.Round(Math.Clamp(current * 100d / total, 0, 100), 2);
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite, token);
-        await ExecuteAsync(connection, """
+        await ExecuteAsync(connection, $"""
             UPDATE Tasks
                SET Status='Running',Stage='Running',Progress=$progress,TotalItems=$total,CompletedItems=$current,
                    ResultSummary=$summary,ResultJson=COALESCE($result,ResultJson),UpdatedAt=$at
-             WHERE Id=$id AND TaskType=$type AND Status IN ('Preparing','Running')
+             WHERE Id=$id AND TaskType=$type AND Status IN {TaskLifecycleCatalog.RunningStatusesSql}
             """, token, ("$progress", progress), ("$total", total), ("$current", current),
             ("$summary", summary),
             ("$result", partialResult is null ? null : JsonSerializer.Serialize(partialResult, JsonOptions)),
@@ -311,11 +314,11 @@ public sealed class AiActorDuplicateTaskService(
     private async Task CompleteAsync(long id, AiActorDuplicateSuggestionResultDto result, int total, string summary)
     {
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite);
-        await ExecuteAsync(connection, """
+        await ExecuteAsync(connection, $"""
             UPDATE Tasks
                SET Status='Completed',Stage='Completed',Progress=100,TotalItems=$total,CompletedItems=$current,
                    ResultJson=$result,ResultSummary=$summary,ErrorMessage=NULL,CompletedAt=$at,UpdatedAt=$at
-             WHERE Id=$id AND TaskType=$type AND Status IN ('Preparing','Running')
+             WHERE Id=$id AND TaskType=$type AND Status IN {TaskLifecycleCatalog.RunningStatusesSql}
             """, CancellationToken.None,
             ("$total", total), ("$current", result.InspectedActors),
             ("$result", JsonSerializer.Serialize(result, JsonOptions)), ("$summary", summary),
@@ -326,12 +329,12 @@ public sealed class AiActorDuplicateTaskService(
     private async Task<long?> ClaimAsync(CancellationToken token)
     {
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite, token);
-        long id = await ScalarLongAsync(connection, "SELECT COALESCE(MIN(Id),0) FROM Tasks WHERE TaskType=$type AND Status IN ('Pending','Retrying')",
+        long id = await ScalarLongAsync(connection, $"SELECT COALESCE(MIN(Id),0) FROM Tasks WHERE TaskType=$type AND Status IN {TaskLifecycleCatalog.QueuedStatusesSql}",
             ("$type", TaskType));
         if (id == 0) return null;
-        await ExecuteAsync(connection, """
+        await ExecuteAsync(connection, $"""
             UPDATE Tasks SET Status='Preparing',Stage='Preparing',StartedAt=COALESCE(StartedAt,$at),UpdatedAt=$at
-             WHERE Id=$id AND TaskType=$type AND Status IN ('Pending','Retrying')
+             WHERE Id=$id AND TaskType=$type AND Status IN {TaskLifecycleCatalog.QueuedStatusesSql}
             """, token, ("$at", Now()), ("$id", id), ("$type", TaskType));
         return id;
     }
@@ -356,15 +359,15 @@ public sealed class AiActorDuplicateTaskService(
     private async Task RecoverInterruptedAsync(CancellationToken token)
     {
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite, token);
-        await ExecuteAsync(connection, """
+        await ExecuteAsync(connection, $"""
             UPDATE Tasks
                SET Status='Cancelled',Stage='Cancelled',CompletedAt=$at,UpdatedAt=$at
-             WHERE TaskType=$type AND Status IN ('Preparing','Running') AND COALESCE(CancellationRequested,0)=1
+             WHERE TaskType=$type AND Status IN {TaskLifecycleCatalog.RunningStatusesSql} AND COALESCE(CancellationRequested,0)=1
             """, token, ("$at", Now()), ("$type", TaskType));
-        await ExecuteAsync(connection, """
+        await ExecuteAsync(connection, $"""
             UPDATE Tasks
                SET Status='Pending',Stage='Pending',ErrorMessage='上次运行异常中断，已恢复到队列。',UpdatedAt=$at
-             WHERE TaskType=$type AND Status IN ('Preparing','Running') AND COALESCE(CancellationRequested,0)=0
+             WHERE TaskType=$type AND Status IN {TaskLifecycleCatalog.RunningStatusesSql} AND COALESCE(CancellationRequested,0)=0
             """, token, ("$at", Now()), ("$type", TaskType));
     }
 
@@ -413,10 +416,10 @@ public sealed class AiActorDuplicateTaskService(
     private static async Task<AiActorDuplicateTaskSnapshotDto?> ReadActiveSnapshotAsync(SqliteConnection connection, CancellationToken token)
     {
         await using SqliteCommand command = connection.CreateCommand();
-        command.CommandText = """
+        command.CommandText = $"""
             SELECT Id,Status,COALESCE(CompletedItems,0),COALESCE(TotalItems,0),COALESCE(ResultSummary,''),COALESCE(ErrorMessage,'')
               FROM Tasks
-             WHERE TaskType=$type AND Status IN ('Pending','Preparing','Running','Retrying')
+             WHERE TaskType=$type AND Status IN {TaskLifecycleCatalog.InFlightStatusesSql}
              ORDER BY Id DESC
              LIMIT 1
             """;
@@ -437,12 +440,7 @@ public sealed class AiActorDuplicateTaskService(
 
     private async Task<SqliteConnection> OpenAsync(SqliteOpenMode mode, CancellationToken token = default)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
-        {
-            DataSource = databasePath,
-            Mode = mode,
-            Cache = SqliteCacheMode.Private,
-        }.ToString());
+        var connection = new SqliteConnection(SqliteQueryHelpers.BuildConnectionString(databasePath, mode));
         await connection.OpenAsync(token);
         await SqlitePriority.ConfigureConnectionAsync(connection, mode, token);
         return connection;

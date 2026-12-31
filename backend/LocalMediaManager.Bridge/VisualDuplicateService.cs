@@ -46,7 +46,10 @@ public sealed record VisualDuplicateGroupDto(
     string MatchKind = "same_length",
     int MatchedFrames = 0,
     int TotalComparedFrames = 0,
-    double EstimatedOffsetSeconds = 0);
+    double EstimatedOffsetSeconds = 0,
+    bool HasCodeConflict = false,
+    string? ConflictWarning = null,
+    bool HasCrossEdition = false);
 
 public sealed record VisualDuplicateStatusDto(
     string State,
@@ -161,7 +164,8 @@ public sealed class VisualDuplicateService(
     string databasePath,
     MediaStoragePathResolver mediaStorage,
     FfmpegLocator ffmpegLocator,
-    FfmpegPluginSettingsService ffmpegSettings)
+    FfmpegPluginSettingsService ffmpegSettings,
+    IMovieNumberExtractor? numberExtractor = null)
 {
     private const int HashByteLength = 72; // 9x8 8-bit grayscale (v1 dHash test helper)
     private const int PHashWidth = 32;
@@ -362,7 +366,22 @@ public sealed class VisualDuplicateService(
                         FilePath = string.IsNullOrWhiteSpace(newFilePath) ? item.FilePath : newFilePath,
                     });
                 }
-                nextGroups.Add(groupChanged ? group with { Items = nextItems } : group);
+                if (groupChanged)
+                {
+                    (bool renamedCodeConflict, bool renamedCrossEdition, string? renamedWarning) =
+                        DetectVisualGroupGuards(nextItems, null, numberExtractor);
+                    nextGroups.Add(group with
+                    {
+                        Items = nextItems,
+                        HasCodeConflict = renamedCodeConflict,
+                        HasCrossEdition = renamedCrossEdition,
+                        ConflictWarning = renamedWarning,
+                    });
+                }
+                else
+                {
+                    nextGroups.Add(group);
+                }
             }
             if (anyChanged)
                 latestStatus = latestStatus with { Groups = nextGroups };
@@ -1013,7 +1032,9 @@ public sealed class VisualDuplicateService(
     internal static IReadOnlyList<VisualDuplicateGroupDto> ClusterDenseGroups(
         IReadOnlyList<DenseCandidate> items,
         int maxDistance,
-        string mode)
+        string mode,
+        IReadOnlyDictionary<long, List<string>>? tagsByMovie = null,
+        IMovieNumberExtractor? extractor = null)
     {
         if (items.Count < 2) return [];
 
@@ -1166,11 +1187,14 @@ public sealed class VisualDuplicateService(
             List<DenseCandidate> ordered = memberIndices
                 .Select(idx => items[idx])
                 .OrderByDescending(c => CompletenessTier(c.Row.DurationSeconds, maxDur, hasDurSpread))
+                .ThenByDescending(c => c.Row.Favorite ? 1 : 0)
+                .ThenByDescending(c => c.Row.Rating)
+                .ThenByDescending(c => ProductReader.HasDuplicateSubtitleSignal(
+                    c.Row.Edition, c.Row.FileName, c.Row.FilePath,
+                    tagsByMovie is not null && tagsByMovie.TryGetValue(c.Row.MovieId, out var ct) ? ct : null) ? 1 : 0)
                 .ThenByDescending(c => (long)Math.Max(0, c.Row.ResolutionWidth) * Math.Max(0, c.Row.ResolutionHeight))
                 .ThenByDescending(c => EstimateBitrateKbps(c.Row.FileSize, c.Row.DurationSeconds))
                 .ThenByDescending(c => c.Row.FileSize)
-                .ThenByDescending(c => c.Row.Favorite ? 1 : 0)
-                .ThenByDescending(c => c.Row.Rating)
                 .ThenBy(c => c.Row.MovieId)
                 .ToList();
 
@@ -1266,6 +1290,12 @@ public sealed class VisualDuplicateService(
 
             DenseCandidate best = ordered[0];
             DenseCandidate runnerUp = ordered[1];
+            bool bestHasSub = ProductReader.HasDuplicateSubtitleSignal(
+                best.Row.Edition, best.Row.FileName, best.Row.FilePath,
+                tagsByMovie is not null && tagsByMovie.TryGetValue(best.Row.MovieId, out var bestCt) ? bestCt : null);
+            bool runnerUpHasSub = ProductReader.HasDuplicateSubtitleSignal(
+                runnerUp.Row.Edition, runnerUp.Row.FileName, runnerUp.Row.FilePath,
+                tagsByMovie is not null && tagsByMovie.TryGetValue(runnerUp.Row.MovieId, out var runCt) ? runCt : null);
             var reasons = BuildKeepReasons(
                 new(best.Row.MovieId, best.Row.MediaFileId, best.Row.Code, best.Row.Title, best.Row.FileName, best.Row.FilePath,
                     best.Row.FileSize, best.Row.ResolutionWidth, best.Row.ResolutionHeight, best.Row.DurationSeconds,
@@ -1276,7 +1306,9 @@ public sealed class VisualDuplicateService(
                     runnerUp.Row.FileSize, runnerUp.Row.ResolutionWidth, runnerUp.Row.ResolutionHeight, runnerUp.Row.DurationSeconds,
                     runnerUp.Row.LibraryName, runnerUp.Row.SourceType, runnerUp.Row.Edition, runnerUp.Row.Rating, runnerUp.Row.Favorite,
                     new(runnerUp.Row.MovieId, runnerUp.Row.MediaFileId, runnerUp.Row.FileSize, runnerUp.Fingerprint.LastWriteTicks, runnerUp.Row.DurationSeconds, []),
-                    runnerUp.Row.HasCover));
+                    runnerUp.Row.HasCover),
+                bestHasSub,
+                runnerUpHasSub);
 
             var dtoItems = new List<VisualDuplicateItemDto>(ordered.Count);
             for (int i = 0; i < ordered.Count; i++)
@@ -1305,6 +1337,9 @@ public sealed class VisualDuplicateService(
                     matchedSecondByFileId.TryGetValue(r.MediaFileId, out double matchedSec) ? matchedSec : null));
             }
 
+            (bool visualCodeConflict, bool visualCrossEdition, string? visualConflictWarning) =
+                DetectVisualGroupGuards(dtoItems, tagsByMovie, extractor);
+
             groups.Add(new(
                 $"visual-{best.Row.MovieId}",
                 similarity,
@@ -1314,13 +1349,99 @@ public sealed class VisualDuplicateService(
                 MatchKind: topMatch?.MatchKind ?? "same_length",
                 MatchedFrames: topMatch?.MatchedFrames ?? 0,
                 TotalComparedFrames: topMatch?.MinValidFrames ?? 0,
-                EstimatedOffsetSeconds: topMatch?.EstimatedOffsetSeconds ?? 0d));
+                EstimatedOffsetSeconds: topMatch?.EstimatedOffsetSeconds ?? 0d,
+                HasCodeConflict: visualCodeConflict,
+                ConflictWarning: visualConflictWarning,
+                HasCrossEdition: visualCrossEdition));
         }
 
         return groups
             .OrderByDescending(g => g.SimilarityPercent)
             .ThenByDescending(g => g.Items.Sum(i => i.FileSize))
             .ToArray();
+    }
+
+    internal static (bool HasCodeConflict, bool HasCrossEdition, string? Warning) DetectVisualGroupGuards(
+        IReadOnlyList<VisualDuplicateItemDto> items,
+        IReadOnlyDictionary<long, List<string>>? tagsByMovie = null,
+        IMovieNumberExtractor? extractor = null)
+    {
+        var distinctCodes = new List<string>();
+        foreach (VisualDuplicateItemDto item in items)
+        {
+            string? fileCode = ProductReader.ExtractFilenameCodeForDuplicateGuard(item.FileName, item.FilePath, extractor);
+            if (!string.IsNullOrWhiteSpace(fileCode)
+                && !distinctCodes.Any(existing => ProductReader.AreDuplicateCodesEquivalent(existing, fileCode, extractor)))
+            {
+                distinctCodes.Add(fileCode);
+            }
+        }
+        bool hasCodeConflict = distinctCodes.Count >= 2;
+
+        bool hasCrossEdition = false;
+        if (items.Count >= 2)
+        {
+            string[] buckets = items
+                .Select(i => ProductReader.ClassifyEffectiveEditionBucket(
+                    i.Edition,
+                    i.FileName,
+                    i.FilePath,
+                    tagsByMovie?.GetValueOrDefault(i.MovieId)))
+                .ToArray();
+            bool hasSpecial = buckets.Any(b => b is "uncensored" or "cracked");
+            if (hasSpecial && buckets.Distinct(StringComparer.Ordinal).Count() >= 2)
+                hasCrossEdition = true;
+        }
+
+        string? warning = null;
+        if (hasCodeConflict)
+        {
+            warning = $"组内文件名包含不同番号（{string.Join(" / ", distinctCodes)}），疑似片头或预告重合，已取消自动勾选，请先点击「对比画面」人工确认。";
+        }
+        else if (hasCrossEdition)
+        {
+            warning = "组内包含不同版本（如无码 / AI-破解 / 有码），已取消默认自动勾选，请人工确认需要保留的版本。";
+        }
+        return (hasCodeConflict, hasCrossEdition, warning);
+    }
+
+    private async Task<Dictionary<long, List<string>>> LoadCustomTagsByMovieAsync(IEnumerable<long> movieIds, CancellationToken token)
+    {
+        var result = new Dictionary<long, List<string>>();
+        long[] ids = movieIds.Where(id => id > 0).Distinct().ToArray();
+        if (ids.Length == 0 || !File.Exists(databasePath)) return result;
+        try
+        {
+            await using var conn = await SqlitePriority.OpenAsync(databasePath, SqliteOpenMode.ReadOnly, token);
+            if (!await SqlitePriority.TableExistsAsync(conn, "MovieTags", token)
+                || !await SqlitePriority.TableExistsAsync(conn, "Tags", token))
+            {
+                return result;
+            }
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT mt.MovieId, COALESCE(t.Name,'')
+                  FROM MovieTags mt
+                  JOIN Tags t ON t.Id=mt.TagId
+                 WHERE mt.MovieId IN (SELECT value FROM json_each($ids))
+                """;
+            cmd.Parameters.AddWithValueSafe("$ids", JsonSerializer.Serialize(ids));
+            await using var reader = await cmd.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token))
+            {
+                long mid = reader.GetInt64(0);
+                string tag = reader.GetString(1).Trim();
+                if (tag.Length == 0) continue;
+                if (!result.TryGetValue(mid, out List<string>? list))
+                    result[mid] = list = [];
+                list.Add(tag);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Non-fatal: filename and Edition-based cross-edition guard still runs.
+        }
+        return result;
     }
 
     internal static (ulong Hash, bool IsFlat) ComputeDHash64(ReadOnlySpan<byte> gray9x8)
@@ -1396,7 +1517,9 @@ public sealed class VisualDuplicateService(
 
     internal static IReadOnlyList<VisualDuplicateGroupDto> ClusterGroups(
         IReadOnlyList<VisualDuplicateCandidate> items,
-        int maxDistance)
+        int maxDistance,
+        IReadOnlyDictionary<long, List<string>>? tagsByMovie = null,
+        IMovieNumberExtractor? extractor = null)
     {
         if (items.Count < 2) return [];
 
@@ -1469,17 +1592,26 @@ public sealed class VisualDuplicateService(
             List<VisualDuplicateCandidate> ordered = entry.Value
                 .Select(idx => items[idx])
                 .OrderByDescending(c => CompletenessTier(c.DurationSeconds, maxDur, hasDurSpread))
+                .ThenByDescending(c => c.Favorite ? 1 : 0)
+                .ThenByDescending(c => c.Rating)
+                .ThenByDescending(c => ProductReader.HasDuplicateSubtitleSignal(
+                    c.Edition, c.FileName, c.FilePath,
+                    tagsByMovie is not null && tagsByMovie.TryGetValue(c.MovieId, out var ct) ? ct : null) ? 1 : 0)
                 .ThenByDescending(c => (long)Math.Max(0, c.ResolutionWidth) * Math.Max(0, c.ResolutionHeight))
                 .ThenByDescending(c => EstimateBitrateKbps(c.FileSize, c.DurationSeconds))
                 .ThenByDescending(c => c.FileSize)
-                .ThenByDescending(c => c.Favorite ? 1 : 0)
-                .ThenByDescending(c => c.Rating)
                 .ThenBy(c => c.MovieId)
                 .ToList();
 
             VisualDuplicateCandidate best = ordered[0];
             VisualDuplicateCandidate runnerUp = ordered[1];
-            var reasons = BuildKeepReasons(best, runnerUp);
+            bool legacyBestSub = ProductReader.HasDuplicateSubtitleSignal(
+                best.Edition, best.FileName, best.FilePath,
+                tagsByMovie is not null && tagsByMovie.TryGetValue(best.MovieId, out var legacyBestCt) ? legacyBestCt : null);
+            bool legacyRunnerSub = ProductReader.HasDuplicateSubtitleSignal(
+                runnerUp.Edition, runnerUp.FileName, runnerUp.FilePath,
+                tagsByMovie is not null && tagsByMovie.TryGetValue(runnerUp.MovieId, out var legacyRunCt) ? legacyRunCt : null);
+            var reasons = BuildKeepReasons(best, runnerUp, legacyBestSub, legacyRunnerSub);
 
             var dtoItems = new List<VisualDuplicateItemDto>(ordered.Count);
             for (int i = 0; i < ordered.Count; i++)
@@ -1507,8 +1639,11 @@ public sealed class VisualDuplicateService(
                     c.HasCover));
             }
 
+            (bool legacyCodeConflict, bool legacyCrossEdition, string? legacyConflictWarning) =
+                DetectVisualGroupGuards(dtoItems, tagsByMovie, extractor);
             string groupKey = $"visual-{best.MovieId}";
-            groups.Add(new(groupKey, similarity, (int)Math.Round(avgDist), dtoItems.Count, dtoItems));
+            groups.Add(new(groupKey, similarity, (int)Math.Round(avgDist), dtoItems.Count, dtoItems,
+                HasCodeConflict: legacyCodeConflict, ConflictWarning: legacyConflictWarning, HasCrossEdition: legacyCrossEdition));
         }
 
         return groups
@@ -1526,7 +1661,11 @@ public sealed class VisualDuplicateService(
         return (int)Math.Clamp(Math.Floor((durationSeconds / maxDurationSeconds) * 10d) * 10d, 10d, 90d);
     }
 
-    private static IReadOnlyList<string> BuildKeepReasons(VisualDuplicateCandidate best, VisualDuplicateCandidate other)
+    private static IReadOnlyList<string> BuildKeepReasons(
+        VisualDuplicateCandidate best,
+        VisualDuplicateCandidate other,
+        bool bestHasSubtitle = false,
+        bool otherHasSubtitle = false)
     {
         var reasons = new List<string>();
         if (best.DurationSeconds > 1d && other.DurationSeconds > 1d
@@ -1534,13 +1673,15 @@ public sealed class VisualDuplicateService(
         {
             reasons.Add("时长更完整");
         }
+        if (best.Favorite && !other.Favorite) reasons.Add("已收藏");
+        if (best.Rating > other.Rating && best.Rating > 0) reasons.Add("评分更高");
+        if (bestHasSubtitle && !otherHasSubtitle) reasons.Add("含中文字幕");
         long bestPx = (long)Math.Max(0, best.ResolutionWidth) * Math.Max(0, best.ResolutionHeight);
         long otherPx = (long)Math.Max(0, other.ResolutionWidth) * Math.Max(0, other.ResolutionHeight);
         if (bestPx > otherPx) reasons.Add("分辨率更高");
         if (EstimateBitrateKbps(best.FileSize, best.DurationSeconds) > EstimateBitrateKbps(other.FileSize, other.DurationSeconds))
             reasons.Add("码率更高");
         if (best.FileSize > other.FileSize) reasons.Add("文件体积更完整");
-        if (best.Favorite && !other.Favorite) reasons.Add("已收藏");
         if (reasons.Count == 0) reasons.Add("综合质量较优");
         return reasons;
     }
@@ -1671,10 +1812,11 @@ public sealed class VisualDuplicateService(
                             await TryUpdateVisualTaskProgressAsync(taskId, "extracting", rows.Count, missingDone, missingSummary);
                         return;
                     }
-                    (DenseVideoFingerprint? extractedFull, DenseVideoFingerprint? extractedCrop) = await ExtractDenseFingerprintPairAsync(
+                    (DenseVideoFingerprint? extractedFull, DenseVideoFingerprint? extractedCrop, int probedW, int probedH) = await ExtractDenseFingerprintPairAsync(
                         ffmpegPath, ffprobePath, row, fi, mode, requestedTier, ct);
-                    if (extractedFull is not null && row.DurationSeconds <= 0.5d && extractedFull.DurationSeconds > 0.5d)
-                        await TryPersistProbedDurationAsync(row.MovieId, row.MediaFileId, extractedFull.DurationSeconds);
+                    if ((extractedFull is not null && row.DurationSeconds <= 0.5d && extractedFull.DurationSeconds > 0.5d)
+                        || (probedW > 0 && probedH > 0 && (row.ResolutionWidth <= 0 || row.ResolutionHeight <= 0)))
+                        await TryPersistProbedVideoMetaAsync(row.MovieId, row.MediaFileId, extractedFull?.DurationSeconds ?? 0d, probedW, probedH);
 
                     Dictionary<long, DenseVideoFingerprint>? checkpointSnapshot = null;
                     Dictionary<long, DenseVideoFingerprint>? cropCheckpointSnapshot = null;
@@ -1785,7 +1927,10 @@ public sealed class VisualDuplicateService(
                 }
             }
 
-            IReadOnlyList<VisualDuplicateGroupDto> groups = ClusterDenseGroups(candidates, maxDistance, mode);
+            Dictionary<long, List<string>> tagsByMovie = await LoadCustomTagsByMovieAsync(
+                candidates.Select(c => c.Row.MovieId), token);
+            IReadOnlyList<VisualDuplicateGroupDto> groups = ClusterDenseGroups(
+                candidates, maxDistance, mode, tagsByMovie, numberExtractor);
             UpdateStatus(s => s with
             {
                 State = "Completed",
@@ -1905,7 +2050,7 @@ public sealed class VisualDuplicateService(
                     fpByFileId[row.MediaFileId] = cached!;
                     cropByFileId[row.MediaFileId] = cachedCrop!;
                     if (row.DurationSeconds <= 0.5d && cached!.DurationSeconds > 0.5d)
-                        await TryPersistProbedDurationAsync(row.MovieId, row.MediaFileId, cached!.DurationSeconds);
+                        await TryPersistProbedVideoMetaAsync(row.MovieId, row.MediaFileId, cached!.DurationSeconds);
                 }
                 else
                 {
@@ -1926,10 +2071,11 @@ public sealed class VisualDuplicateService(
                         await SqlitePriority.WaitForCpuBackgroundTurnAsync(ct);
                         var fi = new FileInfo(row.FilePath);
                         if (!fi.Exists) return;
-                        (DenseVideoFingerprint? fp, DenseVideoFingerprint? cropFp) = await ExtractDenseFingerprintPairAsync(ffmpegPath, ffprobePath, row, fi, "cross", 2, ct);
+                        (DenseVideoFingerprint? fp, DenseVideoFingerprint? cropFp, int probedW, int probedH) = await ExtractDenseFingerprintPairAsync(ffmpegPath, ffprobePath, row, fi, "cross", 2, ct);
                         if (fp is null) return;
-                        if (row.DurationSeconds <= 0.5d && fp.DurationSeconds > 0.5d)
-                            await TryPersistProbedDurationAsync(row.MovieId, row.MediaFileId, fp.DurationSeconds);
+                        if ((row.DurationSeconds <= 0.5d && fp.DurationSeconds > 0.5d)
+                            || (probedW > 0 && probedH > 0 && (row.ResolutionWidth <= 0 || row.ResolutionHeight <= 0)))
+                            await TryPersistProbedVideoMetaAsync(row.MovieId, row.MediaFileId, fp.DurationSeconds, probedW, probedH);
                         fpByFileId[row.MediaFileId] = fp;
                         if (cropFp is not null) cropByFileId[row.MediaFileId] = cropFp;
                         lock (cacheLock)
@@ -2160,10 +2306,11 @@ public sealed class VisualDuplicateService(
         return map;
     }
 
-    private async Task TryPersistProbedDurationAsync(long movieId, long mediaFileId, double durationSeconds)
+    private async Task TryPersistProbedVideoMetaAsync(long movieId, long mediaFileId, double durationSeconds, int width = 0, int height = 0)
     {
-        if (durationSeconds <= 0.5d || !File.Exists(databasePath)) return;
-        long roundedSeconds = Math.Max(1L, (long)Math.Round(durationSeconds));
+        if ((durationSeconds <= 0.5d && (width <= 0 || height <= 0)) || !File.Exists(databasePath)) return;
+        long roundedSeconds = durationSeconds > 0.5d ? Math.Max(1L, (long)Math.Round(durationSeconds)) : 0L;
+        int updated = 0;
         try
         {
             await SqliteBusyRetry.ExecuteAsync(async ct =>
@@ -2172,27 +2319,41 @@ public sealed class VisualDuplicateService(
                 string at = DateTimeOffset.UtcNow.ToString("O");
                 await using (SqliteCommand mfCmd = connection.CreateCommand())
                 {
-                    mfCmd.CommandText = "UPDATE MediaFiles SET DurationSeconds=$dur, UpdatedAt=$at WHERE Id=$fid AND COALESCE(DurationSeconds,0)<=0";
+                    mfCmd.CommandText = """
+                        UPDATE MediaFiles
+                           SET DurationSeconds = CASE WHEN COALESCE(DurationSeconds,0)<=0 AND $dur>0 THEN $dur ELSE DurationSeconds END,
+                               ResolutionWidth = CASE WHEN COALESCE(ResolutionWidth,0)<=0 AND $w>0 THEN $w ELSE ResolutionWidth END,
+                               ResolutionHeight = CASE WHEN COALESCE(ResolutionHeight,0)<=0 AND $h>0 THEN $h ELSE ResolutionHeight END,
+                               UpdatedAt = $at
+                         WHERE Id=$fid
+                           AND ((COALESCE(DurationSeconds,0)<=0 AND $dur>0) OR (COALESCE(ResolutionWidth,0)<=0 AND $w>0) OR (COALESCE(ResolutionHeight,0)<=0 AND $h>0))
+                        """;
                     mfCmd.Parameters.AddWithValueSafe("$dur", roundedSeconds);
+                    mfCmd.Parameters.AddWithValueSafe("$w", width);
+                    mfCmd.Parameters.AddWithValueSafe("$h", height);
                     mfCmd.Parameters.AddWithValueSafe("$at", at);
                     mfCmd.Parameters.AddWithValueSafe("$fid", mediaFileId);
-                    await mfCmd.ExecuteNonQueryAsync(ct);
+                    updated = await mfCmd.ExecuteNonQueryAsync(ct);
                 }
-                HashSet<string> locks = await MovieManualEditLocks.ReadLockedFieldsAsync(connection, null, movieId, ct);
-                if (!MovieManualEditLocks.IsLocked(locks, "DurationSeconds"))
+                if (roundedSeconds > 0)
                 {
-                    await using SqliteCommand mCmd = connection.CreateCommand();
-                    mCmd.CommandText = "UPDATE Movies SET DurationSeconds=$dur, UpdatedAt=$at WHERE Id=$mid AND COALESCE(DurationSeconds,0)<=0";
-                    mCmd.Parameters.AddWithValueSafe("$dur", roundedSeconds);
-                    mCmd.Parameters.AddWithValueSafe("$at", at);
-                    mCmd.Parameters.AddWithValueSafe("$mid", movieId);
-                    await mCmd.ExecuteNonQueryAsync(ct);
+                    HashSet<string> locks = await MovieManualEditLocks.ReadLockedFieldsAsync(connection, null, movieId, ct);
+                    if (!MovieManualEditLocks.IsLocked(locks, "DurationSeconds"))
+                    {
+                        await using SqliteCommand mCmd = connection.CreateCommand();
+                        mCmd.CommandText = "UPDATE Movies SET DurationSeconds=$dur, UpdatedAt=$at WHERE Id=$mid AND COALESCE(DurationSeconds,0)<=0";
+                        mCmd.Parameters.AddWithValueSafe("$dur", roundedSeconds);
+                        mCmd.Parameters.AddWithValueSafe("$at", at);
+                        mCmd.Parameters.AddWithValueSafe("$mid", movieId);
+                        await mCmd.ExecuteNonQueryAsync(ct);
+                    }
                 }
             }, CancellationToken.None, maxAttempts: 3);
+            if (updated > 0) LibraryCacheVersion.BumpMetadata(databasePath);
         }
         catch
         {
-            // Non-fatal: probed duration backfill must not fail extraction.
+            // Non-fatal: probed metadata backfill must not fail extraction.
         }
     }
 
@@ -2369,7 +2530,7 @@ public sealed class VisualDuplicateService(
         }
     }
 
-    private static async Task<double> ProbeDurationSecondsAsync(string ffprobePath, string videoPath, CancellationToken token)
+    private static async Task<VideoStreamProbeInfo> ProbeVideoStreamInfoAsync(string ffprobePath, string videoPath, CancellationToken token)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
         cts.CancelAfter(TimeSpan.FromSeconds(8));
@@ -2382,10 +2543,10 @@ public sealed class VisualDuplicateService(
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
-        foreach (string arg in new[] { "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", videoPath })
+        foreach (string arg in new[] { "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "json", videoPath })
             psi.ArgumentList.Add(arg);
         using Process? proc = Process.Start(psi);
-        if (proc is null) return 0d;
+        if (proc is null) return default;
         TryLowerProcessPriority(proc);
         try { proc.StandardInput.Close(); } catch { }
         try
@@ -2393,17 +2554,22 @@ public sealed class VisualDuplicateService(
             string stdout = await proc.StandardOutput.ReadToEndAsync(cts.Token);
             _ = await proc.StandardError.ReadToEndAsync(cts.Token);
             await proc.WaitForExitAsync(cts.Token);
-            if (proc.ExitCode == 0 && double.TryParse(stdout.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double dur) && dur > 0d)
-                return dur;
+            if (proc.ExitCode == 0 && !string.IsNullOrWhiteSpace(stdout))
+            {
+                VideoStreamProbeInfo? parsed = MediaResolutionScanTaskService.ParseFfprobeStreamJson(stdout);
+                if (parsed is not null) return parsed.Value;
+                if (double.TryParse(stdout.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double dur) && dur > 0d)
+                    return new(dur, 0, 0);
+            }
         }
         catch
         {
             try { proc.Kill(entireProcessTree: true); } catch { }
         }
-        return 0d;
+        return default;
     }
 
-    private static async Task<(DenseVideoFingerprint? Full, DenseVideoFingerprint? Crop)> ExtractDenseFingerprintPairAsync(
+    private static async Task<(DenseVideoFingerprint? Full, DenseVideoFingerprint? Crop, int ProbedWidth, int ProbedHeight)> ExtractDenseFingerprintPairAsync(
         string ffmpegPath,
         string? ffprobePath,
         DbMovieRow row,
@@ -2413,10 +2579,14 @@ public sealed class VisualDuplicateService(
         CancellationToken token)
     {
         double duration = row.DurationSeconds;
-        if (duration <= 0.5d && ffprobePath is not null)
+        int probedW = row.ResolutionWidth;
+        int probedH = row.ResolutionHeight;
+        if ((duration <= 0.5d || probedW <= 0 || probedH <= 0) && ffprobePath is not null)
         {
-            double probed = await ProbeDurationSecondsAsync(ffprobePath, row.FilePath, token);
-            if (probed > 0.5d) duration = probed;
+            VideoStreamProbeInfo probed = await ProbeVideoStreamInfoAsync(ffprobePath, row.FilePath, token);
+            if (duration <= 0.5d && probed.DurationSeconds > 0.5d) duration = probed.DurationSeconds;
+            if (probedW <= 0 && probed.Width > 0) probedW = probed.Width;
+            if (probedH <= 0 && probed.Height > 0) probedH = probed.Height;
         }
 
         double[] timestamps = BuildSampleTimestamps(duration, mode);
@@ -2462,7 +2632,7 @@ public sealed class VisualDuplicateService(
         DenseVideoFingerprint? cropFp = nonFlatCrop == 0
             ? null
             : new(row.MovieId, row.MediaFileId, fi.Length, fi.LastWriteTimeUtc.Ticks, duration, tier, cropSamples);
-        return (fullFp, cropFp);
+        return (fullFp, cropFp, probedW, probedH);
     }
 
     private static async Task<(ulong[] Full, ulong[] Crop)?> SampleBatchFramesDualPHashAsync(
@@ -2764,6 +2934,8 @@ public sealed class VisualDuplicateService(
         bool hasLibraryType = await ColumnExistsAsync(connection, "Libraries", "LibraryType", token);
         bool hasIsFolder = await ColumnExistsAsync(connection, "Libraries", "IsFolder", token);
         bool hasStorageType = await ColumnExistsAsync(connection, "Libraries", "StorageType", token);
+        bool hasIsPublicSpace = await ColumnExistsAsync(connection, "Libraries", "IsPublicSpace", token);
+        bool hasIsTmdbMovie = await ColumnExistsAsync(connection, "Libraries", "IsTmdbMovie", token);
 
         string resCols = (hasResWidth && hasResHeight) ? "COALESCE(f.ResolutionWidth,0), COALESCE(f.ResolutionHeight,0)" : "0, 0";
         string editionCol = hasEdition ? "f.Edition" : "NULL";
@@ -2786,6 +2958,11 @@ public sealed class VisualDuplicateService(
             whereParts.Add(libTypeFilter);
         if (libraryId is > 0)
             whereParts.Add("f.LibraryId=$libraryId");
+        else
+        {
+            if (hasIsPublicSpace) whereParts.Add("COALESCE(l.IsPublicSpace,0)=0");
+            if (hasIsTmdbMovie) whereParts.Add("COALESCE(l.IsTmdbMovie,0)=0");
+        }
 
         bool hasImagesTable = await TableExistsAsync(connection, "Images", token);
         string hasCoverExpr = hasImagesTable
@@ -2845,26 +3022,11 @@ public sealed class VisualDuplicateService(
         return result;
     }
 
-    private static async Task<bool> TableExistsAsync(SqliteConnection connection, string table, CancellationToken token)
-    {
-        await using SqliteCommand cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=$name LIMIT 1";
-        cmd.Parameters.AddWithValueSafe("$name", table);
-        return await cmd.ExecuteScalarAsync(token) is not null;
-    }
+    private static Task<bool> TableExistsAsync(SqliteConnection connection, string table, CancellationToken token) =>
+        SqlitePriority.TableExistsAsync(connection, table, token);
 
-    private static async Task<bool> ColumnExistsAsync(SqliteConnection connection, string table, string column, CancellationToken token)
-    {
-        await using SqliteCommand cmd = connection.CreateCommand();
-        cmd.CommandText = $"PRAGMA table_info({table})";
-        await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(token);
-        while (await reader.ReadAsync(token))
-        {
-            if (string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase))
-                return true;
-        }
-        return false;
-    }
+    private static Task<bool> ColumnExistsAsync(SqliteConnection connection, string table, string column, CancellationToken token) =>
+        SqlitePriority.ColumnExistsAsync(connection, table, column, token);
 
     private async Task<string?> ResolveFfmpegPathAsync(CancellationToken token)
     {

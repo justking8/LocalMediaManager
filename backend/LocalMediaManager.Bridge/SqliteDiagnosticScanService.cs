@@ -133,7 +133,7 @@ public sealed class SqliteDiagnosticScanService : IDisposable
         await using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = SqliteOpenMode.ReadOnly }.ToString());
         await connection.OpenAsync(token);
         await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT Id,Status FROM Tasks WHERE TaskType='Scan' AND Status IN ('Preparing','Running') ORDER BY Id LIMIT 1";
+        command.CommandText = $"SELECT Id,Status FROM Tasks WHERE TaskType='Scan' AND Status IN {TaskLifecycleCatalog.RunningStatusesSql} ORDER BY Id LIMIT 1";
         await using var reader = await command.ExecuteReaderAsync(token);
         return await reader.ReadAsync(token) ? (reader.GetInt64(0), reader.GetString(1)) : null;
     }

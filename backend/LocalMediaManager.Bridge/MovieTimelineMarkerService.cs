@@ -231,12 +231,7 @@ public sealed class MovieTimelineMarkerService(string databasePath)
 
     private async Task<SqliteConnection> OpenAsync(SqliteOpenMode mode, CancellationToken token)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
-        {
-            DataSource = databasePath,
-            Mode = mode,
-            Cache = SqliteCacheMode.Private,
-        }.ToString());
+        var connection = new SqliteConnection(SqliteQueryHelpers.BuildConnectionString(databasePath, mode));
         await connection.OpenAsync(token);
         await SqlitePriority.ConfigureForegroundConnectionAsync(connection, mode, token,
             busyTimeoutOverrideMs: mode == SqliteOpenMode.ReadOnly ? null : 5000);

@@ -327,6 +327,40 @@ public sealed class MovieNumberExtractorTests
         Assert.Equal("SONE-454", domResult.NormalizedNumber);
     }
 
+    [Theory]
+    [InlineData("GG231C.mp4", "GG-231")]
+    [InlineData("GG253C.mp4", "GG-253")]
+    [InlineData("GG-253.mp4", "GG-253")]
+    [InlineData("CLUB-483.mp4", "CLUB-483")]
+    [InlineData("ONE-012.mp4", "ONE-012")]
+    [InlineData("ORG-018.mp4", "ORG-018")]
+    [InlineData("VIP-193.mp4", "VIP-193")]
+    [InlineData("CN-467.mp4", "CN-467")]
+    [InlineData("XXX-AV-21090.mp4", "XXX-AV-21090")]
+    [InlineData("site.com259LUXU-1234.mp4", "259LUXU-1234")]
+    public void RecognizesRealStudioPrefixesPreviouslyBlockedByTldList(string source, string expected)
+    {
+        MovieNumberExtractor extractor = Create();
+        MovieNumberExtractionResult result = extractor.Extract(source);
+        Assert.Equal(expected, result.NormalizedNumber);
+        Assert.True(result.Confidence >= extractor.MinimumAutoSyncConfidence);
+        Assert.Equal(expected, MovieCodeNormalizer.Normalize(Path.GetFileNameWithoutExtension(source)));
+    }
+
+    [Theory]
+    [InlineData("site.gg123.mp4")]
+    [InlineData("abc.gg-253.mp4")]
+    [InlineData("foo.club-001.mp4")]
+    [InlineData("bar.one-012.mp4")]
+    [InlineData("baz.org-018.mp4")]
+    public void StillRejectsDomainTldNoiseWhenPrecededByDot(string source)
+    {
+        MovieNumberExtractor extractor = Create();
+        MovieNumberExtractionResult result = extractor.Extract(source);
+        Assert.Null(result.NormalizedNumber);
+        Assert.Null(MovieCodeNormalizer.Normalize(Path.GetFileNameWithoutExtension(source)));
+    }
+
     private static MovieNumberExtractor Create() => new(FindRuleFile());
 
     private static string FindRuleFile()

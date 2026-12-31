@@ -169,6 +169,8 @@ export interface MovieWallDisplaySettings {
   coverCropMode: 'AutoFace' | 'Left' | 'Center' | 'Right'
   browseMode?: 'pagination' | 'waterfall'
   cardScale?: number
+  showCardBadges?: boolean
+  showCardActors?: boolean
 }
 export interface ScanSettings {
   minFileSizeMb: number
@@ -1041,6 +1043,7 @@ export interface StorageLayoutMigrationPreview {
   warnings: string[]
   confirmationToken: string
   autoMergedAssets?: number
+  archiveActorFolderEnabled?: boolean
 }
 
 export interface StorageLayoutMigrationLaunchResult {

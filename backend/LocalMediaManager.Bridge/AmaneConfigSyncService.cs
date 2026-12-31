@@ -924,11 +924,11 @@ public sealed class AmaneConfigSyncService(
         try {
             await using SqliteConnection connection = await SqlitePriority.OpenAsync(databasePath, SqliteOpenMode.ReadOnly, token);
             await using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            command.CommandText = $"""
                 SELECT EXISTS(
                     SELECT 1 FROM Tasks
                      WHERE TaskType='Sync'
-                       AND Status IN ('Pending','Retrying')
+                       AND Status IN {TaskLifecycleCatalog.QueuedStatusesSql}
                        AND json_extract(PayloadJson,'$.DeepRetry')=1
                 )
                 """;

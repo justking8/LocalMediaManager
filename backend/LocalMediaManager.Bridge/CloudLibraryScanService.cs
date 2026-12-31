@@ -92,6 +92,7 @@ public sealed class CloudLibraryScanService(
             await dedupe.ExecuteNonQueryAsync(token);
         }
         int restored = 0;
+        var touchedMovieIds = new HashSet<long>();
         if (preview.RestoredFiles is { Count: > 0 }) {
             foreach (CloudMovedFile item in preview.RestoredFiles) {
                 string relative = libraryType == LibraryType.Folder
@@ -112,7 +113,10 @@ public sealed class CloudLibraryScanService(
                 restore.Parameters.AddWithValueSafe("$relative", relative);
                 restore.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
                 restore.Parameters.AddWithValueSafe("$id", item.Existing.MediaFileId);
-                if (await restore.ExecuteNonQueryAsync(token) == 1) restored++;
+                if (await restore.ExecuteNonQueryAsync(token) == 1) {
+                    restored++;
+                    if (item.Existing.MovieId > 0) touchedMovieIds.Add(item.Existing.MovieId);
+                }
             }
         }
         foreach (CloudMovedFile moved in preview.MovedFiles) {
@@ -135,6 +139,7 @@ public sealed class CloudLibraryScanService(
             update.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
             update.Parameters.AddWithValueSafe("$id", moved.Existing.MediaFileId);
             await update.ExecuteNonQueryAsync(token);
+            if (moved.Existing.MovieId > 0) touchedMovieIds.Add(moved.Existing.MovieId);
         }
         int added = 0;
         int syncTasksCreated = 0;
@@ -206,6 +211,7 @@ public sealed class CloudLibraryScanService(
                 updateExisting.Parameters.AddWithValueSafe("$at", at);
                 updateExisting.Parameters.AddWithValueSafe("$id", existingFileId);
                 await updateExisting.ExecuteNonQueryAsync(token);
+                if (movieId > 0) touchedMovieIds.Add(movieId);
                 continue;
             }
             long hasPrimary = 0;
@@ -239,6 +245,7 @@ public sealed class CloudLibraryScanService(
             insertFile.Parameters.AddWithValueSafe("$relative", relative);
             insertFile.Parameters.AddWithValueSafe("$at", at);
             _ = await insertFile.ExecuteScalarAsync(token);
+            if (movieId > 0) touchedMovieIds.Add(movieId);
             if (numberAllowsSync) {
                 long activeSync = 0;
                 await using (var syncCheck = db.CreateCommand()) {
@@ -309,6 +316,7 @@ public sealed class CloudLibraryScanService(
                 insert.Parameters.AddWithValueSafe("$format", extension);
                 insert.Parameters.AddWithValueSafe("$at", now);
                 await insert.ExecuteNonQueryAsync(token);
+                if (match.MovieId > 0) touchedMovieIds.Add(match.MovieId);
                 subtitleCount++;
             }
         }
@@ -349,10 +357,15 @@ public sealed class CloudLibraryScanService(
                 else missingMarked += await MarkMissingAsync(db, (SqliteTransaction)tx, preview.MissingFiles, token);
             }
         }
+        if (!isTmdbMovie && touchedMovieIds.Count > 0) {
+            foreach (long touchedMovieId in touchedMovieIds) {
+                await FilenameSuffixTagService.ReconcileMovieEditionsAndPrimaryAsync(db, tx, touchedMovieId, token);
+                await FilenameSuffixTagService.ApplyForMovieAsync(db, tx, touchedMovieId, null, null, token, inferStandardScrapedCensored: false);
+            }
+        }
         await tx.CommitAsync(token);
         if (syncTasksCreated > 0) TaskQueueWakeup.Signal(TaskQueueWakeup.MetadataSync);
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         if (!preview.Complete) {
             string prefix = preview.RateLimited
                 ? "云端扫描触发网盘限流已暂停，已保留当前扫到的增量"
@@ -667,36 +680,12 @@ public sealed class CloudLibraryScanService(
         return slash < 0 ? "" : normalized[..slash].TrimEnd('/');
     }
 
-    private static bool IsSubtitle(string name)
-    {
-        string extension = Path.GetExtension(name);
-        return extension.Equals(".srt", StringComparison.OrdinalIgnoreCase)
-            || extension.Equals(".ass", StringComparison.OrdinalIgnoreCase)
-            || extension.Equals(".ssa", StringComparison.OrdinalIgnoreCase)
-            || extension.Equals(".vtt", StringComparison.OrdinalIgnoreCase);
-    }
+    private static bool IsSubtitle(string name) => MediaFileExtensions.IsSubtitleFile(name);
 
-    private static bool IsVideo(string name)
-    {
-        string extension = Path.GetExtension(name);
-        return extension.Equals(".mp4", StringComparison.OrdinalIgnoreCase) || extension.Equals(".mkv", StringComparison.OrdinalIgnoreCase)
-            || extension.Equals(".m4v", StringComparison.OrdinalIgnoreCase) || extension.Equals(".avi", StringComparison.OrdinalIgnoreCase)
-            || extension.Equals(".webm", StringComparison.OrdinalIgnoreCase) || extension.Equals(".mov", StringComparison.OrdinalIgnoreCase)
-            || extension.Equals(".ts", StringComparison.OrdinalIgnoreCase) || extension.Equals(".m2ts", StringComparison.OrdinalIgnoreCase)
-            || extension.Equals(".wmv", StringComparison.OrdinalIgnoreCase) || extension.Equals(".flv", StringComparison.OrdinalIgnoreCase)
-            || extension.Equals(".rmvb", StringComparison.OrdinalIgnoreCase) || extension.Equals(".mpg", StringComparison.OrdinalIgnoreCase)
-            || extension.Equals(".mpeg", StringComparison.OrdinalIgnoreCase) || extension.Equals(".vob", StringComparison.OrdinalIgnoreCase)
-            || extension.Equals(".iso", StringComparison.OrdinalIgnoreCase);
-    }
+    private static bool IsVideo(string name) => MediaFileExtensions.IsLibraryVideoFile(name);
 
-    private static async Task<bool> HasColumnAsync(SqliteConnection db, string table, string column, CancellationToken token)
-    {
-        await using var command = db.CreateCommand();
-        command.CommandText = "SELECT COUNT(*) FROM pragma_table_info($table) WHERE name=$column";
-        command.Parameters.AddWithValueSafe("$table", table);
-        command.Parameters.AddWithValueSafe("$column", column);
-        return Convert.ToInt64(await command.ExecuteScalarAsync(token) ?? 0L) > 0;
-    }
+    private static Task<bool> HasColumnAsync(SqliteConnection db, string table, string column, CancellationToken token) =>
+        SqlitePriority.ColumnExistsAsync(db, table, column, token);
 
     private static async Task<long> ReadMinimumFileSizeBytesAsync(SqliteConnection db, CancellationToken token)
     {
@@ -714,11 +703,6 @@ public sealed class CloudLibraryScanService(
         return (long)Math.Round(mb * 1024d * 1024d, MidpointRounding.AwayFromZero);
     }
 
-    private static async Task<bool> TableExistsAsync(SqliteConnection db, string table, CancellationToken token)
-    {
-        await using var command = db.CreateCommand();
-        command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=$table";
-        command.Parameters.AddWithValueSafe("$table", table);
-        return Convert.ToInt64(await command.ExecuteScalarAsync(token) ?? 0L) > 0;
-    }
+    private static Task<bool> TableExistsAsync(SqliteConnection db, string table, CancellationToken token) =>
+        SqlitePriority.TableExistsAsync(db, table, token);
 }

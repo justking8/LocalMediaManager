@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readSettingsBundle } from './_helpers/readSplitSource.ts'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -24,7 +25,7 @@ test('Actor health audit is wired into bridge, EntityPage badge, ActorMaintenanc
   const bridge = read('src/services/bridge.ts')
   const entity = read('src/pages/EntityPage.tsx')
   const dialog = read('src/components/workspace/ActorMaintenanceDialog.tsx')
-  const settings = read('src/pages/SettingsPage.tsx')
+  const settings = readSettingsBundle()
   const tasks = read('src/pages/TasksPage.tsx')
 
   assert.match(bridge, /actorHealthAuditLatest:/)

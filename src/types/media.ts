@@ -77,6 +77,10 @@ export interface MediaItem {
   fileSizeBytes?: number
   storageType?: 'local' | 'cloud_mount' | 'remote_cloud'
   libraryType?: LibraryType
+  actors?: string | null
+  mosaicEdition?: string | null
+  hasChineseSubtitle?: boolean
+  resolutionLabel?: string | null
 }
 
 export interface MediaPageResult {
@@ -955,12 +959,18 @@ export interface DuplicateMovie {
   edition?: string
   mediaFileId?: number | null
   durationSeconds?: number
+  autoSelectForDelete?: boolean
+  extractedFileCode?: string | null
+  hasCodeConflict?: boolean
 }
 export interface DuplicateGroup {
   rule: 'code' | 'path' | 'hash'
   key: string
   count: number
   items: DuplicateMovie[]
+  hasCodeConflict?: boolean
+  conflictWarning?: string | null
+  hasCrossEdition?: boolean
 }
 export interface DuplicateResults {
   totalGroups: number
@@ -1541,6 +1551,7 @@ export interface VideoSubtitleList {
   isHardcodedMarked?: boolean
   isSubtitleIgnored?: boolean
   isStandardLibrary?: boolean
+  isFilenameHardcoded?: boolean
 }
 
 export interface VisualDuplicateItem {
@@ -1576,6 +1587,9 @@ export interface VisualDuplicateGroup {
   matchedFrames?: number
   totalComparedFrames?: number
   estimatedOffsetSeconds?: number
+  hasCodeConflict?: boolean
+  hasCrossEdition?: boolean
+  conflictWarning?: string | null
 }
 
 export interface VisualDuplicateStatus {
@@ -1780,6 +1794,9 @@ export interface MultiFileDuplicateGroup {
   suspectPartReason?: string | null
   recommendedKeepFileId: number
   files: MultiFileDuplicateFile[]
+  hasCodeConflict?: boolean
+  hasCrossEdition?: boolean
+  conflictWarning?: string | null
 }
 
 export interface MultiFileDuplicateResults {

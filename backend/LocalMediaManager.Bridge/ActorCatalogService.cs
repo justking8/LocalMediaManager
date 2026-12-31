@@ -509,6 +509,7 @@ public sealed class ActorCatalogService(
                 connection, (SqliteTransaction)tx, actorId, autoOnly, now,
                 respectManualActorsLock: true, markManualLock: false);
         }
+        await ActorGovernanceStore.RemoveBlockedNamesAsync(connection, tx, [finalName, name], CancellationToken.None);
         await tx.CommitAsync();
         LibraryCacheVersion.BumpMetadata(databasePath);
         string msg = promoted ? $"已将「{finalName}」纳入自定义演员。" : "自定义演员已创建。";
@@ -833,7 +834,6 @@ public sealed class ActorCatalogService(
             new { TargetId = targetId, Name = name, Alias = combinedAlias, CategoryId = auditCategoryId });
         await tx.CommitAsync();
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         return new(true, audit, $"已合并为「{name}」，保留 {movieCount} 部关联影片并汇总别名。", targetId, movieCount);
     }
 
@@ -904,13 +904,18 @@ public sealed class ActorCatalogService(
         ConsumeDelete(input.ConfirmationToken, actorId);
         await using var connection = await OpenAsync();
         await EnsureSchemaReadyAsync(connection);
+        bool hasGenderCol = await ColumnExistsAsync(connection, "Actors", "Gender");
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT Name, COALESCE(Source,'Scraper') FROM Actors WHERE Id=$id AND Id>0";
+        cmd.CommandText = hasGenderCol
+            ? "SELECT Name, COALESCE(Source,'Scraper'), Gender, Alias FROM Actors WHERE Id=$id AND Id>0"
+            : "SELECT Name, COALESCE(Source,'Scraper'), NULL, Alias FROM Actors WHERE Id=$id AND Id>0";
         cmd.Parameters.AddWithValueSafe("$id", actorId);
         await using var r = await cmd.ExecuteReaderAsync();
         if (!await r.ReadAsync()) throw new KeyNotFoundException("演员不存在。");
         string name = r.GetString(0);
         string source = r.IsDBNull(1) ? "Scraper" : r.GetString(1);
+        object? genderVal = r.IsDBNull(2) ? null : r.GetValue(2);
+        string? aliasVal = r.IsDBNull(3) ? null : r.GetString(3);
         await r.DisposeAsync();
         bool isCustom = string.Equals(source, "User", StringComparison.OrdinalIgnoreCase);
         long relationCount = await ScalarAsync(connection, null, "SELECT COUNT(DISTINCT MovieId) FROM MovieActors WHERE ActorId=$id", ("$id", actorId));
@@ -949,6 +954,9 @@ public sealed class ActorCatalogService(
             await ExecuteAsync(connection, tx, "DELETE FROM Images WHERE MovieId IS NULL AND ActorId=$id", ("$id", actorId));
         if (await SqlitePriority.TableExistsAsync(connection, "ImageCacheEntries", transaction: sqlTx))
             await ExecuteAsync(connection, tx, "DELETE FROM ImageCacheEntries WHERE MovieId IS NULL AND ActorId=$id", ("$id", actorId));
+        if (!isCustom && (ActorNameSanitizer.IsMaleActor(genderVal, aliasVal) || ActorNameSanitizer.IsDirtyUiActorName(name))) {
+            await ActorGovernanceStore.AddBlockedNamesAsync(connection, tx, [name], CancellationToken.None);
+        }
         long audit = await AuditAsync(connection, tx, isCustom ? "CustomActorDelete" : "ActorDelete", "Actor", actorId,
             new { Id = actorId, Name = name, Source = source, UnlinkedMovieIds = unlinkedMovieIds },
             new { UnlinkedMovieCount = unlinkedMovieIds.Count });
@@ -962,7 +970,6 @@ public sealed class ActorCatalogService(
             }
         }
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         string kindLabel = isCustom ? "自定义演员" : "演员";
         string message = unlinkedMovieIds.Count > 0
             ? $"已解除 {unlinkedMovieIds.Count} 部影片关联并删除{kindLabel}「{name}」（未改动任何影片文件）。"
@@ -1020,7 +1027,6 @@ public sealed class ActorCatalogService(
         await tx.CommitAsync(token);
         if (unlinked > 0) {
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
         }
         string msg = unlinked > 0
             ? $"已从「{actorName}」移出 {unlinked} 部关联影片（剩余 {remaining} 部，未改动任何磁盘文件）。"
@@ -1039,7 +1045,11 @@ public sealed class ActorCatalogService(
         bool hasIsFolder = await ColumnExistsAsync(connection, "Libraries", "IsFolder");
         bool hasIsReadOnly = await ColumnExistsAsync(connection, "Libraries", "IsReadOnlySidecar");
         bool hasLibType = await ColumnExistsAsync(connection, "Libraries", "LibraryType");
-        string libTypeExpr = MediaLibraryType.SqlEffectiveTypeExpression("l", hasLibType, hasIsFolder, hasIsReadOnly);
+        bool hasIsPublic = await ColumnExistsAsync(connection, "Libraries", "IsPublicSpace");
+        bool hasIsTmdb = await ColumnExistsAsync(connection, "Libraries", "IsTmdbMovie");
+        string libTypeExpr = MediaLibraryType.SqlEffectiveTypeExpression("l", hasLibType, hasIsFolder, hasIsReadOnly, hasIsTmdb);
+        string excludePublicOrCinemaLib = (hasIsPublic ? " AND COALESCE(l.IsPublicSpace,0)=0" : string.Empty)
+            + (hasIsTmdb ? " AND COALESCE(l.IsTmdbMovie,0)=0" : string.Empty);
         string catJoin = hasCategories ? "LEFT JOIN ActorCategories c ON c.Id = a.CategoryId" : "";
         string catNameExpr = hasCategories ? "COALESCE(c.Name, '其他')" : "'其他'";
         string prefix = string.IsNullOrWhiteSpace(bridgeUrl) ? string.Empty : bridgeUrl.TrimEnd('/');
@@ -1057,7 +1067,7 @@ public sealed class ActorCatalogService(
               LEFT JOIN MovieActors ma ON ma.ActorId=a.Id
               LEFT JOIN Movies m ON m.Id=ma.MovieId
               LEFT JOIN MediaFiles mf ON mf.MovieId=m.Id AND mf.IsPrimary=1 AND mf.MediaType='Video' AND COALESCE(mf.ExistsState,'')<>'Missing'
-              LEFT JOIN Libraries l ON l.Id=mf.LibraryId AND COALESCE(l.IsEnabled,1)=1
+              LEFT JOIN Libraries l ON l.Id=mf.LibraryId AND COALESCE(l.IsEnabled,1)=1{excludePublicOrCinemaLib}
              WHERE a.Id>0 AND a.Source='User'
              GROUP BY a.Id, a.Name, a.Alias, a.CategoryId
              ORDER BY StandardMovieCount DESC, TotalMovieCount DESC, a.Id ASC
@@ -1133,7 +1143,6 @@ public sealed class ActorCatalogService(
         await tx.CommitAsync(token);
         if (demoted > 0) {
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
         }
         string msg = demoted > 0
             ? $"已将 {demoted} 位演员转回普通同步演员（完整保留资料、头像与全部关联影片）。"
@@ -1227,8 +1236,26 @@ public sealed class ActorCatalogService(
         if (eligibleIds.Count == 0) return 0;
 
         int retained = await SafeDeleteWorkflowService.RetainActorResourcesAsync(connection, transaction, eligibleIds, token);
+        bool hasExternalIds = await SqlitePriority.TableExistsAsync(connection, "ExternalIds", transaction: transaction);
+        bool hasImages = await SqlitePriority.TableExistsAsync(connection, "Images", transaction: transaction);
+        bool hasImageCache = await SqlitePriority.TableExistsAsync(connection, "ImageCacheEntries", transaction: transaction);
         foreach (long[] idChunk in eligibleIds.Chunk(400)) {
             string jsonIds = JsonSerializer.Serialize(idChunk);
+            if (hasExternalIds) {
+                await ExecuteAsync(connection, transaction,
+                    "DELETE FROM ExternalIds WHERE EntityType='Actor' AND EntityId IN (SELECT value FROM json_each($ids));",
+                    ("$ids", jsonIds));
+            }
+            if (hasImages) {
+                await ExecuteAsync(connection, transaction,
+                    "DELETE FROM Images WHERE MovieId IS NULL AND ActorId IN (SELECT value FROM json_each($ids));",
+                    ("$ids", jsonIds));
+            }
+            if (hasImageCache) {
+                await ExecuteAsync(connection, transaction,
+                    "DELETE FROM ImageCacheEntries WHERE MovieId IS NULL AND ActorId IN (SELECT value FROM json_each($ids));",
+                    ("$ids", jsonIds));
+            }
             await ExecuteAsync(connection, transaction,
                 "DELETE FROM MovieActors WHERE ActorId IN (SELECT value FROM json_each($ids)); DELETE FROM Actors WHERE Id IN (SELECT value FROM json_each($ids));",
                 ("$ids", jsonIds));
@@ -1266,13 +1293,24 @@ public sealed class ActorCatalogService(
         return IsShortKanaNoProfileBucketName(name);
     }
 
-    private static string BuildExcludeCinemaAndPublicActorsSql(bool hasSource, bool hasIsPublicSpace)
+    internal static string BuildExcludeCinemaAndPublicActorsSql(bool hasSource, bool hasIsPublicSpace, bool hasIsTmdbMovie = false)
     {
         string clause = string.Empty;
         if (hasSource)
-            clause += " AND LOWER(COALESCE(a.Source,'')) NOT IN ('douban','itunes','tmdb')";
-        if (hasIsPublicSpace)
-            clause += " AND NOT (EXISTS(SELECT 1 FROM MovieActors pma JOIN MediaFiles pmf ON pmf.MovieId=pma.MovieId JOIN Libraries pl ON pl.Id=pmf.LibraryId WHERE pma.ActorId=a.Id AND pmf.MediaType='Video' AND COALESCE(pl.IsPublicSpace,0)=1) AND NOT EXISTS(SELECT 1 FROM MovieActors pma2 JOIN MediaFiles pmf2 ON pmf2.MovieId=pma2.MovieId LEFT JOIN Libraries pl2 ON pl2.Id=pmf2.LibraryId WHERE pma2.ActorId=a.Id AND pmf2.MediaType='Video' AND COALESCE(pl2.IsPublicSpace,0)=0))";
+            clause += " AND LOWER(COALESCE(a.Source,'')) NOT IN ('douban','itunes','tmdb','cinema')";
+        if (hasIsPublicSpace || hasIsTmdbMovie) {
+            string isPubOrCinemaPl = (hasIsPublicSpace, hasIsTmdbMovie) switch {
+                (true, true) => "(COALESCE(pl.IsPublicSpace,0)=1 OR COALESCE(pl.IsTmdbMovie,0)=1)",
+                (true, false) => "COALESCE(pl.IsPublicSpace,0)=1",
+                _ => "COALESCE(pl.IsTmdbMovie,0)=1",
+            };
+            string isPrivatePl2 = (hasIsPublicSpace, hasIsTmdbMovie) switch {
+                (true, true) => "(COALESCE(pl2.IsPublicSpace,0)=0 AND COALESCE(pl2.IsTmdbMovie,0)=0)",
+                (true, false) => "COALESCE(pl2.IsPublicSpace,0)=0",
+                _ => "COALESCE(pl2.IsTmdbMovie,0)=0",
+            };
+            clause += $" AND NOT (EXISTS(SELECT 1 FROM MovieActors pma JOIN MediaFiles pmf ON pmf.MovieId=pma.MovieId JOIN Libraries pl ON pl.Id=pmf.LibraryId WHERE pma.ActorId=a.Id AND pmf.MediaType='Video' AND {isPubOrCinemaPl}) AND NOT EXISTS(SELECT 1 FROM MovieActors pma2 JOIN MediaFiles pmf2 ON pmf2.MovieId=pma2.MovieId LEFT JOIN Libraries pl2 ON pl2.Id=pmf2.LibraryId WHERE pma2.ActorId=a.Id AND pmf2.MediaType='Video' AND {isPrivatePl2}))";
+        }
         return clause;
     }
 
@@ -1318,7 +1356,8 @@ public sealed class ActorCatalogService(
         var eligibleIds = new List<long>();
 
         bool hasIsPublicSpace = await ColumnExistsAsync(connection, "Libraries", "IsPublicSpace");
-        string notCinemaOrPublicSql = BuildExcludeCinemaAndPublicActorsSql(hasSource, hasIsPublicSpace);
+        bool hasIsTmdbMovie = await ColumnExistsAsync(connection, "Libraries", "IsTmdbMovie");
+        string notCinemaOrPublicSql = BuildExcludeCinemaAndPublicActorsSql(hasSource, hasIsPublicSpace, hasIsTmdbMovie);
         await using (var cmd = connection.CreateCommand()) {
             cmd.CommandText = $"""
                 SELECT a.Id, a.Name, {sourceExpr}, a.Alias, {jsonExpr}, {avatarExpr}, COALESCE(a.CreatedAt,''), {favExpr},
@@ -1484,14 +1523,17 @@ public sealed class ActorCatalogService(
             ? "EXISTS(SELECT 1 FROM UserEntityFavorites f WHERE f.EntityType='actor' AND f.EntityId=a.Id)"
             : "0";
 
+        bool hasIsPublicSpaceClean = await ColumnExistsAsync(connection, "Libraries", "IsPublicSpace", tx);
+        bool hasIsTmdbMovieClean = await ColumnExistsAsync(connection, "Libraries", "IsTmdbMovie", tx);
+        string notCinemaOrPublicCleanSql = BuildExcludeCinemaAndPublicActorsSql(hasSource, hasIsPublicSpaceClean, hasIsTmdbMovieClean);
         var candidateRows = new List<(long Id, string Name, string Source, string SourcesJson, bool HasMovies, bool IsFavorite, object? Gender, bool HasAvatar, string? BirthDate, string? Description, int? HeightCm, string? Cup, string? Alias)>();
         if (command.AllMatching) {
             long[] excluded = (command.ExcludedIds ?? []).Distinct().Where(id => id > 0).ToArray();
             await using var q = connection.CreateCommand();
             q.Transaction = tx;
             string whereExtra = command.IncludeMaleActors || command.IncludeDirtyNames || command.IncludeAmateurNames || command.IncludeShortKanaBuckets
-                ? ""
-                : " AND NOT EXISTS (SELECT 1 FROM MovieActors ma JOIN Movies m ON m.Id = ma.MovieId WHERE ma.ActorId = a.Id)";
+                ? notCinemaOrPublicCleanSql
+                : $"{notCinemaOrPublicCleanSql} AND NOT EXISTS (SELECT 1 FROM MovieActors ma JOIN Movies m ON m.Id = ma.MovieId WHERE ma.ActorId = a.Id)";
             q.CommandText = $"""
                 SELECT a.Id, a.Name, {sourceExpr}, {jsonExpr},
                        EXISTS (SELECT 1 FROM MovieActors ma JOIN Movies m ON m.Id = ma.MovieId WHERE ma.ActorId = a.Id),
@@ -1561,6 +1603,7 @@ public sealed class ActorCatalogService(
         }
 
         var eligible = new List<(long Id, string Name)>();
+        var blockedNames = new List<string>();
         int skipped = 0;
         foreach (var row in candidateRows) {
             bool isCustom = string.Equals(row.Source, "User", StringComparison.OrdinalIgnoreCase);
@@ -1583,6 +1626,8 @@ public sealed class ActorCatalogService(
                 continue;
             }
             eligible.Add((row.Id, row.Name));
+            if ((command.IncludeMaleActors && isMale) || (command.IncludeDirtyNames && isDirty))
+                blockedNames.Add(row.Name);
         }
 
         if (eligible.Count == 0) {
@@ -1622,6 +1667,10 @@ public sealed class ActorCatalogService(
             await ExecuteAsync(connection, tx,
                 "DELETE FROM MovieActors WHERE ActorId IN (SELECT value FROM json_each($ids)); DELETE FROM Actors WHERE Id IN (SELECT value FROM json_each($ids));",
                 ("$ids", idsJson));
+        }
+
+        if (blockedNames.Count > 0) {
+            await ActorGovernanceStore.AddBlockedNamesAsync(connection, tx, blockedNames, token);
         }
 
         long audit = await AuditAsync(connection, tx, "EmptyActorsClean", "Actor", null,
@@ -1827,7 +1876,8 @@ public sealed class ActorCatalogService(
 
         bool hasSourceForPollution = await ColumnExistsAsync(connection, "Actors", "Source");
         bool hasPublicForPollution = await ColumnExistsAsync(connection, "Libraries", "IsPublicSpace");
-        string excludeForPollution = BuildExcludeCinemaAndPublicActorsSql(hasSourceForPollution, hasPublicForPollution);
+        bool hasTmdbForPollution = await ColumnExistsAsync(connection, "Libraries", "IsTmdbMovie");
+        string excludeForPollution = BuildExcludeCinemaAndPublicActorsSql(hasSourceForPollution, hasPublicForPollution, hasTmdbForPollution);
         await using (var cmd = connection.CreateCommand()) {
             cmd.CommandText = $"""
                 SELECT a.Id, a.Name, a.Alias, a.BirthDate, {debutExpr}, a.Description, {jsonExpr}, {autoAvatarExpr},
@@ -2146,6 +2196,8 @@ public sealed class ActorCatalogService(
         bool hasIsFolder = await ColumnExistsAsync(connection, "Libraries", "IsFolder");
         bool hasIsReadOnly = await ColumnExistsAsync(connection, "Libraries", "IsReadOnlySidecar");
         bool hasLibType = await ColumnExistsAsync(connection, "Libraries", "LibraryType");
+        bool hasIsPublicMislinked = await ColumnExistsAsync(connection, "Libraries", "IsPublicSpace");
+        bool hasIsTmdbMislinked = await ColumnExistsAsync(connection, "Libraries", "IsTmdbMovie");
         bool hasManualEdits = await SqlitePriority.TableExistsAsync(connection, "MovieManualEdits");
         bool hasExternalIds = await SqlitePriority.TableExistsAsync(connection, "ExternalIds");
         bool hasNfoPath = await ColumnExistsAsync(connection, "Movies", "NfoPath");
@@ -2153,7 +2205,9 @@ public sealed class ActorCatalogService(
         bool hasLegacyId = await ColumnExistsAsync(connection, "Movies", "LegacyId");
         bool hasOriginalTitle = await ColumnExistsAsync(connection, "Movies", "OriginalTitle");
         bool hasOriginalFileName = await ColumnExistsAsync(connection, "MediaFiles", "OriginalFileName");
-        string libTypeExpr = MediaLibraryType.SqlEffectiveTypeExpression("l", hasLibType, hasIsFolder, hasIsReadOnly);
+        string libTypeExpr = MediaLibraryType.SqlEffectiveTypeExpression("l", hasLibType, hasIsFolder, hasIsReadOnly, hasIsTmdbMislinked);
+        string privateLibOnlyMislinked = (hasIsPublicMislinked ? " AND COALESCE(l.IsPublicSpace,0)=0" : string.Empty)
+            + (hasIsTmdbMislinked ? " AND COALESCE(l.IsTmdbMovie,0)=0" : string.Empty);
 
         // Identify actresses who belong to Standard coded libraries (or scraped Japanese kana actors).
         var standardActorIds = new HashSet<long>();
@@ -2163,7 +2217,7 @@ public sealed class ActorCatalogService(
                   FROM MovieActors ma
                   JOIN Movies m ON m.Id = ma.MovieId
                   JOIN MediaFiles mf ON mf.MovieId = m.Id AND mf.IsPrimary = 1 AND mf.MediaType = 'Video' AND COALESCE(mf.ExistsState,'') <> 'Missing'
-                  JOIN Libraries l ON l.Id = mf.LibraryId AND COALESCE(l.IsEnabled,1) = 1
+                  JOIN Libraries l ON l.Id = mf.LibraryId AND COALESCE(l.IsEnabled,1) = 1{privateLibOnlyMislinked}
                  WHERE {libTypeExpr} = 'Standard'
                    AND COALESCE(trim(m.Code),'') <> ''
                 """;
@@ -2197,7 +2251,7 @@ public sealed class ActorCatalogService(
                   JOIN Actors a ON a.Id = ma.ActorId
                   JOIN Movies m ON m.Id = ma.MovieId
                   JOIN MediaFiles mf ON mf.MovieId = m.Id AND mf.IsPrimary = 1 AND mf.MediaType = 'Video' AND COALESCE(mf.ExistsState,'') <> 'Missing'
-                  JOIN Libraries l ON l.Id = mf.LibraryId AND COALESCE(l.IsEnabled,1) = 1
+                  JOIN Libraries l ON l.Id = mf.LibraryId AND COALESCE(l.IsEnabled,1) = 1{privateLibOnlyMislinked}
                  WHERE a.Id > 0
                    AND {libTypeExpr} IN ('Local', 'Folder')
                    {manualLockFilter}
@@ -2351,7 +2405,6 @@ public sealed class ActorCatalogService(
         await tx.CommitAsync(token);
         if (unlinked > 0) {
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
         }
 
         string message = unlinked > 0
@@ -2461,7 +2514,11 @@ public sealed class ActorCatalogService(
         bool hasIsFolder = await ColumnExistsAsync(connection, "Libraries", "IsFolder");
         bool hasIsReadOnly = await ColumnExistsAsync(connection, "Libraries", "IsReadOnlySidecar");
         bool hasLibType = await ColumnExistsAsync(connection, "Libraries", "LibraryType");
-        string libTypeExpr = MediaLibraryType.SqlEffectiveTypeExpression("l", hasLibType, hasIsFolder, hasIsReadOnly);
+        bool hasIsPublicRec = await ColumnExistsAsync(connection, "Libraries", "IsPublicSpace");
+        bool hasIsTmdbRec = await ColumnExistsAsync(connection, "Libraries", "IsTmdbMovie");
+        string libTypeExpr = MediaLibraryType.SqlEffectiveTypeExpression("l", hasLibType, hasIsFolder, hasIsReadOnly, hasIsTmdbRec);
+        string privateRecCond = (hasIsPublicRec ? " AND COALESCE(l.IsPublicSpace,0)=0" : string.Empty)
+            + (hasIsTmdbRec ? " AND COALESCE(l.IsTmdbMovie,0)=0" : string.Empty);
 
         // Global catalog scan across present uncoded movies & Folder-type/Local library movies
         var buckets = new Dictionary<string, RecommendationBucket>(StringComparer.Ordinal);
@@ -2474,6 +2531,7 @@ public sealed class ActorCatalogService(
                   LEFT JOIN MediaFiles f ON f.MovieId=m.Id AND f.IsPrimary=1 AND f.MediaType='Video'
                   LEFT JOIN Libraries l ON l.Id=f.LibraryId
                  WHERE (f.Id IS NULL OR COALESCE(f.ExistsState,'')<>'Missing')
+                   AND (l.Id IS NULL OR (COALESCE(l.IsEnabled,1)=1{privateRecCond}))
                    AND (trim(COALESCE(m.Code,''))='' OR {libTypeExpr} IN ('Folder','Local'))
                 """;
             await using var r = await movieCmd.ExecuteReaderAsync();
@@ -2658,7 +2716,8 @@ public sealed class ActorCatalogService(
         var actors = new List<DuplicateActorNode>();
         bool hasSourceForDup = await ColumnExistsAsync(connection, "Actors", "Source");
         bool hasPublicForDup = await ColumnExistsAsync(connection, "Libraries", "IsPublicSpace");
-        string excludeForDup = BuildExcludeCinemaAndPublicActorsSql(hasSourceForDup, hasPublicForDup);
+        bool hasTmdbForDup = await ColumnExistsAsync(connection, "Libraries", "IsTmdbMovie");
+        string excludeForDup = BuildExcludeCinemaAndPublicActorsSql(hasSourceForDup, hasPublicForDup, hasTmdbForDup);
         await using (var cmd = connection.CreateCommand()) {
             cmd.CommandText = $"""
                 SELECT a.Id, a.Name, COALESCE(a.Alias,''), COALESCE(a.CategoryId,0),
@@ -4456,18 +4515,12 @@ public sealed class ActorCatalogService(
             .FirstOrDefault() ?? string.Empty;
     }
 
-    private static async Task<bool> ColumnExistsAsync(SqliteConnection connection, string table, string column, SqliteTransaction? tx = null)
-    {
-        await using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = $"SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name=$col";
-        cmd.Parameters.AddWithValueSafe("$col", column);
-        return Convert.ToInt64(await cmd.ExecuteScalarAsync() ?? 0L) > 0;
-    }
+    private static Task<bool> ColumnExistsAsync(SqliteConnection connection, string table, string column, SqliteTransaction? tx = null) =>
+        SqlitePriority.ColumnExistsAsync(connection, table, column, CancellationToken.None, tx);
 
     private async Task<SqliteConnection> OpenAsync(SqliteOpenMode mode = SqliteOpenMode.ReadWrite)
     {
-        var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = mode, Cache = SqliteCacheMode.Private }.ToString());
+        var c = SqliteQueryHelpers.CreateConnection(databasePath, mode);
         await c.OpenAsync();
         await SqlitePriority.ConfigureForegroundConnectionAsync(c, mode);
         return c;

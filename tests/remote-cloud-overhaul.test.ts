@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { readMovieDetailBundle } from './_helpers/readSplitSource.ts'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -42,7 +43,7 @@ test('LibrariesPage unlocks Local and Folder for cloud libraries, hides local fo
 })
 
 test('MovieDetailPage restores DetailImageRail for cloud movies, checks usable image status, and disables cloud rename', () => {
-  const source = read('src/pages/MovieDetailPage.tsx')
+  const source = readMovieDetailBundle()
   assert.match(source, /function isUsableImageAsset\(/)
   assert.doesNotMatch(source, /\{!selectedIsCloud && <DetailImageRail/)
   assert.match(source, /<DetailImageRail/)

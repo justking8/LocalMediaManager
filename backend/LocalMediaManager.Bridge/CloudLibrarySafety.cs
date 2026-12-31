@@ -17,6 +17,17 @@ public static class CloudLibraryPolicy
     public const int CloudScanConcurrency = 2;
     public const int CloudScanThrottleMilliseconds = 300;
     public const double MassDisappearanceRatio = 0.30d;
+    public const string CloudStorageSqlInList = "('cloud_mount','remote_cloud')";
+
+    public static bool IsCloud(string? storageType) =>
+        string.Equals(storageType?.Trim(), "cloud_mount", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(storageType?.Trim(), "remote_cloud", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsRemoteCloud(string? storageType) =>
+        string.Equals(storageType?.Trim(), "remote_cloud", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsCloudMount(string? storageType) =>
+        string.Equals(storageType?.Trim(), "cloud_mount", StringComparison.OrdinalIgnoreCase);
 
     public static MediaLibraryStorageType ParseStorageType(string? value) => (value ?? "").Trim().ToLowerInvariant() switch
     {

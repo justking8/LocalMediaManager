@@ -1,3 +1,4 @@
+import { readMovieDetailBundle, readSettingsBundle } from './_helpers/readSplitSource.ts'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -32,7 +33,7 @@ test('AppShell, SmartImage, MediaCard, and detail headers apply Scheme 2 polish 
   const smartImage = read('src/components/SmartImage.tsx')
   const workspace = read('src/components/workspace/Workspace.tsx')
   const mediaCard = read('src/components/MediaCard.tsx')
-  const movieDetail = read('src/pages/MovieDetailPage.tsx')
+  const movieDetail = readMovieDetailBundle()
   const actorDetail = read('src/pages/ActorDetailPage.tsx')
   const folderDetail = read('src/pages/FolderCollectionPage.tsx')
   const homePage = read('src/pages/HomePage.tsx')
@@ -74,7 +75,7 @@ test('AppShell, SmartImage, MediaCard, and detail headers apply Scheme 2 polish 
 
   const editorDialog = read('src/components/workspace/MovieMetadataEditorDialog.tsx')
   const wallBatch = read('src/components/workspace/MovieWallBatchControls.tsx')
-  const settings = read('src/pages/SettingsPage.tsx')
+  const settings = readSettingsBundle()
   assert.match(editorDialog, /uploadMovieImage/)
   assert.match(editorDialog, /setScreenshotAsDisplay/)
   assert.doesNotMatch(editorDialog, /generateMovieImage/)
@@ -139,9 +140,10 @@ test('AppShell, SmartImage, MediaCard, and detail headers apply Scheme 2 polish 
   assert.doesNotMatch(movieDetail, /手动修改番号/)
 
   const autoTagDialog = read('src/components/AutoTagBackfillDialog.tsx')
+  const autoTagCopy = read('src/data/autoTagRulesCopy.ts')
   assert.match(autoTagDialog, />补全自定义标签</)
-  assert.match(autoTagDialog, /category:\s*'马赛克'/)
-  assert.match(autoTagDialog, /_restored/)
+  assert.match(autoTagCopy, /category:\s*'马赛克'/)
+  assert.match(autoTagCopy, /_restored/)
   const entityPage = read('src/pages/EntityPage.tsx')
   const smartOrg = read('src/pages/SmartOrganizationPage.tsx')
   assert.match(entityPage, /AutoTagBackfillDialog/)
@@ -367,7 +369,10 @@ test('AppShell, SmartImage, MediaCard, and detail headers apply Scheme 2 polish 
 
   const mediaCardSource = read('src/components/MediaCard.tsx')
   assert.doesNotMatch(mediaCardSource, /borderTop:\s*3/)
-  assert.match(mediaCardSource, /height:\s*20/)
+  assert.match(mediaCardSource, /BADGE_BASE_HEIGHT\s*=\s*18/)
+  assert.match(mediaCardSource, /BADGE_BASE_FONT_SIZE\s*=\s*9\.5/)
+  assert.match(mediaCardSource, /rgba\(10, 14, 22, 0\.50\)/)
+  assert.match(mediaCardSource, /computeOverlayBadgeMetrics/)
   assert.match(mediaCardSource, /justifyContent:\s*'center'/)
 
   const librariesSource = read('src/pages/LibrariesPage.tsx')
@@ -422,7 +427,7 @@ test('AppShell, SmartImage, MediaCard, and detail headers apply Scheme 2 polish 
   assert.doesNotMatch(tasksPageSource, /label:\s*'部分错误'|label="部分错误"/)
   assert.match(tasksPageSource, /labelForTaskName/)
   assert.match(tasksPageSource, /labelForProvider/)
-  assert.match(mediaCardSource, /flexWrap:\s*'nowrap'/)
+  assert.match(mediaCardSource, /flexWrap:\s*'wrap-reverse'/)
   assert.match(mediaCardSource, /@media \(hover: hover\) and \(pointer: fine\)/)
   assert.match(movieDetail, /className="cover-role-badge"/)
   assert.match(movieDetail, /<Tooltip placement="top" title=\{selectedIsCloud \? .* : isReadOnlyLibrary/)

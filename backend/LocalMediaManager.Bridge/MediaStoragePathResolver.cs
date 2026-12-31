@@ -129,17 +129,54 @@ public static class LibraryStorageLayoutStore
     {
         var serializable = map.ToDictionary(kv => kv.Key.ToString(System.Globalization.CultureInfo.InvariantCulture), kv => kv.Value);
         string json = JsonSerializer.Serialize(serializable);
-        await using SqliteCommand cmd = connection.CreateCommand();
-        cmd.Transaction = (SqliteTransaction)transaction;
-        cmd.CommandText = """
-            INSERT INTO AppSettings(Key, ValueJson, ValueType, UpdatedAt)
-            VALUES($key, $val, 'json', $at)
-            ON CONFLICT(Key) DO UPDATE SET ValueJson=excluded.ValueJson, ValueType='json', UpdatedAt=excluded.UpdatedAt
-            """;
-        cmd.Parameters.AddWithValueSafe("$key", OverridesAppSettingKey);
-        cmd.Parameters.AddWithValueSafe("$val", json);
-        cmd.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
-        await cmd.ExecuteNonQueryAsync(token);
+        await SqliteQueryHelpers.WriteSettingAsync(connection, (SqliteTransaction)transaction, OverridesAppSettingKey, json, "json", token: token);
+    }
+}
+
+internal static class LibraryIdFlagStore
+{
+    public static async Task<HashSet<long>> ReadEnabledIdsAsync(
+        SqliteConnection connection,
+        string appSettingKey,
+        System.Data.Common.DbTransaction? transaction = null,
+        CancellationToken token = default)
+    {
+        var ids = new HashSet<long>();
+        string? raw = await SqliteQueryHelpers.ReadSettingRawAsync(connection, transaction as SqliteTransaction, appSettingKey, token);
+        if (string.IsNullOrWhiteSpace(raw)) return ids;
+        try {
+            long[]? parsed = JsonSerializer.Deserialize<long[]>(raw);
+            if (parsed is not null)
+                foreach (long id in parsed)
+                    if (id > 0) ids.Add(id);
+        } catch (JsonException) { }
+        return ids;
+    }
+
+    public static async Task<bool> IsEnabledAsync(
+        SqliteConnection connection,
+        string appSettingKey,
+        long libraryId,
+        System.Data.Common.DbTransaction? transaction = null,
+        CancellationToken token = default) =>
+        libraryId > 0 && (await ReadEnabledIdsAsync(connection, appSettingKey, transaction, token)).Contains(libraryId);
+
+    public static async Task SetEnabledAsync(
+        SqliteConnection connection,
+        System.Data.Common.DbTransaction transaction,
+        string appSettingKey,
+        long libraryId,
+        bool enabled,
+        CancellationToken token = default)
+    {
+        if (libraryId <= 0) return;
+        if (!await SqlitePriority.TableExistsAsync(connection, "AppSettings", token, transaction as SqliteTransaction))
+            return;
+        HashSet<long> ids = await ReadEnabledIdsAsync(connection, appSettingKey, transaction, token);
+        bool changed = enabled ? ids.Add(libraryId) : ids.Remove(libraryId);
+        if (!changed) return;
+        string json = JsonSerializer.Serialize(ids.OrderBy(id => id).ToArray());
+        await SqliteQueryHelpers.WriteSettingAsync(connection, (SqliteTransaction)transaction, appSettingKey, json, "json", token: token);
     }
 }
 
@@ -147,258 +184,51 @@ public static class LibraryAutoSidecarStore
 {
     public const string AppSettingKey = "library.autoLocalSidecarIds";
 
-    public static async Task<HashSet<long>> ReadEnabledIdsAsync(
-        SqliteConnection connection,
-        System.Data.Common.DbTransaction? transaction = null,
-        CancellationToken token = default)
-    {
-        var ids = new HashSet<long>();
-        if (!await SqlitePriority.TableExistsAsync(connection, "AppSettings", token, transaction as SqliteTransaction))
-            return ids;
-        await using SqliteCommand cmd = connection.CreateCommand();
-        cmd.Transaction = transaction as SqliteTransaction;
-        cmd.CommandText = "SELECT ValueJson FROM AppSettings WHERE Key=$key";
-        cmd.Parameters.AddWithValueSafe("$key", AppSettingKey);
-        string? raw = (await cmd.ExecuteScalarAsync(token))?.ToString();
-        if (string.IsNullOrWhiteSpace(raw)) return ids;
-        try
-        {
-            long[]? parsed = JsonSerializer.Deserialize<long[]>(raw);
-            if (parsed is not null)
-                foreach (long id in parsed)
-                    if (id > 0) ids.Add(id);
-        }
-        catch (JsonException) { }
-        return ids;
-    }
+    public static Task<HashSet<long>> ReadEnabledIdsAsync(SqliteConnection connection, System.Data.Common.DbTransaction? transaction = null, CancellationToken token = default) =>
+        LibraryIdFlagStore.ReadEnabledIdsAsync(connection, AppSettingKey, transaction, token);
 
-    public static async Task<bool> IsEnabledAsync(
-        SqliteConnection connection,
-        long libraryId,
-        System.Data.Common.DbTransaction? transaction = null,
-        CancellationToken token = default)
-    {
-        if (libraryId <= 0) return false;
-        HashSet<long> ids = await ReadEnabledIdsAsync(connection, transaction, token);
-        return ids.Contains(libraryId);
-    }
+    public static Task<bool> IsEnabledAsync(SqliteConnection connection, long libraryId, System.Data.Common.DbTransaction? transaction = null, CancellationToken token = default) =>
+        LibraryIdFlagStore.IsEnabledAsync(connection, AppSettingKey, libraryId, transaction, token);
 
-    public static async Task SetEnabledAsync(
-        SqliteConnection connection,
-        System.Data.Common.DbTransaction transaction,
-        long libraryId,
-        bool enabled,
-        CancellationToken token = default)
-    {
-        if (libraryId <= 0) return;
-        if (!await SqlitePriority.TableExistsAsync(connection, "AppSettings", token, transaction as SqliteTransaction))
-            return;
-        HashSet<long> ids = await ReadEnabledIdsAsync(connection, transaction, token);
-        bool changed = enabled ? ids.Add(libraryId) : ids.Remove(libraryId);
-        if (!changed) return;
-        await WriteIdsAsync(connection, transaction, ids, token);
-    }
+    public static Task SetEnabledAsync(SqliteConnection connection, System.Data.Common.DbTransaction transaction, long libraryId, bool enabled, CancellationToken token = default) =>
+        LibraryIdFlagStore.SetEnabledAsync(connection, transaction, AppSettingKey, libraryId, enabled, token);
 
-    public static async Task RemoveAsync(
-        SqliteConnection connection,
-        System.Data.Common.DbTransaction transaction,
-        long libraryId,
-        CancellationToken token = default)
-    {
-        await SetEnabledAsync(connection, transaction, libraryId, false, token);
-    }
-
-    private static async Task WriteIdsAsync(
-        SqliteConnection connection,
-        System.Data.Common.DbTransaction transaction,
-        HashSet<long> ids,
-        CancellationToken token)
-    {
-        string json = JsonSerializer.Serialize(ids.OrderBy(id => id).ToArray());
-        await using SqliteCommand cmd = connection.CreateCommand();
-        cmd.Transaction = (SqliteTransaction)transaction;
-        cmd.CommandText = """
-            INSERT INTO AppSettings(Key, ValueJson, ValueType, UpdatedAt)
-            VALUES($key, $val, 'json', $at)
-            ON CONFLICT(Key) DO UPDATE SET ValueJson=excluded.ValueJson, ValueType='json', UpdatedAt=excluded.UpdatedAt
-            """;
-        cmd.Parameters.AddWithValueSafe("$key", AppSettingKey);
-        cmd.Parameters.AddWithValueSafe("$val", json);
-        cmd.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
-        await cmd.ExecuteNonQueryAsync(token);
-    }
+    public static Task RemoveAsync(SqliteConnection connection, System.Data.Common.DbTransaction transaction, long libraryId, CancellationToken token = default) =>
+        SetEnabledAsync(connection, transaction, libraryId, false, token);
 }
 
 public static class LibraryMoveExternalSubtitlesStore
 {
     public const string AppSettingKey = "library.moveExternalSubtitlesIds";
 
-    public static async Task<HashSet<long>> ReadEnabledIdsAsync(
-        SqliteConnection connection,
-        System.Data.Common.DbTransaction? transaction = null,
-        CancellationToken token = default)
-    {
-        var ids = new HashSet<long>();
-        if (!await SqlitePriority.TableExistsAsync(connection, "AppSettings", token, transaction as SqliteTransaction))
-            return ids;
-        await using SqliteCommand cmd = connection.CreateCommand();
-        cmd.Transaction = transaction as SqliteTransaction;
-        cmd.CommandText = "SELECT ValueJson FROM AppSettings WHERE Key=$key";
-        cmd.Parameters.AddWithValueSafe("$key", AppSettingKey);
-        string? raw = (await cmd.ExecuteScalarAsync(token))?.ToString();
-        if (string.IsNullOrWhiteSpace(raw)) return ids;
-        try
-        {
-            long[]? parsed = JsonSerializer.Deserialize<long[]>(raw);
-            if (parsed is not null)
-                foreach (long id in parsed)
-                    if (id > 0) ids.Add(id);
-        }
-        catch (JsonException) { }
-        return ids;
-    }
+    public static Task<HashSet<long>> ReadEnabledIdsAsync(SqliteConnection connection, System.Data.Common.DbTransaction? transaction = null, CancellationToken token = default) =>
+        LibraryIdFlagStore.ReadEnabledIdsAsync(connection, AppSettingKey, transaction, token);
 
-    public static async Task<bool> IsEnabledAsync(
-        SqliteConnection connection,
-        long libraryId,
-        System.Data.Common.DbTransaction? transaction = null,
-        CancellationToken token = default)
-    {
-        if (libraryId <= 0) return false;
-        HashSet<long> ids = await ReadEnabledIdsAsync(connection, transaction, token);
-        return ids.Contains(libraryId);
-    }
+    public static Task<bool> IsEnabledAsync(SqliteConnection connection, long libraryId, System.Data.Common.DbTransaction? transaction = null, CancellationToken token = default) =>
+        LibraryIdFlagStore.IsEnabledAsync(connection, AppSettingKey, libraryId, transaction, token);
 
-    public static async Task SetEnabledAsync(
-        SqliteConnection connection,
-        System.Data.Common.DbTransaction transaction,
-        long libraryId,
-        bool enabled,
-        CancellationToken token = default)
-    {
-        if (libraryId <= 0) return;
-        if (!await SqlitePriority.TableExistsAsync(connection, "AppSettings", token, transaction as SqliteTransaction))
-            return;
-        HashSet<long> ids = await ReadEnabledIdsAsync(connection, transaction, token);
-        bool changed = enabled ? ids.Add(libraryId) : ids.Remove(libraryId);
-        if (!changed) return;
-        await WriteIdsAsync(connection, transaction, ids, token);
-    }
+    public static Task SetEnabledAsync(SqliteConnection connection, System.Data.Common.DbTransaction transaction, long libraryId, bool enabled, CancellationToken token = default) =>
+        LibraryIdFlagStore.SetEnabledAsync(connection, transaction, AppSettingKey, libraryId, enabled, token);
 
-    public static async Task RemoveAsync(
-        SqliteConnection connection,
-        System.Data.Common.DbTransaction transaction,
-        long libraryId,
-        CancellationToken token = default)
-    {
-        await SetEnabledAsync(connection, transaction, libraryId, false, token);
-    }
-
-    private static async Task WriteIdsAsync(
-        SqliteConnection connection,
-        System.Data.Common.DbTransaction transaction,
-        HashSet<long> ids,
-        CancellationToken token)
-    {
-        string json = JsonSerializer.Serialize(ids.OrderBy(id => id).ToArray());
-        await using SqliteCommand cmd = connection.CreateCommand();
-        cmd.Transaction = (SqliteTransaction)transaction;
-        cmd.CommandText = """
-            INSERT INTO AppSettings(Key, ValueJson, ValueType, UpdatedAt)
-            VALUES($key, $val, 'json', $at)
-            ON CONFLICT(Key) DO UPDATE SET ValueJson=excluded.ValueJson, ValueType='json', UpdatedAt=excluded.UpdatedAt
-            """;
-        cmd.Parameters.AddWithValueSafe("$key", AppSettingKey);
-        cmd.Parameters.AddWithValueSafe("$val", json);
-        cmd.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
-        await cmd.ExecuteNonQueryAsync(token);
-    }
+    public static Task RemoveAsync(SqliteConnection connection, System.Data.Common.DbTransaction transaction, long libraryId, CancellationToken token = default) =>
+        SetEnabledAsync(connection, transaction, libraryId, false, token);
 }
 
 public static class LibraryArchiveActorFolderStore
 {
     public const string AppSettingKey = "library.archiveActorFolderIds";
 
-    public static async Task<HashSet<long>> ReadEnabledIdsAsync(
-        SqliteConnection connection,
-        System.Data.Common.DbTransaction? transaction = null,
-        CancellationToken token = default)
-    {
-        var ids = new HashSet<long>();
-        if (!await SqlitePriority.TableExistsAsync(connection, "AppSettings", token, transaction as SqliteTransaction))
-            return ids;
-        await using SqliteCommand cmd = connection.CreateCommand();
-        cmd.Transaction = transaction as SqliteTransaction;
-        cmd.CommandText = "SELECT ValueJson FROM AppSettings WHERE Key=$key";
-        cmd.Parameters.AddWithValueSafe("$key", AppSettingKey);
-        string? raw = (await cmd.ExecuteScalarAsync(token))?.ToString();
-        if (string.IsNullOrWhiteSpace(raw)) return ids;
-        try
-        {
-            long[]? parsed = JsonSerializer.Deserialize<long[]>(raw);
-            if (parsed is not null)
-                foreach (long id in parsed)
-                    if (id > 0) ids.Add(id);
-        }
-        catch (JsonException) { }
-        return ids;
-    }
+    public static Task<HashSet<long>> ReadEnabledIdsAsync(SqliteConnection connection, System.Data.Common.DbTransaction? transaction = null, CancellationToken token = default) =>
+        LibraryIdFlagStore.ReadEnabledIdsAsync(connection, AppSettingKey, transaction, token);
 
-    public static async Task<bool> IsEnabledAsync(
-        SqliteConnection connection,
-        long libraryId,
-        System.Data.Common.DbTransaction? transaction = null,
-        CancellationToken token = default)
-    {
-        if (libraryId <= 0) return false;
-        HashSet<long> ids = await ReadEnabledIdsAsync(connection, transaction, token);
-        return ids.Contains(libraryId);
-    }
+    public static Task<bool> IsEnabledAsync(SqliteConnection connection, long libraryId, System.Data.Common.DbTransaction? transaction = null, CancellationToken token = default) =>
+        LibraryIdFlagStore.IsEnabledAsync(connection, AppSettingKey, libraryId, transaction, token);
 
-    public static async Task SetEnabledAsync(
-        SqliteConnection connection,
-        System.Data.Common.DbTransaction transaction,
-        long libraryId,
-        bool enabled,
-        CancellationToken token = default)
-    {
-        if (libraryId <= 0) return;
-        if (!await SqlitePriority.TableExistsAsync(connection, "AppSettings", token, transaction as SqliteTransaction))
-            return;
-        HashSet<long> ids = await ReadEnabledIdsAsync(connection, transaction, token);
-        bool changed = enabled ? ids.Add(libraryId) : ids.Remove(libraryId);
-        if (!changed) return;
-        await WriteIdsAsync(connection, transaction, ids, token);
-    }
+    public static Task SetEnabledAsync(SqliteConnection connection, System.Data.Common.DbTransaction transaction, long libraryId, bool enabled, CancellationToken token = default) =>
+        LibraryIdFlagStore.SetEnabledAsync(connection, transaction, AppSettingKey, libraryId, enabled, token);
 
-    public static async Task RemoveAsync(
-        SqliteConnection connection,
-        System.Data.Common.DbTransaction transaction,
-        long libraryId,
-        CancellationToken token = default)
-    {
-        await SetEnabledAsync(connection, transaction, libraryId, false, token);
-    }
-
-    private static async Task WriteIdsAsync(
-        SqliteConnection connection,
-        System.Data.Common.DbTransaction transaction,
-        HashSet<long> ids,
-        CancellationToken token)
-    {
-        string json = JsonSerializer.Serialize(ids.OrderBy(id => id).ToArray());
-        await using SqliteCommand cmd = connection.CreateCommand();
-        cmd.Transaction = (SqliteTransaction)transaction;
-        cmd.CommandText = """
-            INSERT INTO AppSettings(Key, ValueJson, ValueType, UpdatedAt)
-            VALUES($key, $val, 'json', $at)
-            ON CONFLICT(Key) DO UPDATE SET ValueJson=excluded.ValueJson, ValueType='json', UpdatedAt=excluded.UpdatedAt
-            """;
-        cmd.Parameters.AddWithValueSafe("$key", AppSettingKey);
-        cmd.Parameters.AddWithValueSafe("$val", json);
-        cmd.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
-        await cmd.ExecuteNonQueryAsync(token);
-    }
+    public static Task RemoveAsync(SqliteConnection connection, System.Data.Common.DbTransaction transaction, long libraryId, CancellationToken token = default) =>
+        SetEnabledAsync(connection, transaction, libraryId, false, token);
 }
 
 public static class MetadataNamingPolicy
@@ -638,8 +468,7 @@ public sealed class MediaStoragePathResolver(string databasePath, string install
         return dirs;
     }
 
-    private static readonly HashSet<string> ProtectedVideoExtensions = new(StringComparer.OrdinalIgnoreCase)
-        { ".mp4", ".mkv", ".avi", ".wmv", ".mov", ".m4v", ".ts", ".m2ts", ".flv", ".webm", ".rmvb", ".iso", ".mpg", ".mpeg" };
+    private static readonly HashSet<string> ProtectedVideoExtensions = MediaFileExtensions.PlayableVideoExtensions;
 
     public async Task<bool> IsInsideMovieManagedDirectoryAsync(long movieId, string path, CancellationToken cancellationToken = default)
     {

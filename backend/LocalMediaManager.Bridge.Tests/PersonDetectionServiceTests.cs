@@ -9,7 +9,8 @@ public sealed class PersonDetectionServiceTests
     public async Task DetectsPersonInRealCocoImage()
     {
         using var service = new OnnxPersonDetectionService(ModelPath());
-        PersonDetectionResult result = await service.DetectAsync(Asset("person.jpg"), TimeSpan.FromSeconds(20));
+        Assert.True(service.IsAvailable, service.UnavailableReason);
+        PersonDetectionResult result = await service.DetectAsync(Asset("person.jpg"), TimeSpan.FromSeconds(30));
         Assert.True(result.Available, result.UnavailableReason);
         Assert.True(result.HasPerson);
         Assert.True(result.PersonCount >= 1);

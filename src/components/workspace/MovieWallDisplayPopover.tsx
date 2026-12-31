@@ -1,4 +1,4 @@
-import { Box, ButtonBase, ClickAwayListener, Divider, Paper, Slider, Stack, Typography } from '@mui/material'
+import { Box, ButtonBase, ClickAwayListener, Divider, Paper, Slider, Stack, Switch, Typography } from '@mui/material'
 import { alpha, useTheme } from '@mui/material/styles'
 import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react'
 import { computeShrinkDelta, prefersReducedMotion, SHRINK_ANIMATION_MS, triggerTargetLandingCue } from '@/utils/shrinkLandingCue'
@@ -87,10 +87,21 @@ export function MovieWallDisplayPopover({ open, anchorEl, value, closeRef, playS
 
   const position = useMemo(() => {
     const rect = anchorEl?.getBoundingClientRect()
+    const vw = window.innerWidth
+    const vh = window.innerHeight
     if (!rect) return { top: 72, right: 16 }
+    const width = Math.min(360, Math.max(240, vw - 16))
+    const maxRight = Math.max(8, vw - width - 8)
+    const rawTop = Math.max(8, rect.bottom + 8)
+    // When triggered near the bottom (e.g. mobile filter drawer) or on narrow mobile viewports,
+    // keep enough vertical room (~680px) so every toggle stays visible without clipping.
+    const minComfortableHeight = Math.min(680, vh - 24)
+    const top = vh - rawTop < minComfortableHeight
+      ? Math.max(12, vh - minComfortableHeight - 12)
+      : rawTop
     return {
-      top: Math.min(window.innerHeight - 120, Math.max(8, rect.bottom + 8)),
-      right: Math.max(8, window.innerWidth - rect.right),
+      top,
+      right: Math.min(maxRight, Math.max(8, vw - rect.right)),
     }
   }, [anchorEl, open])
 
@@ -180,7 +191,7 @@ export function MovieWallDisplayPopover({ open, anchorEl, value, closeRef, playS
         right: position.right,
         zIndex: (t) => t.zIndex.modal,
         width: 'min(360px, calc(100vw - 16px))',
-        maxHeight: 'min(760px, calc(100vh - 24px))',
+        maxHeight: `min(760px, calc(100vh - ${Math.max(24, Math.ceil(position.top) + 16)}px))`,
         overflowY: 'auto',
         p: 1.5,
         borderRadius: shrinking ? '28px' : 2.25,
@@ -264,6 +275,97 @@ export function MovieWallDisplayPopover({ open, anchorEl, value, closeRef, playS
         <ChoiceRow label="展示墙图片来源" value={display.wallImageSource} options={imageOptions} onChange={wallImageSource => apply({ wallImageSource })}/>
         <Typography variant="caption" color="text.secondary" sx={{ mt: -0.55, lineHeight: 1.3 }}>横版推荐使用背景图，竖版推荐使用缩略图</Typography>
         <ChoiceRow label="详情页图片来源" value={display.detailImageSource} options={imageOptions} onChange={detailImageSource => apply({ detailImageSource })}/>
+        <Divider/>
+        <Stack spacing={0.7}>
+          <Box sx={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 1 }}>
+            <Typography variant="caption" sx={{ fontWeight: 800, color: 'text.primary' }}>卡片信息</Typography>
+            <Typography variant="caption" color="text.secondary">即时生效</Typography>
+          </Box>
+          <Box
+            role="switch"
+            aria-checked={display.showCardBadges !== false}
+            tabIndex={0}
+            onClick={() => apply({ showCardBadges: display.showCardBadges === false })}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault()
+                apply({ showCardBadges: display.showCardBadges === false })
+              }
+            }}
+            sx={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 1,
+              px: 1,
+              py: 0.75,
+              borderRadius: 1.5,
+              border: '1px solid',
+              borderColor: 'divider',
+              bgcolor: (t) => alpha(t.palette.primary.main, 0.035),
+              cursor: 'pointer',
+              userSelect: 'none',
+              '&:hover': { borderColor: 'primary.main' },
+            }}
+          >
+            <Stack spacing={0.2} sx={{ minWidth: 0 }}>
+              <Typography sx={{ fontSize: '0.78rem', fontWeight: 800, color: 'text.primary', lineHeight: 1.25 }}>显示标签</Typography>
+              <Typography variant="caption" color="text.secondary" sx={{ fontSize: '0.68rem', lineHeight: 1.3 }}>
+                封面底部规格角标（无码/破解、中字、清晰度；合集/新加入/多文件/缺失始终保留）
+              </Typography>
+            </Stack>
+            <Switch
+              size="small"
+              checked={display.showCardBadges !== false}
+              onClick={(event) => event.stopPropagation()}
+              onChange={(_, checked) => apply({ showCardBadges: checked })}
+              slotProps={{ input: { 'aria-label': '显示标签' } }}
+              sx={{ flexShrink: 0 }}
+            />
+          </Box>
+          <Box
+            role="switch"
+            aria-checked={display.showCardActors !== false}
+            tabIndex={0}
+            onClick={() => apply({ showCardActors: display.showCardActors === false })}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault()
+                apply({ showCardActors: display.showCardActors === false })
+              }
+            }}
+            sx={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 1,
+              px: 1,
+              py: 0.75,
+              borderRadius: 1.5,
+              border: '1px solid',
+              borderColor: 'divider',
+              bgcolor: (t) => alpha(t.palette.primary.main, 0.035),
+              cursor: 'pointer',
+              userSelect: 'none',
+              '&:hover': { borderColor: 'primary.main' },
+            }}
+          >
+            <Stack spacing={0.2} sx={{ minWidth: 0 }}>
+              <Typography sx={{ fontSize: '0.78rem', fontWeight: 800, color: 'text.primary', lineHeight: 1.25 }}>显示演员</Typography>
+              <Typography variant="caption" color="text.secondary" sx={{ fontSize: '0.68rem', lineHeight: 1.3 }}>
+                与日期/标题同排展示，不增加卡片高度
+              </Typography>
+            </Stack>
+            <Switch
+              size="small"
+              checked={display.showCardActors !== false}
+              onClick={(event) => event.stopPropagation()}
+              onChange={(_, checked) => apply({ showCardActors: checked })}
+              slotProps={{ input: { 'aria-label': '显示演员' } }}
+              sx={{ flexShrink: 0 }}
+            />
+          </Box>
+        </Stack>
         <Divider/>
         <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.45 }}>已自动保存 · 各页面实时同步</Typography>
         <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.45 }}>此显示设置将同时影响影片墙、演员页、标签页、女优作品、最近播放与收藏页面。</Typography>

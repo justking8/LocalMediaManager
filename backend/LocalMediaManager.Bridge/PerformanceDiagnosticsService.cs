@@ -478,7 +478,7 @@ public sealed class PerformanceDiagnosticsService : IDisposable
         if (!File.Exists(databasePath)) return result;
         try
         {
-            using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = SqliteOpenMode.ReadOnly, Cache = SqliteCacheMode.Private }.ToString());
+            using var connection = SqliteQueryHelpers.CreateConnection(databasePath, SqliteOpenMode.ReadOnly);
             connection.Open();
             using SqliteCommand command = connection.CreateCommand();
             command.CommandText = """

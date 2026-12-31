@@ -132,7 +132,7 @@ public sealed class AmaneProvider(
             if (mapped is not null) {
                 if (!cacheBypassAttempted && mapped.CacheHit && !settings.ForceRefresh
                     && settings.AllowIncompleteCacheBypass
-                    && MetadataCompletenessPolicy.HasCompletableGap(mapped, settings.CurrentMoviePath)) {
+                    && MetadataCompletenessPolicy.HasCompletableGap(mapped, settings.CurrentMoviePath, treatSkippedAmateurActorsAsSatisfied: true)) {
                     cacheBypassAttempted = true;
                     await LogAsync(settings, "Amane 缓存结果缺少可补全字段，按用户重试/补全请求强制穿透缓存一次。", cancellationToken);
                     try {
@@ -316,9 +316,11 @@ public sealed class AmaneProvider(
         string returnedCode = AmaneApiClient.NormalizeNumber(number.GetString() ?? queryNumber);
         string raw = metadata.GetRawText();
         HashSet<string> maleActors = ReadMaleActorNames(completed.Detail, metadata);
-        List<string> actors = Strings(metadata, "actors")
+        List<string> rawActors = Strings(metadata, "actors")
             .Where(actor => !maleActors.Contains(actor.Trim()))
             .ToList();
+        IReadOnlyList<string> actors = CompositeMetadataProvider.MergeActorNamesWithSkipped(
+            rawActors, [], null, out IReadOnlyList<string> skippedAmateurActors);
         List<string> genres = Strings(metadata, "genres", "tags");
         var images = new List<MetadataImage>();
         var fallbackImages = new List<MetadataImage>();
@@ -370,6 +372,7 @@ public sealed class AmaneProvider(
         if (settings.ResponseCapture is not null) await settings.ResponseCapture(Name, "json", raw, cancellationToken);
         return ProviderMetadataEvidence.Attach(mapped, Name, raw, 0.9) with {
             CacheHit = outcomeSummary.Contains("cache_hit", StringComparison.OrdinalIgnoreCase),
+            SkippedAmateurActors = skippedAmateurActors.Count > 0 ? skippedAmateurActors : null,
         };
     }
 
@@ -564,8 +567,8 @@ public sealed class AmaneProvider(
             string site = Text(row, "site") ?? "unknown";
             string outcome = Text(row, "outcome") ?? "unknown";
             string reason = Text(row, "reason") ?? "none";
-            string status = row.TryGetProperty("http_status", out JsonElement code) && code.ValueKind == JsonValueKind.Number
-                ? $"/HTTP{code.GetInt32()}" : "";
+            string status = row.TryGetProperty("http_status", out JsonElement code) && code.ValueKind == JsonValueKind.Number && code.TryGetInt32(out int statusCode)
+                ? $"/HTTP{statusCode}" : "";
             return $"{site}:{outcome}/{reason}{status}";
         }).Take(12).ToArray();
         return rows.Length == 0 ? "无来源记录" : string.Join(",", rows);

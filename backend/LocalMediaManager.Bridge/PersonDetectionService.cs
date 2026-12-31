@@ -60,6 +60,30 @@ public sealed class OnnxPersonDetectionService : IPersonDetectionService, IDispo
         if (!File.Exists(modelPath)) return Unavailable($"人物检测模型不存在：{modelPath}");
         if (sessionState.IsValueCreated && sessionState.Value.Session is null)
             return Unavailable(sessionState.Value.UnavailableReason ?? "人物检测不可用。");
+        // Separate one-time ONNX model cold-load from per-frame inference timeout so
+        // heavy CPU contention during startup does not spuriously fail the first frame,
+        // while keeping sub-second timeout tests deterministic.
+        if (!sessionState.IsValueCreated && timeout >= TimeSpan.FromSeconds(1))
+        {
+            TimeSpan initBudget = TimeSpan.FromSeconds(Math.Max(timeout.TotalSeconds, 45));
+            try
+            {
+                (InferenceSession? session, string? reason) = await Task
+                    .Run(() => sessionState.Value, cancellationToken)
+                    .WaitAsync(initBudget, cancellationToken);
+                if (session is null)
+                    return Unavailable(reason ?? "人物检测不可用。");
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (TimeoutException)
+            {
+                return Unavailable("人物检测模型初始化超时，已降级为基础画质过滤。");
+            }
+            catch (Exception error)
+            {
+                return Unavailable($"人物检测模型初始化失败：{error.Message}");
+            }
+        }
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(timeout);
         CancellationToken effectiveToken = timeoutCts.Token;

@@ -49,6 +49,8 @@ export function AccessLockSettingsSection() {
   const [idleLockBusy, setIdleLockBusy] = useState(false)
   const [camouflageBusy, setCamouflageBusy] = useState(false)
   const [camouflageGuideOpen, setCamouflageGuideOpen] = useState(false)
+  const [lockAllConfirmOpen, setLockAllConfirmOpen] = useState(false)
+  const [lockAllBusy, setLockAllBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [directWeb, setDirectWeb] = useState<DirectWebAccessStatus>()
@@ -61,14 +63,17 @@ export function AccessLockSettingsSection() {
   const refresh = async () => {
     setLoading(true)
     setLoadError('')
+    let nextStatus: AccessLockStatus | undefined
     try {
-      setStatus(await accessLock.status())
+      nextStatus = await accessLock.status()
+      setStatus(nextStatus)
     } catch (reason) {
       setStatus(undefined)
       setLoadError(reason instanceof Error ? reason.message : '无法读取访问密码锁状态。')
     } finally {
       setLoading(false)
     }
+    if (nextStatus?.enabled && nextStatus.locked) return
     bridge.directWebAccessStatus()
       .then((res) => { setDirectWeb(res); setDirectWebError('') })
       .catch(() => { /* optional fnOS-only capability */ })
@@ -243,6 +248,22 @@ export function AccessLockSettingsSection() {
     void applyCamouflage(false)
   }
 
+  const lockAllDevices = async () => {
+    if (lockAllBusy) return
+    setLockAllBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      await accessLock.lockAll()
+      setLockAllConfirmOpen(false)
+      window.dispatchEvent(new Event(ACCESS_LOCK_CHANGED_EVENT))
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '锁定全部设备失败。')
+    } finally {
+      setLockAllBusy(false)
+    }
+  }
+
   return <Stack spacing={2}>
   <Paper variant="outlined" sx={{ p: { xs: 1.75, sm: 2.25 }, borderRadius: 2.5 }}>
     <Stack spacing={1.5}>
@@ -259,6 +280,7 @@ export function AccessLockSettingsSection() {
         <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap', flexShrink: 0 }}>
           {loading ? <CircularProgress size={20}/> : status?.enabled ? <>
             <Button variant="outlined" disabled={Boolean(loadError)} onClick={openEditDialog}>修改密码或密保</Button>
+            <Button variant="outlined" color="warning" disabled={Boolean(loadError) || lockAllBusy} onClick={() => { setError(''); setLockAllConfirmOpen(true) }}>锁定全部设备</Button>
             <Button color="error" variant="text" disabled={Boolean(loadError)} onClick={openDisableDialog}>关闭密码锁</Button>
           </> : (
             <Button variant="contained" disabled={Boolean(loadError)} onClick={openEnableDialog}>开启密码锁</Button>
@@ -358,6 +380,25 @@ export function AccessLockSettingsSection() {
       <Typography variant="caption" color="text.secondary">
         错密尝试会在下次解锁时提醒；忘记密码可删数据目录 access-lock.json 或设 LMM_RESET_ACCESS_LOCK=1 重置。
       </Typography>
+
+      {/* 0. 锁定并注销全部已记住设备确认弹窗 */}
+      <Dialog open={lockAllConfirmOpen} onClose={() => { if (!lockAllBusy) setLockAllConfirmOpen(false) }} fullWidth maxWidth="xs">
+        <DialogTitle>锁定全部已记住设备</DialogTitle>
+        <DialogContent>
+          <Stack spacing={1.25} sx={{ pt: 0.5 }}>
+            <Typography variant="body2" color="text.secondary" sx={{ lineHeight: 1.65 }}>
+              将立即注销所有手机、平板、电脑浏览器及桌面端的已解锁会话（含勾选「记住 30 天」的设备），当前页面也会立即锁定，所有设备需重新输入访问密码。
+            </Typography>
+            {error && <Alert severity="error">{error}</Alert>}
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setLockAllConfirmOpen(false)} disabled={lockAllBusy}>取消</Button>
+          <Button variant="contained" color="warning" onClick={() => void lockAllDevices()} disabled={lockAllBusy}>
+            {lockAllBusy ? '锁定中…' : '立即锁定全部设备'}
+          </Button>
+        </DialogActions>
+      </Dialog>
 
       {/* 0. 隐私伪装模式：首次开启防忘引导确认弹窗 */}
       <Dialog open={camouflageGuideOpen} onClose={() => { if (!camouflageBusy) setCamouflageGuideOpen(false) }} fullWidth maxWidth="xs">

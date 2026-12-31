@@ -13,11 +13,24 @@
         <img src="../icons/icon32.png" alt="LMM" class="logo" />
         <div>
           <h1>LMM浏览器插件</h1>
-          <div class="sub" id="versionLine">v3.7.4</div>
+          <div class="version-row">
+            <span class="sub" id="versionLine">v3.7.4</span>
+            <button type="button" class="update-pill" id="updatePill" hidden>有新版本</button>
+          </div>
         </div>
       </div>
       <span class="status-dot is-idle" id="statusBadge">检测中…</span>
     </header>
+
+    <section class="update-banner" id="updateBanner" hidden>
+      <div class="update-banner-head">
+        <span class="update-banner-title" id="updateBannerTitle">发现新版本插件</span>
+        <button type="button" class="btn-update" id="openReleaseBtn">前往下载新版</button>
+      </div>
+      <div class="update-banner-desc" id="updateBannerDesc">
+        下载新版插件压缩包后，打开浏览器扩展管理页（开启开发者模式）直接拖入即可原地覆盖升级，配置不会丢失。
+      </div>
+    </section>
 
     <section class="card" id="summaryCard">
       <div class="summary-row">

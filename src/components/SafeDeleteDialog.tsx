@@ -268,30 +268,6 @@ export function SafeDeleteDialog({ command, onClose, onLaunched }: {
         {downgraded && !isReadOnlyStep && preview?.items.some(item => item.files.some(file => file.status === 'Downgraded')) && <Stack spacing={0.5}>
           {preview.items.flatMap(item => item.files.filter(file => file.status === 'Downgraded').map(file => <Typography key={`${item.movieId}:${file.path}`} variant="caption" color="text.secondary">• {formatVisiblePath(file.path)}（仅数据库记录，已跳过磁盘操作）</Typography>))}
         </Stack>}
-        {!isReadOnlyStep && !isSingleMediaFile && (preview?.recordableHistoryCount ?? 0) > 0 && (
-          <FormControlLabel
-            sx={{ m: 0, alignItems: 'flex-start' }}
-            control={
-              <Checkbox
-                size="small"
-                checked={recordDeletedHistory}
-                onChange={(_, checked) => setRecordDeletedHistory(checked)}
-                disabled={busy}
-                sx={{ p: 0.35, mr: 0.75, mt: 0.1 }}
-              />
-            }
-            label={
-              <Box>
-                <Typography variant="body2" sx={{ fontWeight: 700 }}>
-                  记入「已删番号簿」防重复下载（{preview?.recordableHistoryCount} 部标准库影片）
-                </Typography>
-                <Typography variant="caption" color="text.secondary">
-                  仅在独立轻量表保留番号与删前评分，不留磁盘 .nfo 或空目录；搜番号时自动提醒，且兼容后续浏览器插件。
-                </Typography>
-              </Box>
-            }
-          />
-        )}
         {!downgraded && isBatchCloudDelete && (
           <Alert severity="error">
             <Typography variant="body2" sx={{ fontWeight: 800 }}>

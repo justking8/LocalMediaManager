@@ -73,6 +73,9 @@ public static class SmartOrganizationReader
     public static void Invalidate(string databasePath) =>
         Cache.TryRemove(Path.GetFullPath(databasePath), out _);
 
+    public static void InvalidateAll() =>
+        Cache.Clear();
+
     private static async Task<SmartOrganizationReportDto> AwaitReportAsync(Task<SmartOrganizationReportDto> task,
         string? category, int limit, CancellationToken cancellationToken)
     {
@@ -118,9 +121,14 @@ public static class SmartOrganizationReader
         bool hasNfo;
         bool hasDirectors;
         bool hasFolderColumn;
+        bool hasIsPublicSpace;
+        bool hasIsTmdbMovie;
 
         await using (var connection = await OpenAsync(databasePath)) {
-            await AddMissingMediaAsync(connection, groups, movieIndex);
+            hasIsPublicSpace = await ColumnExistsAsync(connection, "Libraries", "IsPublicSpace");
+            hasIsTmdbMovie = await ColumnExistsAsync(connection, "Libraries", "IsTmdbMovie");
+            string notPublicOrCinema = MetadataHealthDefinition.NotPublicOrCinemaMovie("m", hasIsPublicSpace, hasIsTmdbMovie);
+            await AddMissingMediaAsync(connection, groups, movieIndex, notPublicOrCinema);
             hasNfo = await TableExistsAsync(connection, "NfoDocuments");
             hasDirectors = await TableExistsAsync(connection, "Directors") && await TableExistsAsync(connection, "MovieDirectors");
             hasFolderColumn = await ColumnExistsAsync(connection, "Libraries", "IsFolder");
@@ -133,9 +141,9 @@ public static class SmartOrganizationReader
             ignoredMovieIds = new HashSet<long>(manualIgnoredMovieIds);
             ignoredMovieIds.UnionWith(autoSuppressedMovieIds);
             webEnrichAttempts = await ReadLatestWebEnrichAttemptsAsync(connection);
-            movieRows = await ReadMoviesForAnalysisAsync(connection, hasNfo, hasDirectors, hasFolderColumn);
-            imageRows = await ReadActiveMovieImagesAsync(connection);
-            nfoRows = await ReadStandardMovieNfosAsync(connection, hasNfo, hasFolderColumn);
+            movieRows = await ReadMoviesForAnalysisAsync(connection, hasNfo, hasDirectors, hasFolderColumn, notPublicOrCinema);
+            imageRows = await ReadActiveMovieImagesAsync(connection, notPublicOrCinema);
+            nfoRows = await ReadStandardMovieNfosAsync(connection, hasNfo, hasFolderColumn, notPublicOrCinema);
             await AddTasksAsync(connection, groups, movieIndex);
         }
 
@@ -204,6 +212,7 @@ public static class SmartOrganizationReader
             if (isStandard) {
                 bool nfoOk = hasNfoPhysical.Contains(id);
                 var missing = new List<string>(enabledFields.Count);
+                bool missingAnyCore = false;
                 foreach (string key in enabledFields) {
                     // Metadata issues strictly cover non-image, non-subtitle metadata; image & subtitle deficits have dedicated categories.
                     if (MetadataHealthRules.IsImageField(key) || MetadataHealthRules.IsSubtitleField(key)) continue;
@@ -211,7 +220,10 @@ public static class SmartOrganizationReader
                         "nfo" => nfoOk,
                         _ => dbFlags.GetValueOrDefault(key, true),
                     };
-                    if (!ok) missing.Add(MetadataHealthRules.LabelFor(key));
+                    if (!ok) {
+                        missing.Add(MetadataHealthRules.LabelFor(key));
+                        if (MetadataHealthRules.IsCoreField(key)) missingAnyCore = true;
+                    }
                 }
                 if (ignored) {
                     bool isManualIgnore = manualIgnoredMovieIds.Contains(id);
@@ -228,7 +240,12 @@ public static class SmartOrganizationReader
                 } else if (missing.Count > 0) {
                     string detail = $"番号：{displayCode}；缺少：{string.Join("、", missing)}。"
                         + (hasSource ? "已有同步或 NFO 记录。" : "尚无成功的同步或 NFO 导入记录。");
-                    Add(groups, movieIndex, new("metadata", "warning", hasSource ? "缺少核心资料" : "未同步", detail, id, null,
+                    string issueTitle = !hasSource
+                        ? "未同步"
+                        : missingAnyCore
+                            ? "缺少核心资料"
+                            : "缺少可选信息";
+                    Add(groups, movieIndex, new("metadata", "warning", issueTitle, detail, id, null,
                         movieCodeValue, movieTitleValue, missing.ToArray(), hasSource,
                         webEnrichAttempt.Status, webEnrichAttempt.AttemptedAt));
                 }
@@ -438,7 +455,7 @@ public static class SmartOrganizationReader
     }
 
     private static async Task<List<(long Id, string Code, string Title, bool HasSource, Dictionary<string, bool> DbFlags, bool IsStandard, bool IsLocalOrFolder)>> ReadMoviesForAnalysisAsync(
-        SqliteConnection connection, bool hasNfo, bool hasDirectors, bool hasFolderColumn)
+        SqliteConnection connection, bool hasNfo, bool hasDirectors, bool hasFolderColumn, string notPublicOrCinema = "1=1")
     {
         string active = MetadataHealthDefinition.ActiveMovie("m");
         string standard = MetadataHealthDefinition.StandardMovie("m", hasFolderColumn);
@@ -455,7 +472,6 @@ public static class SmartOrganizationReader
             ("series", MetadataHealthDefinition.Series("m")),
             ("description", MetadataHealthDefinition.Description("m")),
             ("duration", MetadataHealthDefinition.Duration("m")),
-            ("userTags", MetadataHealthDefinition.UserTags("m")),
         ];
         var rows = new List<(long, string, string, bool, Dictionary<string, bool>, bool, bool)>();
         await using var command = connection.CreateCommand();
@@ -466,7 +482,7 @@ public static class SmartOrganizationReader
                    CASE WHEN {localOrFolder} THEN 1 ELSE 0 END,
                    {string.Join(",", predicates.Select(p => $"CASE WHEN {p.Sql} THEN 1 ELSE 0 END"))}
               FROM Movies m
-             WHERE {active}
+             WHERE {active} AND {notPublicOrCinema}
              ORDER BY m.Id
             """;
         await using var reader = await command.ExecuteReaderAsync();
@@ -478,7 +494,7 @@ public static class SmartOrganizationReader
         return rows;
     }
 
-    private static async Task<List<(long MovieId, string ImageType, string FilePath, string SourceProvider)>> ReadActiveMovieImagesAsync(SqliteConnection connection)
+    private static async Task<List<(long MovieId, string ImageType, string FilePath, string SourceProvider)>> ReadActiveMovieImagesAsync(SqliteConnection connection, string notPublicOrCinema = "1=1")
     {
         var rows = new List<(long, string, string, string)>();
         await using var command = connection.CreateCommand();
@@ -486,6 +502,7 @@ public static class SmartOrganizationReader
             SELECT i.MovieId, i.ImageType, i.FilePath, COALESCE(i.SourceProvider,'')
               FROM Images i JOIN Movies m ON m.Id=i.MovieId
              WHERE {MetadataHealthDefinition.ActiveMovie("m")}
+               AND {notPublicOrCinema}
                AND trim(COALESCE(i.FilePath,''))<>''
                AND i.ImageType IN ('Poster','Fanart','BigPic','Thumbnail','Preview','ExtraPic','Screenshot','GeneratedCard')
             """;
@@ -494,18 +511,18 @@ public static class SmartOrganizationReader
         return rows;
     }
 
-    private static async Task<List<(long MovieId, string NfoPath)>> ReadStandardMovieNfosAsync(SqliteConnection connection, bool hasNfo, bool hasFolderColumn)
+    private static async Task<List<(long MovieId, string NfoPath)>> ReadStandardMovieNfosAsync(SqliteConnection connection, bool hasNfo, bool hasFolderColumn, string notPublicOrCinema = "1=1")
     {
         var rows = new List<(long, string)>();
         string standard = MetadataHealthDefinition.StandardMovie("m", hasFolderColumn);
         await using (var command = connection.CreateCommand()) {
-            command.CommandText = $"SELECT m.Id, m.NfoPath FROM Movies m WHERE {standard} AND trim(COALESCE(m.NfoPath,''))<>''";
+            command.CommandText = $"SELECT m.Id, m.NfoPath FROM Movies m WHERE {standard} AND {notPublicOrCinema} AND trim(COALESCE(m.NfoPath,''))<>''";
             await using var reader = await command.ExecuteReaderAsync();
             while (await reader.ReadAsync()) rows.Add((reader.GetInt64(0), reader.GetString(1)));
         }
         if (hasNfo) {
             await using var command = connection.CreateCommand();
-            command.CommandText = $"SELECT d.MovieId, d.FilePath FROM NfoDocuments d JOIN Movies m ON m.Id=d.MovieId WHERE {standard} AND trim(COALESCE(d.FilePath,''))<>''";
+            command.CommandText = $"SELECT d.MovieId, d.FilePath FROM NfoDocuments d JOIN Movies m ON m.Id=d.MovieId WHERE {standard} AND {notPublicOrCinema} AND trim(COALESCE(d.FilePath,''))<>''";
             await using var reader = await command.ExecuteReaderAsync();
             while (await reader.ReadAsync()) rows.Add((reader.GetInt64(0), reader.GetString(1)));
         }
@@ -550,16 +567,17 @@ public static class SmartOrganizationReader
         }
         return new(report.Groups.Count, multiFileGroups, 0);
     }
-    private static async Task AddMissingMediaAsync(SqliteConnection connection, IDictionary<string, List<SmartOrganizationIssueDto>> groups, Dictionary<(string Category, long MovieId), int> movieIndex)
+    private static async Task AddMissingMediaAsync(SqliteConnection connection, IDictionary<string, List<SmartOrganizationIssueDto>> groups, Dictionary<(string Category, long MovieId), int> movieIndex, string notPublicOrCinema = "1=1")
     {
         await using var command = connection.CreateCommand();
-        command.CommandText = """
+        command.CommandText = $"""
             SELECT m.Id,
                    COALESCE(NULLIF(trim(m.Code), ''), ''),
                    COALESCE(NULLIF(trim(m.Title), ''), ''),
                    COALESCE((SELECT pf.FileName FROM MediaFiles pf WHERE pf.MovieId=m.Id AND pf.MediaType='Video' ORDER BY pf.IsPrimary DESC, pf.Id LIMIT 1), '')
               FROM Movies m
-             WHERE NOT EXISTS(SELECT 1 FROM MediaFiles pf WHERE pf.MovieId=m.Id AND pf.IsPrimary=1 AND pf.MediaType='Video' AND COALESCE(pf.ExistsState,'')<>'Missing')
+             WHERE {notPublicOrCinema}
+               AND NOT EXISTS(SELECT 1 FROM MediaFiles pf WHERE pf.MovieId=m.Id AND pf.IsPrimary=1 AND pf.MediaType='Video' AND COALESCE(pf.ExistsState,'')<>'Missing')
             """;
         await using var reader = await command.ExecuteReaderAsync();
         while (await reader.ReadAsync()) {
@@ -590,11 +608,14 @@ public static class SmartOrganizationReader
         HashSet<long> ignoredMovieIds;
         await using (var db = await OpenAsync(path)) {
             bool hasFolderColumn = await ColumnExistsAsync(db, "Libraries", "IsFolder");
+            bool hasIsPublicSpace = await ColumnExistsAsync(db, "Libraries", "IsPublicSpace");
+            bool hasIsTmdbMovie = await ColumnExistsAsync(db, "Libraries", "IsTmdbMovie");
+            string notPublicOrCinema = MetadataHealthDefinition.NotPublicOrCinemaMovie("m", hasIsPublicSpace, hasIsTmdbMovie);
             string localOrFolder = MetadataHealthDefinition.LocalOrFolderOnlyMovie("m", hasFolderColumn);
             enabledFields = await MetadataHealthRules.ReadEnabledFieldsAsync(db);
             ignoredMovieIds = await MetadataHealthRules.ReadIgnoredMovieIdsAsync(db);
             await using (var read = db.CreateCommand()) {
-                read.CommandText = $"SELECT m.Id, CASE WHEN {localOrFolder} THEN 1 ELSE 0 END FROM Movies m WHERE {MetadataHealthDefinition.ActiveMovie("m")} ORDER BY m.Id";
+                read.CommandText = $"SELECT m.Id, CASE WHEN {localOrFolder} THEN 1 ELSE 0 END FROM Movies m WHERE {MetadataHealthDefinition.ActiveMovie("m")} AND {notPublicOrCinema} ORDER BY m.Id";
                 await using var rows = await read.ExecuteReaderAsync(token);
                 while (await rows.ReadAsync(token)) {
                     long id = rows.GetInt64(0);
@@ -603,7 +624,7 @@ public static class SmartOrganizationReader
                     else standardIds.Add(id);
                 }
             }
-            imageRows = await ReadActiveMovieImagesAsync(db);
+            imageRows = await ReadActiveMovieImagesAsync(db, notPublicOrCinema);
         }
         var uniquePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach ((_, _, string filePath, _) in imageRows) if (!string.IsNullOrWhiteSpace(filePath)) uniquePaths.Add(filePath);

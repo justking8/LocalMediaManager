@@ -147,7 +147,6 @@ public sealed partial class ImageWorkflowService(string databasePath, string ima
                     TryDelete(oldPath);
             }
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
             await InvalidateMovieCacheAsync(connection, movieId, cancellationToken);
             string actionLabel = multiAssetType ? "已上传并锁定" : "已替换并锁定";
             return new(true, $"{Label(normalized)} {actionLabel}，缓存已刷新。");
@@ -491,7 +490,6 @@ public sealed partial class ImageWorkflowService(string databasePath, string ima
                 throw;
             }
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
             await InvalidateMovieCacheAsync(connection, movieId, cancellationToken);
             return new(true, "卡图已裁切并保存到 WallCrops，缓存已刷新。");
         } catch {
@@ -562,7 +560,6 @@ public sealed partial class ImageWorkflowService(string databasePath, string ima
                 await stillTx.CommitAsync(cancellationToken);
                 stillCommitted = true;
                 LibraryCacheVersion.BumpMetadata(databasePath);
-                SmartOrganizationReader.Invalidate(databasePath);
                 await InvalidateMovieCacheAsync(connection, movieId, cancellationToken);
                 return new(true, false, "已将所选截图加入剧照，原截图保持不变。");
             } catch {
@@ -627,7 +624,6 @@ public sealed partial class ImageWorkflowService(string databasePath, string ima
                 if (await IsInsideControlledImageRootAsync(oldPath, cancellationToken, movieId)) TryDelete(oldPath);
             }
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
             await InvalidateMovieCacheAsync(connection, movieId, cancellationToken);
             return new(true, false, $"已将所选{sourceKindLabel}设为{targetLabel}，原{sourceKindLabel}保持不变。");
         } catch {
@@ -704,7 +700,6 @@ public sealed partial class ImageWorkflowService(string databasePath, string ima
             throw;
         }
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         if (row.MovieId.HasValue) await InvalidateMovieCacheAsync(connection, row.MovieId.Value, cancellationToken);
         return new(true, $"{Label(row.Type)} 已删除，缓存已刷新。");
     }
@@ -738,7 +733,6 @@ public sealed partial class ImageWorkflowService(string databasePath, string ima
         await RegisterImageAsync(connection, movieId, normalized, path, validation, "Generated", true,
             normalized is "Poster" or "Preview" or "GeneratedCard", "FFmpeg", cancellationToken, captureSeconds: captureSeconds);
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         await InvalidateMovieCacheAsync(connection, movieId, cancellationToken);
     }
 
@@ -764,7 +758,6 @@ public sealed partial class ImageWorkflowService(string databasePath, string ima
         }
         await transaction.CommitAsync(cancellationToken);
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         await InvalidateMovieCacheAsync(connection, movieId, cancellationToken);
     }
 
@@ -843,7 +836,6 @@ public sealed partial class ImageWorkflowService(string databasePath, string ima
             }
         }
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         await InvalidateMovieCacheAsync(connection, movieId, cancellationToken);
     }
 
@@ -1019,7 +1011,6 @@ public sealed partial class ImageWorkflowService(string databasePath, string ima
         if (removedScreenshots > 0)
         {
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
         }
         return new(checkedMovies, repairedMovies, removedScreenshots);
     }
@@ -1256,7 +1247,7 @@ public sealed partial class ImageWorkflowService(string databasePath, string ima
 
     private async Task<SqliteConnection> OpenAsync(SqliteOpenMode mode, CancellationToken token)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = mode, Cache = SqliteCacheMode.Private }.ToString());
+        var connection = SqliteQueryHelpers.CreateConnection(databasePath, mode);
         await connection.OpenAsync(token);
         await SqlitePriority.ConfigureConnectionAsync(connection, mode, token);
         return connection;
@@ -1353,15 +1344,15 @@ public sealed class ImageGenerationTaskService(
         if (string.IsNullOrWhiteSpace(ffprobe) || !File.Exists(ffprobe))
             return new(0, []);
 
-        var pending = new List<(long Id, string Path)>();
+        var pending = new List<(long Id, string Path, long ExistingDuration)>();
         await using (SqliteConnection read = await OpenAsync(SqliteOpenMode.ReadOnly, token)) {
             await using SqliteCommand cmd = read.CreateCommand();
             cmd.CommandText = """
-                SELECT f.Id, f.FilePath FROM MediaFiles f LEFT JOIN Libraries l ON l.Id=f.LibraryId
+                SELECT f.Id, f.FilePath, COALESCE(f.DurationSeconds,0) FROM MediaFiles f LEFT JOIN Libraries l ON l.Id=f.LibraryId
                  WHERE f.MovieId=$movie AND f.MediaType='Video'
                    AND COALESCE(f.ExistsState,'')<>'Missing'
                    AND COALESCE(l.StorageType,'local')='local'
-                   AND COALESCE(f.DurationSeconds,0)<=0
+                   AND (COALESCE(f.DurationSeconds,0)<=0 OR COALESCE(f.ResolutionWidth,0)<=0 OR COALESCE(f.ResolutionHeight,0)<=0)
                  ORDER BY f.IsPrimary DESC, f.Id LIMIT 12
                 """;
             cmd.Parameters.AddWithValueSafe("$movie", movieId);
@@ -1369,30 +1360,45 @@ public sealed class ImageGenerationTaskService(
             while (await reader.ReadAsync(token)) {
                 string path = reader.IsDBNull(1) ? "" : reader.GetString(1);
                 if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
-                    pending.Add((reader.GetInt64(0), path));
+                    pending.Add((reader.GetInt64(0), path, reader.GetInt64(2)));
             }
         }
         if (pending.Count == 0) return new(0, []);
 
         var probed = new List<MovieMediaFileDurationDto>(pending.Count);
-        foreach ((long fileId, string path) in pending) {
+        var probedDetails = new List<(long FileId, long DurationSeconds, int Width, int Height)>(pending.Count);
+        foreach ((long fileId, string path, long existingDuration) in pending) {
             token.ThrowIfCancellationRequested();
-            TimeSpan? duration = await ProbeDurationAsync(ffprobe, path, token);
-            if (duration is { TotalSeconds: > 0 }) {
-                probed.Add(new(fileId, Math.Max(1L, (long)Math.Round(duration.Value.TotalSeconds))));
+            ProbeDurationResult probe = await ProbeDurationDetailedAsync(
+                ffprobe,
+                new ServerSideFfmpegInput(path, new Dictionary<string, string>(), null, IsRemoteCloud: false, MediaFileId: fileId, OriginalFilePath: path),
+                token);
+            long dur = probe.Duration is { TotalSeconds: > 0 } ? Math.Max(1L, (long)Math.Round(probe.Duration.Value.TotalSeconds)) : existingDuration;
+            if (dur > 0 || (probe.Width > 0 && probe.Height > 0)) {
+                probedDetails.Add((fileId, dur, probe.Width, probe.Height));
+                if (dur > 0) probed.Add(new(fileId, dur));
             }
         }
-        if (probed.Count > 0) {
+        if (probedDetails.Count > 0) {
             string at = Now();
             await using SqliteConnection write = await OpenAsync(SqliteOpenMode.ReadWrite, token);
             await using SqliteTransaction tx = (SqliteTransaction)await write.BeginTransactionAsync(token);
-            foreach (MovieMediaFileDurationDto item in probed) {
+            foreach ((long fileId, long dur, int w, int h) in probedDetails) {
                 await using SqliteCommand cmd = write.CreateCommand();
                 cmd.Transaction = tx;
-                cmd.CommandText = "UPDATE MediaFiles SET DurationSeconds=$dur, UpdatedAt=$at WHERE Id=$id AND MovieId=$movie AND COALESCE(DurationSeconds,0)<=0";
-                cmd.Parameters.AddWithValueSafe("$dur", item.DurationSeconds);
+                cmd.CommandText = """
+                    UPDATE MediaFiles
+                       SET DurationSeconds = CASE WHEN COALESCE(DurationSeconds,0)<=0 AND $dur>0 THEN $dur ELSE DurationSeconds END,
+                           ResolutionWidth = CASE WHEN COALESCE(ResolutionWidth,0)<=0 AND $w>0 THEN $w ELSE ResolutionWidth END,
+                           ResolutionHeight = CASE WHEN COALESCE(ResolutionHeight,0)<=0 AND $h>0 THEN $h ELSE ResolutionHeight END,
+                           UpdatedAt = $at
+                     WHERE Id=$id AND MovieId=$movie
+                    """;
+                cmd.Parameters.AddWithValueSafe("$dur", dur);
+                cmd.Parameters.AddWithValueSafe("$w", w);
+                cmd.Parameters.AddWithValueSafe("$h", h);
                 cmd.Parameters.AddWithValueSafe("$at", at);
-                cmd.Parameters.AddWithValueSafe("$id", item.Id);
+                cmd.Parameters.AddWithValueSafe("$id", fileId);
                 cmd.Parameters.AddWithValueSafe("$movie", movieId);
                 await cmd.ExecuteNonQueryAsync(token);
             }
@@ -1410,6 +1416,7 @@ public sealed class ImageGenerationTaskService(
                 }
             }
             await tx.CommitAsync(token);
+            LibraryCacheVersion.BumpMetadata(databasePath);
         }
         return new(probed.Count, probed);
     }
@@ -1432,7 +1439,7 @@ public sealed class ImageGenerationTaskService(
             : null;
         string typeLabel = ImageWorkflowService.Label(normalized, animatedFormat);
         long active = await ScalarLongAsync(connection,
-            "SELECT COALESCE(MAX(Id),0) FROM Tasks WHERE TaskType=$type AND CurrentMovieId=$movie AND Status NOT IN ('Completed','Failed','Cancelled')",
+            $"SELECT COALESCE(MAX(Id),0) FROM Tasks WHERE TaskType=$type AND CurrentMovieId=$movie AND Status NOT IN {TaskLifecycleCatalog.BasicTerminalStatusesSql}",
             cancellationToken, ("$type", normalized), ("$movie", movieId));
         if (active > 0) return new(active, "Pending", normalized, $"{typeLabel} 生成任务已在队列中。");
 
@@ -1481,7 +1488,10 @@ public sealed class ImageGenerationTaskService(
 
         string ffmpeg = lookup.Path;
         string? ffprobe = LocateProbe(ffmpeg, ffmpegLocator.LocateProbe());
-        TimeSpan? duration = await ProbeDurationAsync(ffprobe, videoInput, token);
+        ProbeDurationResult clipProbe = await ProbeDurationDetailedAsync(ffprobe, videoInput, token);
+        if (clipProbe.Width > 0 && clipProbe.Height > 0)
+            await TryPersistProbedVideoMetaAsync(movieId, videoInput.MediaFileId, clipProbe.Duration, clipProbe.Width, clipProbe.Height);
+        TimeSpan? duration = clipProbe.Duration;
         if (duration is { TotalSeconds: > 0 } && start > Math.Max(0, duration.Value.TotalSeconds - 0.5)) {
             start = Math.Max(0, duration.Value.TotalSeconds - Math.Min(dur, duration.Value.TotalSeconds));
         }
@@ -1559,10 +1569,10 @@ public sealed class ImageGenerationTaskService(
         var existingByMovie = new Dictionary<long, long>(ids.Count);
         await using (SqliteCommand existing = connection.CreateCommand()) {
             existing.Transaction = transaction;
-            existing.CommandText = """
+            existing.CommandText = $"""
                 SELECT CurrentMovieId, MAX(Id) FROM Tasks
                  WHERE TaskType='Screenshot' AND CurrentMovieId IN (SELECT value FROM json_each($ids))
-                   AND Status NOT IN ('Completed','Failed','Cancelled')
+                   AND Status NOT IN {TaskLifecycleCatalog.BasicTerminalStatusesSql}
                  GROUP BY CurrentMovieId
                 """;
             existing.Parameters.AddWithValueSafe("$ids", JsonSerializer.Serialize(ids));
@@ -1632,8 +1642,7 @@ public sealed class ImageGenerationTaskService(
                 libraryName = libraryReader.IsDBNull(0) || string.IsNullOrWhiteSpace(libraryReader.GetString(0))
                     ? "媒体库" : libraryReader.GetString(0);
                 string storageType = libraryReader.IsDBNull(1) ? "local" : libraryReader.GetString(1);
-                if (!string.Equals(storageType, "remote_cloud", StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(storageType, "cloud_mount", StringComparison.OrdinalIgnoreCase))
+                if (!CloudLibraryPolicy.IsCloud(storageType))
                     throw new ArgumentException("该功能仅适用于远程网盘或网盘挂载媒体库。");
             }
 
@@ -1656,12 +1665,12 @@ public sealed class ImageGenerationTaskService(
             if (candidateMovies.Count > 0) {
                 string movieIdsJson = JsonSerializer.Serialize(candidateMovies);
                 await using (SqliteCommand activeCommand = read.CreateCommand()) {
-                    activeCommand.CommandText = """
+                    activeCommand.CommandText = $"""
                         SELECT CurrentMovieId, MAX(Id)
                           FROM Tasks
                          WHERE TaskType='Screenshot'
                            AND CurrentMovieId IN (SELECT value FROM json_each($ids))
-                           AND Status NOT IN ('Completed','Failed','Cancelled')
+                           AND Status NOT IN {TaskLifecycleCatalog.BasicTerminalStatusesSql}
                          GROUP BY CurrentMovieId
                         """;
                     activeCommand.Parameters.AddWithValueSafe("$ids", movieIdsJson);
@@ -1770,10 +1779,10 @@ public sealed class ImageGenerationTaskService(
         var existingByMovie = new Dictionary<long, long>(distinctIds.Length);
         await using (SqliteCommand existing = connection.CreateCommand()) {
             existing.Transaction = transaction;
-            existing.CommandText = """
+            existing.CommandText = $"""
                 SELECT CurrentMovieId, MAX(Id) FROM Tasks
                  WHERE TaskType='Screenshot' AND CurrentMovieId IN (SELECT value FROM json_each($ids))
-                   AND Status NOT IN ('Completed','Failed','Cancelled')
+                   AND Status NOT IN {TaskLifecycleCatalog.BasicTerminalStatusesSql}
                  GROUP BY CurrentMovieId
                 """;
             existing.Parameters.AddWithValueSafe("$ids", JsonSerializer.Serialize(distinctIds));
@@ -1971,12 +1980,12 @@ public sealed class ImageGenerationTaskService(
             var activeByMovie = new Dictionary<long, long>(targets.Length);
             await using (SqliteConnection read = await OpenAsync(SqliteOpenMode.ReadOnly, cancellationToken)) {
                 await using SqliteCommand activeCmd = read.CreateCommand();
-                activeCmd.CommandText = """
+                activeCmd.CommandText = $"""
                     SELECT CurrentMovieId, MAX(Id)
                       FROM Tasks
                      WHERE TaskType='Screenshot'
                        AND CurrentMovieId IN (SELECT value FROM json_each($ids))
-                       AND Status NOT IN ('Completed','Failed','Cancelled')
+                       AND Status NOT IN {TaskLifecycleCatalog.BasicTerminalStatusesSql}
                      GROUP BY CurrentMovieId
                     """;
                 activeCmd.Parameters.AddWithValueSafe("$ids", JsonSerializer.Serialize(targets));
@@ -2162,6 +2171,8 @@ public sealed class ImageGenerationTaskService(
             {
                 ServerSideFfmpegInput videoInput = await ResolveVideoInputAsync(input.MovieId, token);
                 ProbeDurationResult probe = await ProbeDurationDetailedAsync(ffprobe, videoInput, token);
+                if (probe.Width > 0 && probe.Height > 0)
+                    await TryPersistProbedVideoMetaAsync(input.MovieId, videoInput.MediaFileId, probe.Duration, probe.Width, probe.Height);
                 if (videoInput.IsRemoteCloud && probe.TimedOut) {
                     const string slowCloudMsg = "网盘读取过慢或影片头部索引过大（30 秒内未能读完影片头部，请检查网盘是否限速），已跳过本次截帧以避免长时间卡顿。";
                     RuntimeLogHub.WriteCloud("WARN", "CloudScreenshot", $"ffprobe 30s 超时跳过截帧 (movieId={input.MovieId})：{slowCloudMsg}");
@@ -2262,18 +2273,20 @@ public sealed class ImageGenerationTaskService(
             if (!string.IsNullOrWhiteSpace(rawPayload)) {
                 try {
                     using JsonDocument doc = JsonDocument.Parse(rawPayload);
-                    if (doc.RootElement.TryGetProperty("Force", out JsonElement forceEl)
-                        && forceEl.ValueKind is JsonValueKind.True or JsonValueKind.False) {
-                        force = forceEl.GetBoolean();
-                    }
-                    if (doc.RootElement.TryGetProperty("Automatic", out JsonElement automaticEl)
-                        && automaticEl.ValueKind is JsonValueKind.True or JsonValueKind.False) {
-                        automatic = automaticEl.GetBoolean();
-                    }
-                    if (doc.RootElement.TryGetProperty("CloudMode", out JsonElement cloudModeEl)
-                        && cloudModeEl.ValueKind == JsonValueKind.String) {
-                        cloudMode = string.Equals(cloudModeEl.GetString()?.Trim(), "cover", StringComparison.OrdinalIgnoreCase)
-                            ? "cover" : "normal";
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object) {
+                        if (doc.RootElement.TryGetProperty("Force", out JsonElement forceEl)
+                            && forceEl.ValueKind is JsonValueKind.True or JsonValueKind.False) {
+                            force = forceEl.GetBoolean();
+                        }
+                        if (doc.RootElement.TryGetProperty("Automatic", out JsonElement automaticEl)
+                            && automaticEl.ValueKind is JsonValueKind.True or JsonValueKind.False) {
+                            automatic = automaticEl.GetBoolean();
+                        }
+                        if (doc.RootElement.TryGetProperty("CloudMode", out JsonElement cloudModeEl)
+                            && cloudModeEl.ValueKind == JsonValueKind.String) {
+                            cloudMode = string.Equals(cloudModeEl.GetString()?.Trim(), "cover", StringComparison.OrdinalIgnoreCase)
+                                ? "cover" : "normal";
+                        }
                     }
                 } catch (JsonException) { }
             }
@@ -2821,7 +2834,48 @@ public sealed class ImageGenerationTaskService(
         return File.Exists(beside) ? beside : fallback;
     }
 
-    private readonly record struct ProbeDurationResult(TimeSpan? Duration, bool TimedOut);
+    private readonly record struct ProbeDurationResult(TimeSpan? Duration, bool TimedOut, int Width = 0, int Height = 0);
+
+    private async Task TryPersistProbedVideoMetaAsync(long movieId, long mediaFileId, TimeSpan? duration, int width, int height)
+    {
+        if (movieId <= 0 || (width <= 0 && height <= 0 && duration is not { TotalSeconds: > 0 })) return;
+        try {
+            long dur = duration is { TotalSeconds: > 0 } ? Math.Max(1L, (long)Math.Round(duration.Value.TotalSeconds)) : 0L;
+            int updated = 0;
+            await SqliteBusyRetry.ExecuteAsync(async ct => {
+                await using SqliteConnection conn = await SqlitePriority.OpenAsync(databasePath, SqliteOpenMode.ReadWrite, ct);
+                long fid = mediaFileId;
+                if (fid <= 0) {
+                    await using SqliteCommand find = conn.CreateCommand();
+                    find.CommandText = "SELECT Id FROM MediaFiles WHERE MovieId=$mid AND MediaType='Video' AND COALESCE(ExistsState,'')<>'Missing' ORDER BY IsPrimary DESC, Id ASC LIMIT 1";
+                    find.Parameters.AddWithValueSafe("$mid", movieId);
+                    fid = Convert.ToInt64(await find.ExecuteScalarAsync(ct) ?? 0L);
+                }
+                if (fid <= 0) return;
+                string at = Now();
+                await using SqliteCommand cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    UPDATE MediaFiles
+                       SET ResolutionWidth = CASE WHEN COALESCE(ResolutionWidth,0)<=0 AND $w>0 THEN $w ELSE ResolutionWidth END,
+                           ResolutionHeight = CASE WHEN COALESCE(ResolutionHeight,0)<=0 AND $h>0 THEN $h ELSE ResolutionHeight END,
+                           DurationSeconds = CASE WHEN COALESCE(DurationSeconds,0)<=0 AND $dur>0 THEN $dur ELSE DurationSeconds END,
+                           UpdatedAt = $at
+                     WHERE Id = $fid
+                       AND ((COALESCE(ResolutionWidth,0)<=0 AND $w>0) OR (COALESCE(ResolutionHeight,0)<=0 AND $h>0) OR (COALESCE(DurationSeconds,0)<=0 AND $dur>0))
+                    """;
+                cmd.Parameters.AddWithValueSafe("$w", width);
+                cmd.Parameters.AddWithValueSafe("$h", height);
+                cmd.Parameters.AddWithValueSafe("$dur", dur);
+                cmd.Parameters.AddWithValueSafe("$at", at);
+                cmd.Parameters.AddWithValueSafe("$fid", fid);
+                updated = await cmd.ExecuteNonQueryAsync(ct);
+            }, CancellationToken.None, maxAttempts: 3);
+            if (updated > 0)
+                LibraryCacheVersion.BumpMetadata(databasePath);
+        } catch {
+            // Non-fatal piggyback backfill.
+        }
+    }
 
     private static Task<TimeSpan?> ProbeDurationAsync(string? ffprobe, string videoPath, CancellationToken token) =>
         ProbeDurationAsync(ffprobe,
@@ -2844,7 +2898,7 @@ public sealed class ImageGenerationTaskService(
                     CreateNoWindow = true,
                 }
             };
-            var args = new List<string> { "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1" };
+            var args = new List<string> { "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "json" };
             AppendRemoteHttpOptions(args, videoInput, forProbe: true);
             args.Add(videoInput.InputPathOrUrl);
             foreach (string argument in args)
@@ -2863,8 +2917,19 @@ public sealed class ImageGenerationTaskService(
             }
             string output = await stdoutTask;
             _ = await stderrTask;
-            return process.ExitCode == 0 && double.TryParse(output.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double seconds) && seconds > 0
-                ? new(TimeSpan.FromSeconds(seconds), false) : new(null, false);
+            if (process.ExitCode == 0 && !string.IsNullOrWhiteSpace(output)) {
+                VideoStreamProbeInfo? parsed = MediaResolutionScanTaskService.ParseFfprobeStreamJson(output);
+                if (parsed is not null) {
+                    return new(
+                        parsed.Value.DurationSeconds > 0 ? TimeSpan.FromSeconds(parsed.Value.DurationSeconds) : null,
+                        false,
+                        parsed.Value.Width,
+                        parsed.Value.Height);
+                }
+                if (double.TryParse(output.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double seconds) && seconds > 0)
+                    return new(TimeSpan.FromSeconds(seconds), false);
+            }
+            return new(null, false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch { return new(null, false); }
@@ -3035,10 +3100,10 @@ public sealed class ImageGenerationTaskService(
         bool cloudBusy = Volatile.Read(ref activeCloudScreenshots) > 0
             || Environment.TickCount64 < Volatile.Read(ref nextCloudAllowedTick);
         if (!cloudBusy && hasStorageType) {
-            cloudBusy = await ScalarLongAsync(connection, """
+            cloudBusy = await ScalarLongAsync(connection, $"""
                 SELECT EXISTS(
                     SELECT 1 FROM Tasks t
-                     WHERE t.TaskType='Screenshot' AND t.Status IN ('Preparing','Running')
+                     WHERE t.TaskType='Screenshot' AND t.Status IN {TaskLifecycleCatalog.RunningStatusesSql}
                        AND EXISTS (SELECT 1 FROM MediaFiles mf JOIN Libraries ml ON ml.Id=mf.LibraryId
                                     WHERE mf.MovieId=t.CurrentMovieId AND mf.MediaType='Video'
                                       AND COALESCE(mf.ExistsState,'')<>'Missing'
@@ -3056,11 +3121,11 @@ public sealed class ImageGenerationTaskService(
             $"SELECT COALESCE(MIN(Id),0) FROM Tasks WHERE TaskType IN ({placeholders}) AND Status='Pending' AND {isAutomaticExpr} = 0{cloudExclusion}",
             token, parameters.ToArray());
         if (id == 0) {
-            long higherPriorityActive = await ScalarLongAsync(connection, """
+            long higherPriorityActive = await ScalarLongAsync(connection, $"""
                 SELECT EXISTS(
                     SELECT 1 FROM Tasks
                      WHERE (TaskType='Scan' AND Status IN ('Pending','Preparing','Running','Cancelling'))
-                        OR (TaskType='SidecarImport' AND Status IN ('Pending','Preparing','Running','Retrying'))
+                        OR (TaskType='SidecarImport' AND Status IN {TaskLifecycleCatalog.InFlightStatusesSql})
                         OR (TaskType='Sync' AND Status IN ('Pending','Retrying','Preparing','FetchingMetadata','DownloadingImages','WritingMetadata','WritingNfo','Running'))
                 )
                 """, token);
@@ -3135,7 +3200,7 @@ public sealed class ImageGenerationTaskService(
         string placeholders = string.Join(",", Types.Select((_, index) => $"$t{index}"));
         var parameters = Types.Select((value, index) => ($"$t{index}", (object?)value)).ToList();
         parameters.Add(("$at", Now()));
-        await ExecuteAsync(connection, $"UPDATE Tasks SET Status='Pending',Stage='Pending',ErrorMessage='上次运行异常中断，已恢复到队列。',UpdatedAt=$at WHERE TaskType IN ({placeholders}) AND Status IN ('Preparing','Running')",
+        await ExecuteAsync(connection, $"UPDATE Tasks SET Status='Pending',Stage='Pending',ErrorMessage='上次运行异常中断，已恢复到队列。',UpdatedAt=$at WHERE TaskType IN ({placeholders}) AND Status IN {TaskLifecycleCatalog.RunningStatusesSql}",
             token, parameters.ToArray());
     }
 
@@ -3165,7 +3230,7 @@ public sealed class ImageGenerationTaskService(
 
     private async Task<SqliteConnection> OpenAsync(SqliteOpenMode mode, CancellationToken token = default)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = mode, Cache = SqliteCacheMode.Private }.ToString());
+        var connection = SqliteQueryHelpers.CreateConnection(databasePath, mode);
         await connection.OpenAsync(token);
         await SqlitePriority.ConfigureConnectionAsync(connection, mode, token);
         return connection;

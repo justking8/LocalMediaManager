@@ -97,17 +97,7 @@ public static class LibraryIgnoredPathsStore
         foreach (string p in incoming) current.Add(p);
         if (current.Count == before) return;
         string json = JsonSerializer.Serialize(current.OrderBy(p => p, PathComparer).ToArray());
-        await using SqliteCommand cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
-            INSERT INTO AppSettings(Key, ValueJson, ValueType, UpdatedAt)
-            VALUES($key, $val, 'json', $at)
-            ON CONFLICT(Key) DO UPDATE SET ValueJson=excluded.ValueJson, ValueType='json', UpdatedAt=excluded.UpdatedAt
-            """;
-        cmd.Parameters.AddWithValueSafe("$key", SettingKey);
-        cmd.Parameters.AddWithValueSafe("$val", json);
-        cmd.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
-        await cmd.ExecuteNonQueryAsync(token);
+        await SqliteQueryHelpers.WriteSettingAsync(connection, tx, SettingKey, json, "json", token: token);
     }
 
     public static bool IsPathUnderFolder(string filePath, string folderPath)
@@ -135,17 +125,7 @@ public static class LibraryIgnoredPathsStore
         }
         if (removed == 0) return 0;
         string json = JsonSerializer.Serialize(current.OrderBy(p => p, PathComparer).ToArray());
-        await using SqliteCommand cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
-            INSERT INTO AppSettings(Key, ValueJson, ValueType, UpdatedAt)
-            VALUES($key, $val, 'json', $at)
-            ON CONFLICT(Key) DO UPDATE SET ValueJson=excluded.ValueJson, ValueType='json', UpdatedAt=excluded.UpdatedAt
-            """;
-        cmd.Parameters.AddWithValueSafe("$key", SettingKey);
-        cmd.Parameters.AddWithValueSafe("$val", json);
-        cmd.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
-        await cmd.ExecuteNonQueryAsync(token);
+        await SqliteQueryHelpers.WriteSettingAsync(connection, tx, SettingKey, json, "json", token: token);
         return removed;
     }
 }
@@ -892,7 +872,6 @@ public sealed partial class SafeDeleteWorkflowService(
             await SaveBatchMovieReceiptsAsync(taskId, chunkResults, token, db, tx);
             await tx.CommitAsync(token);
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
             metrics.TaskProgressWriteMs += progTimer.ElapsedMilliseconds;
 
             // Only move local video files AFTER the DB delete transaction has committed,
@@ -1343,7 +1322,6 @@ public sealed partial class SafeDeleteWorkflowService(
                                 foreach (var kv in attemptResults) chunkResults[kv.Key] = kv.Value;
                                 results.AddRange(orderedBatchResults);
                                 LibraryCacheVersion.BumpMetadata(databasePath);
-                                SmartOrganizationReader.Invalidate(databasePath);
                                 finalDiagnostic.Complete();
                                 batchFinalSucceeded = true;
                             }, token, maxAttempts: 4);
@@ -2070,7 +2048,6 @@ public sealed partial class SafeDeleteWorkflowService(
             await SaveMovieReceiptAsync(taskId, success, token, final, commit);
             await commit.CommitAsync(token);
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
             finalDiagnostic.Complete();
             movieDiagnostic.Complete();
             return success;
@@ -2350,7 +2327,6 @@ public sealed partial class SafeDeleteWorkflowService(
                 await tx.CommitAsync(ct);
             }, token, maxAttempts: 4);
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
             message = "重复媒体文件已移入回收站，影片及评分、收藏、标签和元数据已保留。";
         }
         else if (deleteDatabaseInfo) {
@@ -2882,7 +2858,7 @@ public sealed partial class SafeDeleteWorkflowService(
 
     private async Task<SqliteConnection> OpenAsync(SqliteOpenMode mode, CancellationToken token = default)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = mode, Cache = SqliteCacheMode.Private }.ToString());
+        var connection = SqliteQueryHelpers.CreateConnection(databasePath, mode);
         await connection.OpenAsync(token);
         await SqlitePriority.ConfigureConnectionAsync(connection, mode, token);
         return connection;

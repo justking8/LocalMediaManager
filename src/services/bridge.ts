@@ -728,8 +728,8 @@ export const bridge = {
   executeMetadataRepair: (taskId: number, confirmationToken: string) => request<MetadataRepairLaunchResult>(`/api/metadata/repair/${taskId}/execute`, { method: 'POST', body: JSON.stringify({ confirmationToken }) }),
   previewDuplicateDelete: (groups: DuplicateDeleteGroupCommand[], mode: 'metadata' | 'media' | 'permanent' = 'permanent', deleteDatabaseInfo = true) =>
     request<DuplicateDeletePreview>('/api/organizer/duplicates/preview-delete', { method: 'POST', body: JSON.stringify({ groups, mode, deleteDatabaseInfo }) }, true, 60_000),
-  executeDuplicateDelete: (groups: DuplicateDeleteGroupCommand[], mode: 'metadata' | 'media' | 'permanent', deleteDatabaseInfo: boolean, confirmationToken: string, confirmOriginalMedia = false, confirmCount?: number) =>
-    request<SafeDeleteLaunchResult>('/api/organizer/duplicates/execute-delete', { method: 'POST', body: JSON.stringify({ groups, mode, deleteDatabaseInfo, confirmationToken, confirmOriginalMedia, confirmCount }) }),
+  executeDuplicateDelete: (groups: DuplicateDeleteGroupCommand[], mode: 'metadata' | 'media' | 'permanent', deleteDatabaseInfo: boolean, confirmationToken: string, confirmOriginalMedia = false, confirmCount?: number, confirmHighRisk = false) =>
+    request<SafeDeleteLaunchResult>('/api/organizer/duplicates/execute-delete', { method: 'POST', body: JSON.stringify({ groups, mode, deleteDatabaseInfo, confirmationToken, confirmOriginalMedia, confirmCount, confirmHighRisk }) }),
   renameKeptDuplicate: (payload: RenameKeptDuplicateCommand) =>
     request<RenameKeptDuplicateResult>('/api/duplicates/rename-kept', { method: 'POST', body: JSON.stringify(payload) }),
   searchMovieSyncCandidates: (id: number, query?: string, source?: string) => {
@@ -942,6 +942,18 @@ export const bridge = {
   controlQueuedImageRepairs: (taskIds: number[], action: 'pause' | 'resume' | 'cancel') => request<{ count: number; message: string }>('/api/smart-organization/images/repair-control', { method: 'POST', body: JSON.stringify({ taskIds, action }) }, true, bridgeRequestTimeoutMs, undefined, false),
   backfillSmartScreenshots: (movieIds?: number[], maxCount = 50) => request<import('@/types/media').SmartScreenshotBackfillResult>('/api/smart-organization/images/backfill-screenshots', { method: 'POST', body: JSON.stringify({ movieIds: movieIds?.length ? movieIds : null, maxCount }) }, true, 60_000),
   probeMedia: (id: number) => request<unknown>(`/api/media/${id}/probe`, { method: 'POST' }, true, 120_000, undefined, false),
+  reportMediaResolution: (movieId: number, payload: { mediaFileId?: number; width: number; height: number; durationSeconds?: number }) =>
+    request<{ updated: boolean; mediaFileId: number; width: number; height: number }>(`/api/media/${movieId}/report-resolution`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }, true, 15_000, undefined, false),
+  startResolutionScan: (libraryId?: number) =>
+    request<{ started: boolean; taskId: number; candidateCount: number; message: string }>(
+      `/api/maintenance/resolution-scan${libraryId ? `?libraryId=${libraryId}` : ''}`,
+      { method: 'POST' },
+      true,
+      30_000,
+    ),
   accessLockStatus: (transientRetries = 2) => request<AccessLockStatus>('/api/access-lock/status', undefined, true, 8_000, undefined, false, transientRetries),
   accessLockUnlock: (password: string, remember: boolean) => request<AccessLockResult>('/api/access-lock/unlock', { method: 'POST', body: JSON.stringify({ password, remember }) }, true, 15_000, undefined, false),
   accessLockReset: (securityAnswer: string, newPassword: string, confirmPassword: string) => request<AccessLockResult>('/api/access-lock/reset', { method: 'POST', body: JSON.stringify({ securityAnswer, newPassword, confirmPassword }) }, true, 15_000, undefined, false),
@@ -950,6 +962,7 @@ export const bridge = {
   accessLockSetIdleAutoLock: (enabled: boolean) => request<AccessLockResult>('/api/access-lock/idle-auto-lock', { method: 'POST', body: JSON.stringify({ enabled }) }, true, 8_000, undefined, false),
   accessLockSetCamouflage: (enabled: boolean) => request<AccessLockResult>('/api/access-lock/camouflage', { method: 'POST', body: JSON.stringify({ enabled }) }, true, 8_000, undefined, false),
   accessLockLock: () => request<AccessLockResult>('/api/access-lock/lock', { method: 'POST' }, true, 8_000, undefined, false),
+  accessLockLockAll: () => request<AccessLockResult>('/api/access-lock/lock-all', { method: 'POST' }, true, 8_000, undefined, false),
   remoteConnections: () => request<RemoteConnection[]>('/api/remote-connections'),
   createRemoteConnection: (command: RemoteConnectionCommand) => request<RemoteConnection>('/api/remote-connections', { method: 'POST', body: JSON.stringify(command) }),
   updateRemoteConnection: (id: number, command: RemoteConnectionCommand) => request<RemoteConnection>(`/api/remote-connections/${id}`, { method: 'PUT', body: JSON.stringify(command) }),

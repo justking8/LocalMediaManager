@@ -10,6 +10,7 @@ const STATUS_LABELS: Record<string, string> = {
   PreviewReady: '待确认',
   Running: '运行中',
   Paused: '已暂停',
+  Cancelling: '正在取消',
   Completed: '已完成',
   CompletedWithErrors: '已完成（含错误）',
   CompletedWithWarnings: '已完成（含警告）',
@@ -18,6 +19,10 @@ const STATUS_LABELS: Record<string, string> = {
   Failed: '已失败',
   Cancelled: '已取消',
   Idle: '空闲',
+  Info: '信息',
+  Warning: '警告',
+  Error: '错误',
+  Debug: '调试',
 }
 
 export function formatTaskStatusLabel(status?: string | null): string {

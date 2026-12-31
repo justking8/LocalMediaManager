@@ -46,9 +46,12 @@ public sealed class MovieNumberExtractor : IMovieNumberExtractor
             new CompiledTextRule(rule.Id, Compile(rule.Pattern), rule.Replacement)).ToArray();
     }
 
-    private static readonly HashSet<string> BlockedPrefixes = new(StringComparer.OrdinalIgnoreCase) {
+    private static readonly HashSet<string> DomainTldPrefixes = new(StringComparer.OrdinalIgnoreCase) {
         "COM", "NET", "ORG", "XYZ", "VIP", "TOP", "CC", "ME", "TV", "CN", "JP", "TW", "HK",
         "IO", "CO", "LA", "PW", "GG", "TO", "SX", "INFO", "SITE", "APP", "CLUB", "PRO", "ONE",
+    };
+
+    private static readonly HashSet<string> BlockedPrefixes = new(StringComparer.OrdinalIgnoreCase) {
         "WWW", "HTTP", "HTTPS", "MP4", "MKV", "AVI", "WMV", "MOV",
         "ONLYFANS", "FANSLY", "MANYVIDS", "PATREON", "JUSTFORFANS", "LOYALFANS", "PORNHUB", "XVIDEOS", "XNXX", "CHATURBATE",
         "PORN", "XXX", "HEVC", "X264", "X265", "H264", "H265",
@@ -332,6 +335,9 @@ public sealed class MovieNumberExtractor : IMovieNumberExtractor
                 string normalized = NormalizeCandidateValue(rule.Rule.Id, match, match.Result(rule.Rule.Replacement));
                 string prefix = match.Groups["prefix"].Success ? match.Groups["prefix"].Value : string.Empty;
                 if (!string.IsNullOrEmpty(prefix) && BlockedPrefixes.Contains(prefix)) continue;
+                if (!string.IsNullOrEmpty(prefix) && DomainTldPrefixes.Contains(prefix)
+                    && match.Index >= 2 && source[match.Index - 1] == '.' && char.IsLetterOrDigit(source[match.Index - 2]))
+                    continue;
                 if (rule.Rule.Id.Equals("StandardSeparated", StringComparison.OrdinalIgnoreCase)) {
                     string digits = match.Groups["number"].Value;
                     string afterMatch = source[(match.Index + match.Length)..];
@@ -567,7 +573,7 @@ public sealed class MovieNumberManagementService(string databasePath, IMovieNumb
 
     public async Task<MovieNumberUpdateResult> ReidentifyAsync(long movieId, string? manualNumber = null)
     {
-        await using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = SqliteOpenMode.ReadWrite, Cache = SqliteCacheMode.Private }.ToString());
+        await using var connection = SqliteQueryHelpers.CreateConnection(databasePath, SqliteOpenMode.ReadWrite);
         await connection.OpenAsync();
         await SqlitePriority.ConfigureForegroundConnectionAsync(connection, SqliteOpenMode.ReadWrite);
         await using var read = connection.CreateCommand();
@@ -617,6 +623,17 @@ public sealed class MovieNumberManagementService(string databasePath, IMovieNumb
                     await update.ExecuteNonQueryAsync();
                 }
                 await ResetAutoSyncFailureAsync(connection, tx, movieId);
+                if (MovieIdentityRebindCleaner.AreDifferentMovieCodes(extractor, current, recognition.NormalizedNumber)) {
+                    HashSet<string> manualLocks = await MovieManualEditLocks.ReadLockedFieldsAsync(connection, tx, movieId);
+                    await MovieIdentityRebindCleaner.CleanupInTransactionAsync(
+                        connection,
+                        (SqliteTransaction)tx,
+                        movieId,
+                        preserveNfoPath: null,
+                        clearScrapedMetadataAndImages: true,
+                        manualLocks: manualLocks,
+                        fallbackTitle: recognition.NormalizedNumber);
+                }
                 await FilenameSuffixTagService.ApplyForMovieAsync(connection, tx, movieId, string.IsNullOrWhiteSpace(filePath) ? fileName : filePath,
                     FilenameSuffixTagService.ExtractDedicatedFolderHint(filePath));
             }
@@ -631,7 +648,7 @@ public sealed class MovieNumberManagementService(string databasePath, IMovieNumb
 
     public async Task<BatchNumberRepairPreviewResult> PreviewBatchRepairAsync(BatchNumberRepairPreviewCommand command, CancellationToken cancellationToken = default)
     {
-        await using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = SqliteOpenMode.ReadOnly, Cache = SqliteCacheMode.Private }.ToString());
+        await using var connection = SqliteQueryHelpers.CreateConnection(databasePath, SqliteOpenMode.ReadOnly);
         await connection.OpenAsync(cancellationToken);
         await SqlitePriority.ConfigureForegroundConnectionAsync(connection, SqliteOpenMode.ReadOnly, cancellationToken);
 
@@ -727,7 +744,7 @@ public sealed class MovieNumberManagementService(string databasePath, IMovieNumb
         if (toApply.Length == 0)
             return new(0, skipped, 0, "没有可安全更新的番号变更项。");
 
-        await using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = SqliteOpenMode.ReadWrite, Cache = SqliteCacheMode.Private }.ToString());
+        await using var connection = SqliteQueryHelpers.CreateConnection(databasePath, SqliteOpenMode.ReadWrite);
         await connection.OpenAsync(cancellationToken);
         await SqlitePriority.ConfigureForegroundConnectionAsync(connection, SqliteOpenMode.ReadWrite, cancellationToken);
 
@@ -784,6 +801,18 @@ public sealed class MovieNumberManagementService(string databasePath, IMovieNumb
                     updated++;
                     appliedSummary.Add(new { item.MovieId, Before = item.CurrentCode, After = item.ProposedCode });
                     await ResetAutoSyncFailureAsync(connection, tx, item.MovieId);
+                    if (MovieIdentityRebindCleaner.AreDifferentMovieCodes(extractor, item.CurrentCode, item.ProposedCode)) {
+                        HashSet<string> manualLocks = await MovieManualEditLocks.ReadLockedFieldsAsync(connection, tx, item.MovieId, cancellationToken);
+                        await MovieIdentityRebindCleaner.CleanupInTransactionAsync(
+                            connection,
+                            (SqliteTransaction)tx,
+                            item.MovieId,
+                            preserveNfoPath: null,
+                            clearScrapedMetadataAndImages: true,
+                            manualLocks: manualLocks,
+                            token: cancellationToken,
+                            fallbackTitle: item.ProposedCode);
+                    }
                     if (command.ApplySuffixTags) {
                         string suffixSource = string.IsNullOrWhiteSpace(item.FilePath) ? item.FileName : item.FilePath;
                         suffixTagsAdded += await FilenameSuffixTagService.ApplyForMovieAsync(
@@ -809,7 +838,6 @@ public sealed class MovieNumberManagementService(string databasePath, IMovieNumb
         await tx.CommitAsync(cancellationToken);
         if (updated > 0 || suffixTagsAdded > 0) {
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
         }
         return new(updated, skipped, suffixTagsAdded,
             $"已批量修正 {updated} 部影片的标准番号（跳过 {skipped} 项），并补打 {suffixTagsAdded} 个自定义标签。");

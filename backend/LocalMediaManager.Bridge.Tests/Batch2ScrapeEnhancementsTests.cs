@@ -308,7 +308,8 @@ public sealed class Batch2ScrapeEnhancementsTests : IAsyncLifetime
         Assert.True(movie1.Favorite);
         Assert.Equal(5, movie1.UserRating);
         Assert.Contains(movie1.Tags, t => t.Name == "珍藏");
-        Assert.Contains(movie1.Tags, t => t.Name == "SidecarTag");
+        Assert.DoesNotContain(movie1.Tags, t => t.Name == "SidecarTag");
+        Assert.Contains(movie1.Genres, g => g.Name == "SidecarTag");
         Assert.Contains(movie1.Actors, a => a.Name == "ActorOne");
 
         MovieDetailDto? movie2 = await ProductReader.ReadMovieAsync(Database, "http://127.0.0.1:47831", 2);

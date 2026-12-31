@@ -23,12 +23,11 @@ export const ALL_METADATA_HEALTH_FIELDS: readonly MetadataHealthFieldOption[] = 
   { key: 'poster', label: '封面', group: 'core', defaultEnabled: true },
   { key: 'fanart', label: '背景图', group: 'core', defaultEnabled: true },
   { key: 'nfo', label: 'NFO 文件', group: 'core', defaultEnabled: true },
-  { key: 'subtitle', label: '中文字幕', group: 'core', defaultEnabled: true },
+  { key: 'subtitle', label: '中文字幕', group: 'optional', defaultEnabled: false },
   { key: 'director', label: '导演', group: 'optional', defaultEnabled: false },
   { key: 'series', label: '系列', group: 'optional', defaultEnabled: false },
   { key: 'description', label: '剧情简介', group: 'optional', defaultEnabled: false },
   { key: 'duration', label: '影片时长', group: 'optional', defaultEnabled: false },
-  { key: 'userTags', label: '我的标签', group: 'optional', defaultEnabled: false },
   { key: 'preview', label: '剧照 / 预览图', group: 'optional', defaultEnabled: false },
   { key: 'screenshot', label: '视频截图', group: 'optional', defaultEnabled: false },
 ]
@@ -273,7 +272,7 @@ export function MetadataHealthRulesDialog({
       <DialogTitle sx={{ pb: 0.75 }}>
         缺少信息检查项
         <Typography variant="caption" color="text.secondary" component="div" sx={{ mt: 0.25, fontWeight: 400 }}>
-          取消勾选仅忽略缺失提示与统计，不会修改影片已有资料；当前已选 {draft.length} / {ALL_METADATA_HEALTH_FIELDS.length} 项。
+          取消勾选仅忽略缺失提示与统计，不会修改影片已有资料；「中文字幕」仅控制首页是否显示「缺少字幕」卡片，不影响资料完整度判定。当前已选 {draft.length} / {ALL_METADATA_HEALTH_FIELDS.length} 项。
         </Typography>
       </DialogTitle>
       <DialogContent dividers ref={contentRef}>
@@ -329,7 +328,7 @@ export function MetadataHealthRulesDialog({
                   )}
                 </Stack>
                 <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.4, lineHeight: 1.5 }}>
-                  普通同步无结果/无新增 ≥ 3 次、深度同步无结果/无新增 ≥ 1 次、AI 补全无结果 ≥ 1 次或在线字幕无结果 ≥ 1 次，任一满足即自动归入对应「已忽略」列表（排除网络/代理/限流故障，不改动影片已有资料，可随时恢复检查）。
+                  普通同步无结果/无新增 ≥ 3 次、深度同步无结果/无新增 ≥ 1 次、AI 补全无结果 ≥ 1 次或在线字幕跨周期无结果 ≥ 3 次，任一满足即自动归入对应「已忽略」列表（排除网络/代理/限流故障，不改动影片已有资料，可随时恢复检查）。
                 </Typography>
               </Box>
               <Switch

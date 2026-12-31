@@ -91,7 +91,7 @@ public sealed class LibraryScanAutomationHandler
         bool hasStorageType = await SqlitePriority.ColumnExistsAsync(connection, "Libraries", "StorageType", token);
         await using SqliteCommand command = connection.CreateCommand();
         command.CommandText = hasStorageType
-            ? "SELECT Id FROM Libraries WHERE IsEnabled=1 AND COALESCE(StorageType,'local') NOT IN ('remote_cloud','cloud_mount') ORDER BY SortOrder,Id"
+            ? $"SELECT Id FROM Libraries WHERE IsEnabled=1 AND COALESCE(StorageType,'local') NOT IN {CloudLibraryPolicy.CloudStorageSqlInList} ORDER BY SortOrder,Id"
             : "SELECT Id FROM Libraries WHERE IsEnabled=1 ORDER BY SortOrder,Id";
         var ids = new List<long>();
         await using SqliteDataReader reader = await command.ExecuteReaderAsync(token);

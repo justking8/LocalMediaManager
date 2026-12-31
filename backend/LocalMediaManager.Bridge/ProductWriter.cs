@@ -96,7 +96,6 @@ public sealed class ProductWriter(string databasePath)
         if (deletionTransaction is null) {
             await transaction.CommitAsync();
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
         }
         return result;
     }
@@ -126,7 +125,7 @@ public sealed class ProductWriter(string databasePath)
         await MovieTimelineMarkerService.DeleteForMovieAsync(connection, transaction, movieId);
         await SafeDeleteWorkflowService.RetainMovieResourcesAsync(
             connection, transaction, null, movieId, CancellationToken.None, includeMetadataSnapshot: false);
-        await ExecuteAsync(connection, transaction, "DELETE FROM Movies WHERE Id=$id", ("$id", movieId));
+        await SqliteQueryHelpers.DeleteMoviesByIdsInTransactionAsync(connection, transaction, [movieId]);
         if (formerActorIds.Count > 0) {
             await ActorCatalogService.CleanupOrphanedSystemActorsInTransactionAsync(
                 connection, transaction, formerActorIds, CancellationToken.None);
@@ -318,15 +317,35 @@ public sealed class ProductWriter(string databasePath)
             if (selectedRating.HasValue) { await SyncRatingTagAsync(connection, transaction, movieId, selectedRating.Value); await UpdateRatingStateAsync(connection, transaction, movieId, selectedRating.Value); }
             else if (removedRating) await SyncRatingFromTagsAsync(connection, transaction, movieId);
         }
+        long[] allTouchedTagIds = adds.Concat(removes).Distinct().ToArray();
+        bool touchesEditionOrSubtitleTag = false;
+        if (allTouchedTagIds.Length > 0) {
+            await using var nameCmd = connection.CreateCommand();
+            nameCmd.Transaction = (SqliteTransaction)transaction;
+            nameCmd.CommandText = "SELECT Name FROM Tags WHERE Id IN (SELECT value FROM json_each($tagIds))";
+            nameCmd.Parameters.AddWithValueSafe("$tagIds", JsonSerializer.Serialize(allTouchedTagIds));
+            await using var nameReader = await nameCmd.ExecuteReaderAsync();
+            while (await nameReader.ReadAsync()) {
+                if (!nameReader.IsDBNull(0) && FilenameSuffixTagService.IsEditionOrSubtitleCustomTag(nameReader.GetString(0))) {
+                    touchesEditionOrSubtitleTag = true;
+                    break;
+                }
+            }
+        }
+        if (touchesEditionOrSubtitleTag) {
+            foreach (long movieId in movies)
+                await FilenameSuffixTagService.ReconcileMovieEditionsAndPrimaryAsync(connection, transaction, movieId, CancellationToken.None);
+        }
+
         long audit = await AuditAsync(connection, transaction, "MovieTags", "Movie", null, null, new { MovieIds = movies, AddTagIds = adds, RemoveTagIds = removes });
-        if (adds.Length > 0 || removes.Length > 0) {
+        if (allTouchedTagIds.Length > 0) {
             try {
                 await ExecuteAsync(connection, transaction, "DELETE FROM TagSortCache WHERE TagId IN (SELECT value FROM json_each($tagIds))",
-                    ("$tagIds", JsonSerializer.Serialize(adds.Concat(removes).Distinct().ToArray())));
+                    ("$tagIds", JsonSerializer.Serialize(allTouchedTagIds)));
             } catch (SqliteException error) when (error.SqliteErrorCode == 1) { /* pre-0029 test fixture */ }
         }
         await transaction.CommitAsync();
-        LibraryCacheVersion.RecordUserStateOnlyWrite(databasePath, affectsDashboardCounts: selectedRating.HasValue || removedRating);
+        LibraryCacheVersion.RecordUserStateOnlyWrite(databasePath, affectsDashboardCounts: selectedRating.HasValue || removedRating || touchesEditionOrSubtitleTag);
         return new(true, audit, $"已更新 {movies.Length} 部影片的标签关系。");
     }
 
@@ -411,10 +430,22 @@ public sealed class ProductWriter(string databasePath)
         static string? ResolveOptionalText(string? incoming, string? normalizedNonEmpty, string? previous) =>
             incoming is null ? previous : (string.IsNullOrWhiteSpace(incoming) ? null : normalizedNonEmpty ?? incoming.Trim());
 
-        string? sanitizedAlias = ActorCatalogService.MergeAliasStrings(
+        string? previousName = ((string?)before.Name)?.Trim();
+        string? preserveRenamedOldAlias = !string.IsNullOrWhiteSpace(previousName)
+            && !string.Equals(previousName, name, StringComparison.OrdinalIgnoreCase)
+            && !ActorNameSanitizer.IsDirtyUiActorName(previousName)
+            && !ActorNameSanitizer.IsAmateurPersonaName(previousName)
+            ? previousName
+            : null;
+        string? userExplicitAlias = ActorCatalogService.MergeAliasStrings(
             input.Alias is null ? (string?)before.Alias : input.Alias,
             null,
             name);
+        string? sanitizedAlias = ActorCatalogService.MergeAliasStrings(
+            input.Alias is null ? (string?)before.Alias : input.Alias,
+            preserveRenamedOldAlias,
+            name);
+        await ActorGovernanceStore.RemoveBlockedNamesAsync(connection, transaction, [name], CancellationToken.None);
         int? finalGender = input.ClearGender ? null : (input.Gender ?? (int?)before.Gender);
         int? finalHeight = input.ClearHeightCm ? null : (input.HeightCm ?? (int?)before.HeightCm);
         string? finalBirthDate = ResolveOptionalText(input.BirthDate, resolvedBirthDate, (string?)before.BirthDate);
@@ -448,7 +479,7 @@ public sealed class ProductWriter(string databasePath)
                 lockFields.Add(field);
         }
 
-        TrackText("Alias", (string?)before.Alias, sanitizedAlias);
+        TrackText("Alias", (string?)before.Alias, userExplicitAlias);
         TrackInt("Gender", (int?)before.Gender, finalGender);
         TrackText("BirthDate", (string?)before.BirthDate, finalBirthDate);
         TrackText("Description", (string?)before.Description, finalDescription);
@@ -511,7 +542,6 @@ public sealed class ProductWriter(string databasePath)
         long audit = await AuditAsync(connection, transaction, "ActorUpdate", "Actor", actorId, before, input);
         await transaction.CommitAsync();
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         return new(true, audit, "演员资料已保存。");
     }
 
@@ -537,7 +567,6 @@ public sealed class ProductWriter(string databasePath)
         long audit = await AuditAsync(connection, transaction, "MovieActors", "Movie", movieId, before, actors);
         await transaction.CommitAsync();
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         return new(true, audit, "演员关系已保存。");
     }
 
@@ -623,7 +652,6 @@ public sealed class ProductWriter(string databasePath)
             new { ClearedFiles = clearedCount, AffectedMovies = affectedMovies });
         await transaction.CommitAsync(token);
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         return new(clearedCount, affectedMovies, $"已清除 {affectedMovies} 部影片共 {clearedCount} 条误判分段标记（仅更新数据库记录，未改动磁盘文件）。");
     }
 
@@ -670,7 +698,6 @@ public sealed class ProductWriter(string databasePath)
         await RecordTaskAsync(connection, repairTransaction, "ActorRepair", "Completed", $"已修复 {relations} 条关系。", relations);
         await repairTransaction.CommitAsync();
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         return new(true, audit, $"已修复 {relations} 条 ActorID=0 关系。");
     }
 
@@ -1197,23 +1224,12 @@ public sealed class ProductWriter(string databasePath)
         }
 
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         string updatedTitle = titleChanged ? requestedTitle! : currentTitle;
         return new(true, updatedTitle, finalFileName, movedTo ?? sourcePath, "已保存保留影片名称。");
     }
 
-    private static async Task<bool> ColumnExistsAsync(SqliteConnection connection, string table, string column, CancellationToken token, System.Data.Common.DbTransaction? tx = null)
-    {
-        await using var cmd = connection.CreateCommand();
-        cmd.Transaction = tx as SqliteTransaction;
-        cmd.CommandText = $"PRAGMA table_info({table})";
-        await using var reader = await cmd.ExecuteReaderAsync(token);
-        while (await reader.ReadAsync(token)) {
-            if (string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase))
-                return true;
-        }
-        return false;
-    }
+    private static Task<bool> ColumnExistsAsync(SqliteConnection connection, string table, string column, CancellationToken token, System.Data.Common.DbTransaction? tx = null) =>
+        SqlitePriority.ColumnExistsAsync(connection, table, column, token, tx as SqliteTransaction);
 
     private static string NormalizeFolderCollectionPath(string? value)
     {

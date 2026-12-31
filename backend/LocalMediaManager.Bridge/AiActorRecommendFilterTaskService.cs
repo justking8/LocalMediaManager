@@ -286,11 +286,11 @@ public sealed class AiActorRecommendFilterTaskService(
     {
         double progress = total <= 0 ? 0 : Math.Round(Math.Clamp(current * 100d / total, 0, 100), 2);
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite, token);
-        await ExecuteAsync(connection, """
+        await ExecuteAsync(connection, $"""
             UPDATE Tasks
                SET Status='Running',Stage='Running',Progress=$progress,TotalItems=$total,CompletedItems=$current,
                    ResultSummary=$summary,ResultJson=COALESCE($result,ResultJson),UpdatedAt=$at
-             WHERE Id=$id AND TaskType=$type AND Status IN ('Preparing','Running')
+             WHERE Id=$id AND TaskType=$type AND Status IN {TaskLifecycleCatalog.RunningStatusesSql}
             """, token, ("$progress", progress), ("$total", total), ("$current", current),
             ("$summary", summary),
             ("$result", partialResult is null ? null : JsonSerializer.Serialize(partialResult, JsonOptions)),
@@ -300,11 +300,11 @@ public sealed class AiActorRecommendFilterTaskService(
     private async Task CompleteAsync(long id, AiActorRecommendationFilterResultDto result, int total, string summary)
     {
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite);
-        await ExecuteAsync(connection, """
+        await ExecuteAsync(connection, $"""
             UPDATE Tasks
                SET Status='Completed',Stage='Completed',Progress=100,TotalItems=$total,CompletedItems=$total,
                    ResultJson=$result,ResultSummary=$summary,ErrorMessage=NULL,CompletedAt=$at,UpdatedAt=$at
-             WHERE Id=$id AND TaskType=$type AND Status IN ('Preparing','Running')
+             WHERE Id=$id AND TaskType=$type AND Status IN {TaskLifecycleCatalog.RunningStatusesSql}
             """, CancellationToken.None,
             ("$total", total),
             ("$result", JsonSerializer.Serialize(result, JsonOptions)), ("$summary", summary),
@@ -315,12 +315,12 @@ public sealed class AiActorRecommendFilterTaskService(
     private async Task<long?> ClaimAsync(CancellationToken token)
     {
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite, token);
-        long id = await ScalarLongAsync(connection, "SELECT COALESCE(MIN(Id),0) FROM Tasks WHERE TaskType=$type AND Status IN ('Pending','Retrying')",
+        long id = await ScalarLongAsync(connection, $"SELECT COALESCE(MIN(Id),0) FROM Tasks WHERE TaskType=$type AND Status IN {TaskLifecycleCatalog.QueuedStatusesSql}",
             ("$type", TaskType));
         if (id == 0) return null;
-        await ExecuteAsync(connection, """
+        await ExecuteAsync(connection, $"""
             UPDATE Tasks SET Status='Preparing',Stage='Preparing',StartedAt=COALESCE(StartedAt,$at),UpdatedAt=$at
-             WHERE Id=$id AND TaskType=$type AND Status IN ('Pending','Retrying')
+             WHERE Id=$id AND TaskType=$type AND Status IN {TaskLifecycleCatalog.QueuedStatusesSql}
             """, token, ("$at", Now()), ("$id", id), ("$type", TaskType));
         return id;
     }
@@ -328,10 +328,10 @@ public sealed class AiActorRecommendFilterTaskService(
     private async Task RecoverInterruptedAsync(CancellationToken token)
     {
         await using SqliteConnection connection = await OpenAsync(SqliteOpenMode.ReadWrite, token);
-        await ExecuteAsync(connection, """
+        await ExecuteAsync(connection, $"""
             UPDATE Tasks
                SET Status='Failed',Stage='Failed',ErrorMessage='上次推荐演员 AI 去噪因程序重启中断，请重新发起。',CompletedAt=$at,UpdatedAt=$at
-             WHERE TaskType=$type AND Status IN ('Preparing','Running')
+             WHERE TaskType=$type AND Status IN {TaskLifecycleCatalog.RunningStatusesSql}
             """, token, ("$at", Now()), ("$type", TaskType));
     }
 
@@ -359,10 +359,10 @@ public sealed class AiActorRecommendFilterTaskService(
     private static async Task<AiActorRecommendFilterTaskSnapshotDto?> ReadActiveSnapshotAsync(SqliteConnection connection, CancellationToken token)
     {
         await using SqliteCommand cmd = connection.CreateCommand();
-        cmd.CommandText = """
+        cmd.CommandText = $"""
             SELECT Id,Status,COALESCE(CompletedItems,0),COALESCE(TotalItems,0),COALESCE(ResultSummary,''),COALESCE(ErrorMessage,'')
               FROM Tasks
-             WHERE TaskType=$type AND Status IN ('Pending','Preparing','Running','Retrying')
+             WHERE TaskType=$type AND Status IN {TaskLifecycleCatalog.InFlightStatusesSql}
              ORDER BY Id DESC
              LIMIT 1
             """;
@@ -383,11 +383,7 @@ public sealed class AiActorRecommendFilterTaskService(
 
     private async Task<SqliteConnection> OpenAsync(SqliteOpenMode mode, CancellationToken token = default)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder {
-            DataSource = databasePath,
-            Mode = mode,
-            Cache = SqliteCacheMode.Private,
-        }.ToString());
+        var connection = new SqliteConnection(SqliteQueryHelpers.BuildConnectionString(databasePath, mode));
         await connection.OpenAsync(token);
         await SqlitePriority.ConfigureConnectionAsync(connection, mode, token);
         return connection;

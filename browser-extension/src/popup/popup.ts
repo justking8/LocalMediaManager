@@ -1,5 +1,6 @@
 import { detectCookieSiteFromUrl, extractHostname, isJavBusDomain, isLtxDomain } from '../shared/siteConfig'
 import { decodePairCode, isApiOnlyServerUrl } from '../shared/storage'
+import { buildExtensionReleaseUrl, isServerVersionNewer, LMM_RELEASES_URL } from '../shared/versionCompare'
 import type {
   ExtensionConfig,
   ExtensionPingResponse,
@@ -25,6 +26,26 @@ let config: ExtensionConfig | null = null
 let activeTabUrl = ''
 let activeTabId: number | undefined
 let detectedCookieSiteKey: SupportedCookieSiteKey | null = null
+let extensionVersion = ''
+let updateDownloadUrl = LMM_RELEASES_URL
+
+function renderUpdateNotice(serverVersion?: string | null, camouflageActive = false) {
+  const pill = $<HTMLButtonElement>('updatePill')
+  const banner = $('updateBanner')
+  if (camouflageActive || !extensionVersion || !serverVersion || !isServerVersionNewer(extensionVersion, serverVersion)) {
+    pill.hidden = true
+    banner.hidden = true
+    return
+  }
+  const cleanServer = serverVersion.trim().replace(/^[vV]+/, '')
+  updateDownloadUrl = buildExtensionReleaseUrl(cleanServer)
+  pill.textContent = `可更新 v${cleanServer}`
+  pill.hidden = false
+  $('updateBannerTitle').textContent = `有新版本 v${cleanServer}（当前 v${extensionVersion}）`
+  $('updateBannerDesc').textContent =
+    `服务端已升级至 v${cleanServer}。下载 LMM-Browser-Extension-${cleanServer}.zip 后，打开浏览器扩展管理页（开启开发者模式）直接拖入即可原地覆盖升级，配置不会丢失。`
+  banner.hidden = false
+}
 
 function setFeedback(el: HTMLElement, text: string, ok: boolean) {
   el.textContent = text
@@ -99,6 +120,7 @@ async function refreshPing() {
     badge.className = 'status-dot is-warn'
     summary.textContent = '尚未连接 LMM 服务'
     stats.textContent = '请在 LMM「设置 → 插件中心 → 浏览器配套插件」点击一键连接，或在下方粘贴配对码。'
+    renderUpdateNotice(undefined, false)
     return
   }
 
@@ -112,6 +134,7 @@ async function refreshPing() {
     const p = res.ping
     badge.textContent = '已连接'
     badge.className = 'status-dot is-ok'
+    renderUpdateNotice(p.version, Boolean(p.camouflageActive))
     if (p.camouflageActive) {
       stats.textContent = `本地媒体库：${p.movieCount.toLocaleString()} 部影片`
     } else {
@@ -122,6 +145,7 @@ async function refreshPing() {
     badge.textContent = '连接异常'
     badge.className = 'status-dot is-warn'
     stats.textContent = err instanceof Error ? err.message : '无法连接到 LMM'
+    renderUpdateNotice(undefined, false)
   }
 }
 
@@ -136,8 +160,15 @@ async function saveVisualPatch(patch: Partial<ExtensionConfig>) {
 async function bootstrap() {
   const manifest = chrome.runtime.getManifest?.()
   if (manifest?.version) {
-    $('versionLine').textContent = `v${manifest.version}`
+    extensionVersion = manifest.version.trim()
+    $('versionLine').textContent = `v${extensionVersion}`
   }
+
+  const openRelease = () => {
+    void chrome.tabs.create({ url: updateDownloadUrl })
+  }
+  $('updatePill').addEventListener('click', openRelease)
+  $('openReleaseBtn').addEventListener('click', openRelease)
 
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true })
   activeTabUrl = tabs[0]?.url || ''

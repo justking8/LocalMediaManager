@@ -274,17 +274,7 @@ public static class TagGovernanceStore
 
     private static async Task UpsertSettingAsync(SqliteConnection connection, System.Data.Common.DbTransaction tx, string key, string json, string now, CancellationToken token)
     {
-        await using SqliteCommand cmd = connection.CreateCommand();
-        cmd.Transaction = (SqliteTransaction)tx;
-        cmd.CommandText = """
-            INSERT INTO AppSettings(Key, ValueJson, ValueType, UpdatedAt)
-            VALUES($key, $val, 'json', $at)
-            ON CONFLICT(Key) DO UPDATE SET ValueJson=excluded.ValueJson, ValueType='json', UpdatedAt=excluded.UpdatedAt
-            """;
-        cmd.Parameters.AddWithValueSafe("$key", key);
-        cmd.Parameters.AddWithValueSafe("$val", json);
-        cmd.Parameters.AddWithValueSafe("$at", now);
-        await cmd.ExecuteNonQueryAsync(token);
+        await SqliteQueryHelpers.WriteSettingAsync(connection, (SqliteTransaction)tx, key, json, "json", now, token);
     }
 }
 
@@ -700,9 +690,7 @@ public sealed class TagCatalogService(string databasePath)
             if (cleanIds.Length > 0) map[key] = cleanIds;
             else map.Remove(key);
             string serialized = System.Text.Json.JsonSerializer.Serialize(map);
-            await ExecuteAsync(connection, tx,
-                "INSERT INTO AppSettings(Key,ValueJson,ValueType,UpdatedAt) VALUES($key,$val,'json',$at) ON CONFLICT(Key) DO UPDATE SET ValueJson=excluded.ValueJson,UpdatedAt=excluded.UpdatedAt",
-                ("$key", CustomTagOrderSettingKey), ("$val", serialized), ("$at", Now()));
+            await SqliteQueryHelpers.WriteSettingAsync(connection, (SqliteTransaction)tx, CustomTagOrderSettingKey, serialized, "json", Now());
         }
         await tx.CommitAsync();
         return new(true, 0, "标签顺序已更新。");
@@ -763,7 +751,33 @@ public sealed class TagCatalogService(string databasePath)
         else
         {
             if (await ScalarAsync(connection, tx, "SELECT COUNT(*) FROM Tags WHERE Id=$id AND Source IN ('User','LegacyLabel','NFO') AND Name NOT IN ('已收藏','我的收藏','新加入','五星','四星','三星','二星','一星')", ("$id", target)) == 0) throw new InvalidOperationException("不能将合并结果覆盖到受保护的系统标签。");
-            await ExecuteAsync(connection, tx, "UPDATE Tags SET CategoryId=$category,Source=CASE WHEN Source='NFO' THEN 'User' ELSE Source END,UpdatedAt=$at WHERE Id=$id", ("$category", targetCategoryValue), ("$at", Now()), ("$id", target));
+
+            bool targetIncludedInSources = sources.Contains(target);
+            bool hasCategoryIdForMerge = await SqlitePriority.ColumnExistsAsync(connection, "Tags", "CategoryId", CancellationToken.None, (SqliteTransaction)tx);
+            long existingTargetCategoryId = hasCategoryIdForMerge
+                ? await ScalarAsync(connection, tx, "SELECT COALESCE(CategoryId,0) FROM Tags WHERE Id=$id", ("$id", target))
+                : 0;
+            string existingTargetSource = await ScalarStringAsync(connection, tx, "SELECT COALESCE(Source,'') FROM Tags WHERE Id=$id", ("$id", target));
+            string existingTargetName = await ScalarStringAsync(connection, tx, "SELECT Name FROM Tags WHERE Id=$id", ("$id", target));
+            bool existingIsCategorizedCustom = existingTargetCategoryId > 0
+                || string.Equals(existingTargetSource, "User", StringComparison.OrdinalIgnoreCase);
+
+            if (!targetIncludedInSources && existingIsCategorizedCustom && input.CategoryId == UncategorizedCategoryId)
+                throw new InvalidOperationException($"已存在同名自定义标签「{existingTargetName}」，为保护现有自定义分类，禁止静默撞库覆盖；请修改目标名称或先将该标签一并选中后再合并。");
+
+            object effectiveCatValue = input.CategoryId != UncategorizedCategoryId
+                ? targetCategoryValue
+                : existingTargetCategoryId > 0
+                    ? existingTargetCategoryId
+                    : DBNull.Value;
+            if (hasCategoryIdForMerge)
+            {
+                await ExecuteAsync(connection, tx, "UPDATE Tags SET CategoryId=$category,Source=CASE WHEN $category IS NULL AND Source='NFO' THEN 'NFO' ELSE 'User' END,UpdatedAt=$at WHERE Id=$id", ("$category", effectiveCatValue), ("$at", Now()), ("$id", target));
+            }
+            else
+            {
+                await ExecuteAsync(connection, tx, "UPDATE Tags SET Source=CASE WHEN Source='NFO' THEN 'NFO' ELSE 'User' END,UpdatedAt=$at WHERE Id=$id", ("$at", Now()), ("$id", target));
+            }
         }
         bool hasExclusions = await SqlitePriority.TableExistsAsync(connection, "MovieTagExclusions", transaction: (SqliteTransaction)tx);
         string insertMergedSql = hasExclusions
@@ -811,7 +825,6 @@ public sealed class TagCatalogService(string databasePath)
         }
         await tx.CommitAsync(token);
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         return new(true, 0, movieCount > 0
             ? $"已删除标签「{name}」（已解除 {movieCount} 部影片关联），后续同步与 NFO 导入不会再自动复活。"
             : $"已删除标签「{name}」，后续同步与 NFO 导入不会再自动复活。");
@@ -848,7 +861,6 @@ public sealed class TagCatalogService(string databasePath)
         }
         await tx.CommitAsync(token);
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         return new(true, 0, movieCount > 0
             ? $"已删除自定义标签「{name}」（已解除 {movieCount} 部影片关联）。"
             : $"已删除自定义标签「{name}」。");
@@ -942,9 +954,38 @@ public sealed class TagCatalogService(string databasePath)
                     "SELECT COUNT(*) FROM Tags WHERE Id=$id AND Source IN ('User','LegacyLabel','NFO') AND Name NOT IN ('已收藏','我的收藏','新加入','五星','四星','三星','二星','一星')",
                     ("$id", targetId));
                 if (validTarget == 0) throw new InvalidOperationException("不能将合并结果覆盖到受保护的系统标签。");
-                await ExecuteAsync(connection, tx,
-                    "UPDATE Tags SET CategoryId=$cat,Source=CASE WHEN $cat IS NULL AND Source='NFO' THEN 'NFO' ELSE 'User' END,UpdatedAt=$at WHERE Id=$id",
-                    ("$cat", catParam), ("$at", Now()), ("$id", targetId));
+
+                bool targetIncludedInSources = loadedSources.Any(s => s.Kind == "tag" && s.Id == targetId);
+                bool hasCategoryIdForMerge = await SqlitePriority.ColumnExistsAsync(connection, "Tags", "CategoryId", token, (SqliteTransaction)tx);
+                long existingTargetCategoryId = hasCategoryIdForMerge
+                    ? await ScalarAsync(connection, tx, "SELECT COALESCE(CategoryId,0) FROM Tags WHERE Id=$id", ("$id", targetId))
+                    : 0;
+                string existingTargetSource = await ScalarStringAsync(connection, tx, "SELECT COALESCE(Source,'') FROM Tags WHERE Id=$id", ("$id", targetId));
+                string existingTargetName = await ScalarStringAsync(connection, tx, "SELECT Name FROM Tags WHERE Id=$id", ("$id", targetId));
+                bool existingIsCategorizedCustom = existingTargetCategoryId > 0
+                    || string.Equals(existingTargetSource, "User", StringComparison.OrdinalIgnoreCase);
+
+                if (!targetIncludedInSources && existingIsCategorizedCustom)
+                    throw new InvalidOperationException($"已存在同名自定义标签「{existingTargetName}」，为保护现有自定义分类，禁止静默撞库覆盖；请修改目标名称或先将该标签一并选中后再合并。");
+
+                // Preserve existing custom category when the user did not explicitly choose a replacement category.
+                object effectiveCatParam = resolvedCategoryId.HasValue
+                    ? resolvedCategoryId.Value
+                    : existingTargetCategoryId > 0
+                        ? existingTargetCategoryId
+                        : DBNull.Value;
+                if (hasCategoryIdForMerge)
+                {
+                    await ExecuteAsync(connection, tx,
+                        "UPDATE Tags SET CategoryId=$cat,Source=CASE WHEN $cat IS NULL AND Source='NFO' THEN 'NFO' ELSE 'User' END,UpdatedAt=$at WHERE Id=$id",
+                        ("$cat", effectiveCatParam), ("$at", Now()), ("$id", targetId));
+                }
+                else
+                {
+                    await ExecuteAsync(connection, tx,
+                        "UPDATE Tags SET Source=CASE WHEN Source='NFO' THEN 'NFO' ELSE 'User' END,UpdatedAt=$at WHERE Id=$id",
+                        ("$at", Now()), ("$id", targetId));
+                }
             }
             bool hasExclusions = await SqlitePriority.TableExistsAsync(connection, "MovieTagExclusions", token, (SqliteTransaction)tx);
             string at = Now();
@@ -996,7 +1037,6 @@ public sealed class TagCatalogService(string databasePath)
             : await ScalarAsync(connection, tx, "SELECT COUNT(*) FROM MovieTags WHERE TagId=$id", ("$id", targetId));
         await tx.CommitAsync(token);
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         return new(true, $"已将 {loadedSources.Count} 个标签合并到「{targetName}」（共关联 {finalCount} 部影片），后续同步与 NFO 导入将自动归并防复活。", targetKind, targetId, finalCount, loadedSources.Count);
     }
 
@@ -1008,12 +1048,35 @@ public sealed class TagCatalogService(string databasePath)
 
         await using (var connection = await OpenAsync(SqliteOpenMode.ReadOnly))
         {
+            bool hasIsPublicSpace = await SqlitePriority.ColumnExistsAsync(connection, "Libraries", "IsPublicSpace", token);
+            bool hasIsTmdbMovie = await SqlitePriority.ColumnExistsAsync(connection, "Libraries", "IsTmdbMovie", token);
+            string privateMovieCond = MetadataHealthDefinition.NotPublicOrCinemaMovie("pm", hasIsPublicSpace, hasIsTmdbMovie);
+            string excludePublicOnlyGenreSql = (hasIsPublicSpace || hasIsTmdbMovie)
+                ? $"""
+                   WHERE NOT (
+                       EXISTS(SELECT 1 FROM MovieGenres pmg JOIN Movies pm ON pm.Id = pmg.MovieId WHERE pmg.GenreId = g.Id AND NOT ({privateMovieCond}))
+                       AND NOT EXISTS(SELECT 1 FROM MovieGenres pmg2 JOIN Movies pm ON pm.Id = pmg2.MovieId WHERE pmg2.GenreId = g.Id AND ({privateMovieCond}))
+                   )
+                   """
+                : string.Empty;
+            string excludePublicOnlyTagSql = (hasIsPublicSpace || hasIsTmdbMovie)
+                ? $"""
+                   AND NOT (
+                       EXISTS(SELECT 1 FROM MovieTags pmt JOIN Movies pm ON pm.Id = pmt.MovieId WHERE pmt.TagId = t.Id AND NOT ({privateMovieCond}))
+                       AND NOT EXISTS(SELECT 1 FROM MovieTags pmt2 JOIN Movies pm ON pm.Id = pmt2.MovieId WHERE pmt2.TagId = t.Id AND ({privateMovieCond}))
+                   )
+                   """
+                : string.Empty;
+
             await using (var gCmd = connection.CreateCommand())
             {
-                gCmd.CommandText = """
-                    SELECT g.Id, g.Name, COUNT(DISTINCT mg.MovieId)
+                gCmd.CommandText = $"""
+                    SELECT g.Id, g.Name,
+                           COUNT(DISTINCT CASE WHEN pm.Id IS NOT NULL AND ({privateMovieCond}) THEN mg.MovieId END)
                       FROM Genres g
                       LEFT JOIN MovieGenres mg ON mg.GenreId = g.Id
+                      LEFT JOIN Movies pm ON pm.Id = mg.MovieId
+                     {excludePublicOnlyGenreSql}
                      GROUP BY g.Id, g.Name
                      ORDER BY g.Id
                     """;
@@ -1031,22 +1094,30 @@ public sealed class TagCatalogService(string databasePath)
             await using (var tCmd = connection.CreateCommand())
             {
                 tCmd.CommandText = hasCategoryIdCol
-                    ? """
-                        SELECT t.Id, t.Name, COUNT(DISTINCT mt.MovieId), t.CategoryId, COALESCE(c.Name, ''), COALESCE(c.IsSystem, 0), COALESCE(t.Source, '')
+                    ? $"""
+                        SELECT t.Id, t.Name,
+                               COUNT(DISTINCT CASE WHEN pm.Id IS NOT NULL AND ({privateMovieCond}) THEN mt.MovieId END),
+                               t.CategoryId, COALESCE(c.Name, ''), COALESCE(c.IsSystem, 0), COALESCE(t.Source, '')
                           FROM Tags t
                           LEFT JOIN MovieTags mt ON mt.TagId = t.Id
+                          LEFT JOIN Movies pm ON pm.Id = mt.MovieId
                           LEFT JOIN TagCategories c ON c.Id = t.CategoryId
                          WHERE t.Source IN ('User','LegacyLabel','NFO')
                            AND t.Name NOT IN ('已收藏','我的收藏','新加入')
+                           {excludePublicOnlyTagSql}
                          GROUP BY t.Id, t.Name, t.CategoryId, c.Name, c.IsSystem, t.Source
                          ORDER BY t.Id
                         """
-                    : """
-                        SELECT t.Id, t.Name, COUNT(DISTINCT mt.MovieId), NULL, '', 0, COALESCE(t.Source, '')
+                    : $"""
+                        SELECT t.Id, t.Name,
+                               COUNT(DISTINCT CASE WHEN pm.Id IS NOT NULL AND ({privateMovieCond}) THEN mt.MovieId END),
+                               NULL, '', 0, COALESCE(t.Source, '')
                           FROM Tags t
                           LEFT JOIN MovieTags mt ON mt.TagId = t.Id
+                          LEFT JOIN Movies pm ON pm.Id = mt.MovieId
                          WHERE t.Source IN ('User','LegacyLabel','NFO')
                            AND t.Name NOT IN ('已收藏','我的收藏','新加入')
+                           {excludePublicOnlyTagSql}
                          GROUP BY t.Id, t.Name, t.Source
                          ORDER BY t.Id
                         """;
@@ -1060,14 +1131,18 @@ public sealed class TagCatalogService(string databasePath)
                         continue;
                     long? rawCatId = reader.IsDBNull(3) ? null : reader.GetInt64(3);
                     string catName = reader.IsDBNull(4) ? "" : reader.GetString(4).Trim();
+                    string tagSource = reader.IsDBNull(6) ? "" : reader.GetString(6).Trim();
                     bool hasValidCategory = rawCatId is > 0 && catName.Length > 0;
-                    if (hasValidCategory)
+                    if (!hasValidCategory && string.Equals(tagSource, "NFO", StringComparison.OrdinalIgnoreCase))
                     {
-                        customItems.Add(new("tag", reader.GetInt64(0), name, reader.GetInt64(2), rawCatId, catName, "custom_tag"));
+                        nfoItems.Add(new("tag", reader.GetInt64(0), name, reader.GetInt64(2), null, "NFO 导入（未分类）", "nfo_tag"));
                     }
                     else
                     {
-                        nfoItems.Add(new("tag", reader.GetInt64(0), name, reader.GetInt64(2), null, "NFO 导入（未分类）", "nfo_tag"));
+                        customItems.Add(new("tag", reader.GetInt64(0), name, reader.GetInt64(2),
+                            hasValidCategory ? rawCatId : null,
+                            hasValidCategory ? catName : "我的标签（未分类）",
+                            "custom_tag"));
                     }
                 }
             }
@@ -1398,7 +1473,7 @@ public sealed class TagCatalogService(string databasePath)
 
     private async Task<SqliteConnection> OpenAsync(SqliteOpenMode mode = SqliteOpenMode.ReadWrite)
     {
-        var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = mode, Cache = SqliteCacheMode.Private }.ToString());
+        var c = SqliteQueryHelpers.CreateConnection(databasePath, mode);
         await c.OpenAsync();
         await SqlitePriority.ConfigureForegroundConnectionAsync(c, mode);
         return c;

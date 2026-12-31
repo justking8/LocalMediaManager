@@ -288,7 +288,7 @@ public sealed class ImageAssetService(string databasePath, string imageRoot, Cov
         command.CommandText = $"""
             SELECT Id,ImageType,Ownership,IsLocked,IsDerived,IsPrimary,ValidationStatus,
                    COALESCE(Width,0),COALESCE(Height,0),COALESCE(FileSize,0),SourceProvider,DownloadedAt
-                   ,FilePath,FileHash{captureCol}
+                   ,FilePath,FileHash{captureCol},SourceUrl
               FROM Images
              WHERE MovieId=$movie AND {DisplayImagePredicate}
              ORDER BY CASE WHEN ImageType='Screenshot' AND (IsLocked=1 OR Ownership='User') THEN 1 ELSE 0 END DESC,
@@ -297,7 +297,7 @@ public sealed class ImageAssetService(string databasePath, string imageRoot, Cov
             """;
         command.Parameters.AddWithValueSafe("$movie", movieId);
         var items = new List<ImageAssetDto>();
-        var assetFiles = new List<(string Type, string? FilePath, string? Provider)>();
+        var assetFiles = new List<(string Type, string? FilePath, string? Provider, string? SourceUrl)>();
         await using (SqliteDataReader reader = await command.ExecuteReaderAsync(cancellationToken)) {
             while (await reader.ReadAsync(cancellationToken)) {
                 long id = reader.GetInt64(0);
@@ -306,9 +306,10 @@ public sealed class ImageAssetService(string databasePath, string imageRoot, Cov
                 string? provider = reader.IsDBNull(10) ? null : reader.GetString(10);
                 string? fileHash = reader.IsDBNull(13) ? null : reader.GetString(13);
                 double? captureSeconds = reader.IsDBNull(14) ? null : reader.GetDouble(14);
+                string? sourceUrl = reader.IsDBNull(15) ? null : reader.GetString(15);
                 if (captureSeconds is null && filePath is not null)
                     captureSeconds = TryParseCaptureSecondsFromPath(filePath);
-                assetFiles.Add((type, filePath, provider));
+                assetFiles.Add((type, filePath, provider, sourceUrl));
                 bool isGif = string.Equals(type, "Gif", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(Path.GetExtension(filePath ?? string.Empty), ".gif", StringComparison.OrdinalIgnoreCase);
                 items.Add(new(id, type, $"{bridgeUrl}/api/image-assets/{id}/content",
@@ -322,7 +323,7 @@ public sealed class ImageAssetService(string databasePath, string imageRoot, Cov
         }
         // Validate current files only after closing the reader: a NAS/bind
         // mount probe must not hold a SQLite read snapshot across file IO.
-        var evaluated = new List<(ImageAssetDto Item, bool IsUsable, bool IsLegacy)>(items.Count);
+        var evaluated = new List<(ImageAssetDto Item, bool IsUsable, bool IsLegacy, string PreviewSortKey, int OriginalOrder)>(items.Count);
         var usableCurrentTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var usableLegacyTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var legacyTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -330,6 +331,7 @@ public sealed class ImageAssetService(string databasePath, string imageRoot, Cov
             ImageAssetDto item = items[i];
             string? filePath = assetFiles[i].FilePath;
             string? provider = assetFiles[i].Provider;
+            string? sourceUrl = assetFiles[i].SourceUrl;
             bool isLegacy = string.Equals(provider, "LegacyFile", StringComparison.OrdinalIgnoreCase);
             bool fileExists = filePath is not null && MediaStoragePathCompatibility.Exists(filePath, imageRoot);
             // A row whose file disappeared must never keep claiming "Valid" to the UI.
@@ -345,16 +347,44 @@ public sealed class ImageAssetService(string databasePath, string imageRoot, Cov
             } else if (isUsable) {
                 usableCurrentTypes.Add(dto.Type);
             }
-            evaluated.Add((dto, isUsable, isLegacy));
+            string previewSortKey = string.Equals(dto.Type, "Preview", StringComparison.OrdinalIgnoreCase)
+                ? LocalMediaManager.Migration.NaturalFileNameComparer.EffectivePreviewSortName(filePath, sourceUrl, provider)
+                : string.Empty;
+            evaluated.Add((dto, isUsable, isLegacy, previewSortKey, i));
         }
-        return evaluated.Where(entry => {
+        var filtered = evaluated.Where(entry => {
             if (entry.IsLegacy) return !usableCurrentTypes.Contains(entry.Item.Type);
             if (entry.IsUsable) return true;
             // A broken/missing current-provider row must not shadow a usable
             // current-provider row or a legacy fallback of the same type. Keep
             // it visible with its honest status only when nothing better exists.
             return !usableCurrentTypes.Contains(entry.Item.Type) && !legacyTypes.Contains(entry.Item.Type);
-        }).Select(entry => entry.Item).ToArray();
+        }).ToList();
+
+        // Sort Preview/still items naturally by file name (or original LocalSidecar SourceUrl)
+        // within each (Locked, Primary) tier so 1.jpg..18.jpg and ABC-01..ABC-18 always display in true order.
+        var previewPositions = new List<int>();
+        var previewEntries = new List<(ImageAssetDto Item, bool IsUsable, bool IsLegacy, string PreviewSortKey, int OriginalOrder)>();
+        for (int i = 0; i < filtered.Count; i++) {
+            if (string.Equals(filtered[i].Item.Type, "Preview", StringComparison.OrdinalIgnoreCase)) {
+                previewPositions.Add(i);
+                previewEntries.Add(filtered[i]);
+            }
+        }
+        if (previewEntries.Count > 1) {
+            previewEntries.Sort((a, b) => {
+                int lockCmp = b.Item.Locked.CompareTo(a.Item.Locked);
+                if (lockCmp != 0) return lockCmp;
+                int primaryCmp = b.Item.Primary.CompareTo(a.Item.Primary);
+                if (primaryCmp != 0) return primaryCmp;
+                int nameCmp = LocalMediaManager.Migration.NaturalFileNameComparer.Instance.Compare(a.PreviewSortKey, b.PreviewSortKey);
+                if (nameCmp != 0) return nameCmp;
+                return a.Item.Id.CompareTo(b.Item.Id);
+            });
+            for (int k = 0; k < previewPositions.Count; k++)
+                filtered[previewPositions[k]] = previewEntries[k];
+        }
+        return filtered.Select(entry => entry.Item).ToArray();
     }
 
     private static readonly System.Text.RegularExpressions.Regex LegacyPlayerShotSecondsRegex =

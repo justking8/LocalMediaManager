@@ -66,7 +66,6 @@ public sealed class MovieGroupingWorkflowService(string databasePath)
         long audit = await AuditAsync(connection, transaction, "MovieGroupRemove", groupId, new { groupId, movieId });
         await transaction.CommitAsync();
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         return new(true, groupId, audit, count <= 2 ? "影片分组已解除。影片和文件均保留。" : "影片已从分组中解除。影片和文件均保留。");
     }
 
@@ -80,7 +79,6 @@ public sealed class MovieGroupingWorkflowService(string databasePath)
         long audit = await AuditAsync(connection, transaction, "MovieGroupDelete", groupId, new { groupId, count });
         await transaction.CommitAsync();
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         return new(true, groupId, audit, "影片分组已删除；影片和实体文件均保留。");
     }
 
@@ -112,7 +110,6 @@ public sealed class MovieGroupingWorkflowService(string databasePath)
         long audit = await AuditAsync(connection, transaction, append ? "MovieGroupAdd" : "MovieGroupCreate", target, new { GroupId = target, MovieIds = movies, CanonicalMovieId = canonical });
         await transaction.CommitAsync();
         LibraryCacheVersion.BumpMetadata(databasePath);
-        SmartOrganizationReader.Invalidate(databasePath);
         return new(true, target, audit, append ? "影片已加入分组；原影片和文件均保留。" : "影片分组已创建；原影片和文件均保留。");
     }
 
@@ -141,7 +138,7 @@ public sealed class MovieGroupingWorkflowService(string databasePath)
 
     private async Task<SqliteConnection> OpenAsync(SqliteOpenMode mode = SqliteOpenMode.ReadWrite)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = mode, Cache = SqliteCacheMode.Private }.ToString());
+        var connection = SqliteQueryHelpers.CreateConnection(databasePath, mode);
         await connection.OpenAsync();
         await SqlitePriority.ConfigureForegroundConnectionAsync(connection, mode);
         return connection;

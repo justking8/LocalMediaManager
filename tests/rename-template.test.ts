@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { readSettingsBundle } from './_helpers/readSplitSource.ts'
 import test from 'node:test'
 import {
   CODED_RENAME_TOKENS,
@@ -58,7 +59,7 @@ test('MovieWallBatchControls opens RenamePreviewDialog in-place and OrganizerPag
 })
 
 test('SettingsPage streamlines rename section, merges noise switches, and preserves empty uncoded template', () => {
-  const settingsSource = readFileSync(resolve('src/pages/SettingsPage.tsx'), 'utf8')
+  const settingsSource = readSettingsBundle()
   assert.match(settingsSource, /value\.uncodedTemplate \?\?/)
   assert.match(settingsSource, /自动清理片名杂质/)
   assert.doesNotMatch(settingsSource, /去除标题两边空格/)

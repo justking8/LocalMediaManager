@@ -9,7 +9,7 @@ namespace LocalMediaManager.Bridge;
 public sealed record DuplicateDeleteGroupCommand(string GroupKey, long KeepMovieId, IReadOnlyList<long> CandidateMovieIds);
 public sealed record DuplicateDeletePlanCommand(IReadOnlyList<DuplicateDeleteGroupCommand> Groups, string Mode = "permanent", bool DeleteDatabaseInfo = true);
 public sealed record DuplicateDeleteExecuteRequest(IReadOnlyList<DuplicateDeleteGroupCommand> Groups, string Mode, bool DeleteDatabaseInfo,
-    string ConfirmationToken, bool ConfirmOriginalMedia = false, int? ConfirmCount = null);
+    string ConfirmationToken, bool ConfirmOriginalMedia = false, int? ConfirmCount = null, bool ConfirmHighRisk = false);
 public sealed record DuplicateDeletePreview(SafeDeletePreview SafeDelete, IReadOnlyList<DuplicateMergePreview> Merges,
     bool CanExecute, string ConfirmationToken, IReadOnlyList<string> Warnings, IReadOnlyList<string> Blockers);
 public sealed record DuplicateMergePreview(string GroupKey, long KeepMovieId, IReadOnlyList<long> DeleteMovieIds,
@@ -17,7 +17,7 @@ public sealed record DuplicateMergePreview(string GroupKey, long KeepMovieId, IR
     IReadOnlyList<string> TagsToMerge, long PlayCountToApply, string? LastPlayedAtToApply, bool NotesConflict,
     string? NotesConflictDetail, IReadOnlyList<string> Warnings);
 
-public sealed class DuplicateOrganizerWorkflowService(string databasePath, SafeDeleteWorkflowService safeDelete)
+public sealed class DuplicateOrganizerWorkflowService(string databasePath, SafeDeleteWorkflowService safeDelete, IMovieNumberExtractor? numberExtractor = null)
 {
     private readonly ConcurrentDictionary<string, (DuplicateDeletePreview Preview, DateTimeOffset Expires)> confirmations = new();
 
@@ -59,6 +59,12 @@ public sealed class DuplicateOrganizerWorkflowService(string databasePath, SafeD
             "执行前会校验一次性确认计划；重复范围或用户资料变化时需重新预览。",
             "每个成功删除的候选会在同一数据库事务中合并收藏、评分、标签、播放次数、最后播放时间和无冲突备注；冲突时保留候选资料等待处理。"
         };
+        foreach (DuplicateMergePreview merge in merges) {
+            foreach (string w in merge.Warnings) {
+                if (w.StartsWith("高危提醒：", StringComparison.Ordinal))
+                    warnings.Insert(0, $"{merge.GroupKey}: {w}");
+            }
+        }
         warnings.AddRange(safePreview.Warnings);
         string confirmationToken = Token(groups, safePreview, merges);
         var result = new DuplicateDeletePreview(safePreview, merges, blockers.Count == 0, confirmationToken, warnings, blockers);
@@ -88,6 +94,9 @@ public sealed class DuplicateOrganizerWorkflowService(string databasePath, SafeD
         }
         VerifyToken(preview.ConfirmationToken, request.ConfirmationToken);
         if (!preview.CanExecute) throw new InvalidOperationException("重复处理预览存在阻塞项，请重新预览后再执行。");
+        bool hasHighRiskWarning = preview.Warnings.Any(w => w.Contains("高危提醒", StringComparison.Ordinal));
+        if (hasHighRiskWarning && !request.ConfirmHighRisk)
+            throw new UnauthorizedAccessException("该删除计划包含高危串号或跨版本提醒，必须在确认弹窗中显式确认高危风险后才能执行。");
 
         long[] deleteIds = preview.Merges.SelectMany(merge => merge.DeleteMovieIds).Distinct().Order().ToArray();
         if (!confirmations.TryRemove(request.ConfirmationToken, out _))
@@ -150,6 +159,25 @@ public sealed class DuplicateOrganizerWorkflowService(string databasePath, SafeD
             }
         }
 
+        var fileInfoByMovie = new Dictionary<long, (string FileName, string FilePath, string Edition)>();
+        bool hasEditionCol = await SqlitePriority.ColumnExistsAsync(connection, "MediaFiles", "Edition", token);
+        string editionSelect = hasEditionCol ? "COALESCE(Edition,'')" : "''";
+        await using (SqliteCommand fileCommand = connection.CreateCommand()) {
+            fileCommand.CommandText = $"""
+                SELECT MovieId, COALESCE(FileName,''), COALESCE(FilePath,''), {editionSelect}
+                  FROM MediaFiles
+                 WHERE MovieId IN (SELECT value FROM json_each($ids))
+                   AND MediaType='Video' AND COALESCE(ExistsState,'')<>'Missing'
+                 ORDER BY IsPrimary DESC, Id ASC
+                """;
+            fileCommand.Parameters.AddWithValueSafe("$ids", idsJson);
+            await using SqliteDataReader reader = await fileCommand.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token)) {
+                long movieId = reader.GetInt64(0);
+                fileInfoByMovie.TryAdd(movieId, (reader.GetString(1), reader.GetString(2), reader.GetString(3)));
+            }
+        }
+
         var results = new List<DuplicateMergePreview>(groups.Count);
         foreach (DuplicateDeleteGroupCommand group in groups) {
             long[] movieIds = group.CandidateMovieIds.Append(group.KeepMovieId).Distinct().Order().ToArray();
@@ -184,6 +212,39 @@ public sealed class DuplicateOrganizerWorkflowService(string databasePath, SafeD
             List<string> tags = tagSet.Order(StringComparer.OrdinalIgnoreCase).ToList();
 
             var warnings = new List<string>();
+            bool samePhysicalPath = fileInfoByMovie.TryGetValue(group.KeepMovieId, out var keepFile)
+                && !string.IsNullOrWhiteSpace(keepFile.FilePath)
+                && deleteIds.All(delId => fileInfoByMovie.TryGetValue(delId, out var df)
+                    && string.Equals(df.FilePath, keepFile.FilePath, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal));
+
+            if (!samePhysicalPath) {
+                string? keepFileCode = fileInfoByMovie.TryGetValue(group.KeepMovieId, out var kf)
+                    ? ProductReader.ExtractFilenameCodeForDuplicateGuard(kf.FileName, kf.FilePath, numberExtractor)
+                    : null;
+                var conflictingDeleteCodes = new List<string>();
+                foreach (long delId in deleteIds) {
+                    if (!fileInfoByMovie.TryGetValue(delId, out var delFile)) continue;
+                    string? delCode = ProductReader.ExtractFilenameCodeForDuplicateGuard(delFile.FileName, delFile.FilePath, numberExtractor);
+                    if (!string.IsNullOrWhiteSpace(keepFileCode) && !string.IsNullOrWhiteSpace(delCode)
+                        && !ProductReader.AreDuplicateCodesEquivalent(keepFileCode, delCode, numberExtractor)
+                        && !conflictingDeleteCodes.Contains(delCode, StringComparer.OrdinalIgnoreCase)) {
+                        conflictingDeleteCodes.Add(delCode);
+                    }
+                }
+                if (conflictingDeleteCodes.Count > 0) {
+                    warnings.Add($"高危提醒：保留项文件名番号（{keepFileCode}）与待删项文件名番号（{string.Join(" / ", conflictingDeleteCodes)}）不一致，疑似刮削串号而非重复影片，请先核对后再决定是否删除！");
+                }
+
+                string[] editionBuckets = movieIds
+                    .Select(id => {
+                        fileInfoByMovie.TryGetValue(id, out var fi);
+                        return ProductReader.ClassifyEffectiveEditionBucket(fi.Edition, fi.FileName, fi.FilePath, tagsByMovie.GetValueOrDefault(id));
+                    })
+                    .ToArray();
+                if (editionBuckets.Any(b => b is "uncensored" or "cracked") && editionBuckets.Distinct(StringComparer.Ordinal).Count() >= 2) {
+                    warnings.Add("高危提醒：该重复组包含不同版本（如无码 / AI-破解 / 有码），继续删除会永久移除另一个版本，请仔细确认保留项！");
+                }
+            }
             if (favorite && !keep.Favorite) warnings.Add("任一候选已收藏，保留项将设为收藏。");
             if (tags.Count > 0) warnings.Add("自定义标签将取并集并绑定到保留项。");
             if (playCount > keep.PlayCount) warnings.Add("播放次数将合并到保留项。");
@@ -230,7 +291,7 @@ public sealed class DuplicateOrganizerWorkflowService(string databasePath, SafeD
 
     private async Task<SqliteConnection> OpenAsync(SqliteOpenMode mode, CancellationToken token)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = mode, Cache = SqliteCacheMode.Private }.ToString());
+        var connection = SqliteQueryHelpers.CreateConnection(databasePath, mode);
         await connection.OpenAsync(token);
         await SqlitePriority.ConfigureForegroundConnectionAsync(connection, mode, token,
             busyTimeoutOverrideMs: mode == SqliteOpenMode.ReadOnly ? null : 5000);

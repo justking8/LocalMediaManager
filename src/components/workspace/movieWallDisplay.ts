@@ -13,6 +13,8 @@ export interface MovieWallDisplaySettings {
   coverCropMode: 'AutoFace' | 'Left' | 'Center' | 'Right'
   browseMode?: MovieWallBrowseMode
   cardScale?: number
+  showCardBadges?: boolean
+  showCardActors?: boolean
 }
 
 export const MOVIE_WALL_DISPLAY_UPDATED_EVENT = 'lmm:movie-wall-display-updated'
@@ -29,6 +31,8 @@ export const defaultMovieWallDisplay: MovieWallDisplaySettings = {
   coverCropMode: 'AutoFace',
   browseMode: 'pagination',
   cardScale: MOVIE_WALL_CARD_SCALE_DEFAULT,
+  showCardBadges: true,
+  showCardActors: true,
 }
 
 export const movieWallAspectRatio: Record<MovieWallPosterOrientation, string> = {
@@ -94,6 +98,8 @@ export function normalizeMovieWallDisplay(value?: Partial<MovieWallDisplaySettin
     coverCropMode,
     browseMode: value?.browseMode === 'waterfall' ? 'waterfall' : 'pagination',
     cardScale,
+    showCardBadges: value?.showCardBadges !== false,
+    showCardActors: value?.showCardActors !== false,
   }
 }
 

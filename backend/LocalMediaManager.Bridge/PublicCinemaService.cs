@@ -428,11 +428,11 @@ public sealed class PublicCinemaService(string databasePath)
         }
 
         // Stills / Previews / Fanart / Screenshots belonging strictly to this public movie
-        var stills = new List<PublicCinemaStillDto>();
+        var rawStills = new List<(long Id, string Type, int TypeOrder, string SortName)>();
         await using (SqliteCommand sCmd = conn.CreateCommand())
         {
             sCmd.CommandText = """
-                SELECT Id, ImageType
+                SELECT Id, ImageType, COALESCE(FilePath,''), COALESCE(SourceUrl,''), COALESCE(SourceProvider,'')
                   FROM Images
                  WHERE MovieId = $id
                    AND ActorId IS NULL
@@ -440,16 +440,35 @@ public sealed class PublicCinemaService(string databasePath)
                    AND trim(COALESCE(FilePath,'')) <> ''
                    AND COALESCE(ValidationStatus,'') NOT IN ('Missing','Corrupt','Invalid')
                  ORDER BY CASE ImageType WHEN 'Fanart' THEN 0 WHEN 'Preview' THEN 1 ELSE 2 END, Id ASC
-                 LIMIT 16
                 """;
             sCmd.Parameters.AddWithValueSafe("$id", id);
             await using SqliteDataReader r = await sCmd.ExecuteReaderAsync(token);
             while (await r.ReadAsync(token))
             {
                 long imgId = r.GetInt64(0);
-                stills.Add(new(imgId, r.GetString(1), $"/api/public-cinema/image-assets/{imgId}/content"));
+                string imgType = r.GetString(1);
+                int typeOrder = imgType == "Fanart" ? 0 : imgType == "Preview" ? 1 : 2;
+                string sortName = imgType == "Preview"
+                    ? LocalMediaManager.Migration.NaturalFileNameComparer.EffectivePreviewSortName(r.GetString(2), r.GetString(3), r.GetString(4))
+                    : string.Empty;
+                rawStills.Add((imgId, imgType, typeOrder, sortName));
             }
         }
+        rawStills.Sort((a, b) =>
+        {
+            int tCmp = a.TypeOrder.CompareTo(b.TypeOrder);
+            if (tCmp != 0) return tCmp;
+            if (a.TypeOrder == 1)
+            {
+                int nCmp = LocalMediaManager.Migration.NaturalFileNameComparer.Instance.Compare(a.SortName, b.SortName);
+                if (nCmp != 0) return nCmp;
+            }
+            return a.Id.CompareTo(b.Id);
+        });
+        var stills = rawStills
+            .Take(16)
+            .Select(s => new PublicCinemaStillDto(s.Id, s.Type, $"/api/public-cinema/image-assets/{s.Id}/content"))
+            .ToList();
 
         // Public-library-scoped MediaFiles (ZERO raw FilePath returned!)
         var mediaFiles = new List<PublicCinemaMediaFileDto>();
@@ -838,11 +857,8 @@ public sealed class PublicCinemaService(string databasePath)
 
     private static string FormatResolution(int width, int height)
     {
-        if (height >= 2000 || width >= 3600) return "4K";
-        if (height >= 1300 || width >= 2400) return "2K";
-        if (height >= 900 || width >= 1600) return "1080P";
-        if (height >= 600 || width >= 1100) return "720P";
-        return height > 0 ? $"{height}P" : "HD";
+        (_, string label) = ProductReader.ClassifyCardResolution(width, height, string.Empty);
+        return string.IsNullOrEmpty(label) ? "HD" : label;
     }
 
     private static string EscapeLike(string value) =>

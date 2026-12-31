@@ -29,7 +29,10 @@ public sealed class AutomationPlanStore
         (AutomationSchedulerCore.CleanupPlanKey, "default", "daily", "11:00", 127),
         (AutomationSchedulerCore.HealthCheckPlanKey, "incremental", "daily", "01:30", 127),
         (AutomationSchedulerCore.HealthCheckPlanKey, "full", "weekly", "01:30", 64),
+        (AutomationSchedulerCore.DatabaseBackupPlanKey, "default", "daily", "10:00", 127),
     ];
+
+    private const string BackupNightDefaultMigratedKey = "automation.backupNightDefaultMigrated.v1";
 
     private readonly string databasePath;
     public AutomationPlanStore(string databasePath) => this.databasePath = databasePath;
@@ -236,6 +239,59 @@ public sealed class AutomationPlanStore
                 """;
             await normalizeDisabledSchedules.ExecuteNonQueryAsync(token);
         }
+        // One-time migration for existing databases still on the untouched factory default 10:00 daytime backup:
+        // align it with the 01:05-02:10 night maintenance window (01:55) so NAS disks stay asleep during the day.
+        if (await SqlitePriority.TableExistsAsync(c, "AppSettings", token, tx))
+        {
+            string? migratedRaw;
+            await using (SqliteCommand checkMig = c.CreateCommand())
+            {
+                checkMig.Transaction = tx;
+                checkMig.CommandText = "SELECT ValueJson FROM AppSettings WHERE Key=$k LIMIT 1";
+                checkMig.Parameters.AddWithValueSafe("$k", BackupNightDefaultMigratedKey);
+                migratedRaw = Convert.ToString(await checkMig.ExecuteScalarAsync(token));
+            }
+            bool alreadyMigrated = string.Equals(migratedRaw?.Trim(), "true", StringComparison.OrdinalIgnoreCase);
+            if (!alreadyMigrated)
+            {
+                AutomationScheduleDefinition? nightBackup = AutomationSchedulerCore.FindBuiltInSchedule(
+                    AutomationSchedulerCore.DatabaseBackupPlanKey, "default");
+                if (nightBackup?.RunAt is { } targetRunAt)
+                {
+                    DateTimeOffset? nextNight = AutomationSchedulerCore.GetNextOccurrence(nightBackup, nowUtc);
+                    await using SqliteCommand shiftBackup = c.CreateCommand();
+                    shiftBackup.Transaction = tx;
+                    shiftBackup.CommandText = """
+                        UPDATE AutomationPlanSchedules
+                           SET RunAt=$newRunAt,
+                               NextRunAt=CASE WHEN IsEnabled=1 THEN $next ELSE NextRunAt END
+                         WHERE PlanId=(SELECT Id FROM AutomationPlans WHERE PlanKey=$planKey AND IsBuiltIn=1 LIMIT 1)
+                           AND ScheduleKey='default'
+                           AND ScheduleKind='daily'
+                           AND RunAt='10:00'
+                           AND DaysOfWeekMask=127
+                           AND (
+                               (LastRunAt IS NULL AND (CreatedAt = UpdatedAt OR UpdatedAt = (SELECT UpdatedAt FROM AutomationPlans WHERE Id = AutomationPlanSchedules.PlanId)))
+                               OR (LastRunAt IS NOT NULL AND LastRunAt = UpdatedAt)
+                           )
+                        """;
+                    shiftBackup.Parameters.AddWithValueSafe("$newRunAt", targetRunAt.ToString("HH:mm"));
+                    shiftBackup.Parameters.AddWithValueSafe("$next", (object?)nextNight?.ToString("O") ?? DBNull.Value);
+                    shiftBackup.Parameters.AddWithValueSafe("$planKey", AutomationSchedulerCore.DatabaseBackupPlanKey);
+                    await shiftBackup.ExecuteNonQueryAsync(token);
+                }
+                await using SqliteCommand markMig = c.CreateCommand();
+                markMig.Transaction = tx;
+                markMig.CommandText = """
+                    INSERT INTO AppSettings(Key,ValueJson,ValueType,UpdatedAt)
+                    VALUES($k,'true','boolean',$at)
+                    ON CONFLICT(Key) DO UPDATE SET ValueJson='true', UpdatedAt=excluded.UpdatedAt
+                    """;
+                markMig.Parameters.AddWithValueSafe("$k", BackupNightDefaultMigratedKey);
+                markMig.Parameters.AddWithValueSafe("$at", at);
+                await markMig.ExecuteNonQueryAsync(token);
+            }
+        }
         await tx.CommitAsync(token);
     }
 
@@ -346,13 +402,13 @@ public sealed class AutomationPlanStore
         await using SqliteConnection c = await OpenAsync(token);
         if (!await SqlitePriority.TableExistsAsync(c, "Tasks", token)) return;
         await using SqliteCommand q = c.CreateCommand();
-        q.CommandText = """
+        q.CommandText = $"""
             UPDATE AutomationPlanRuns
                SET FinishedAt = (
                        SELECT t.CompletedAt
                          FROM Tasks t
                         WHERE t.Id = AutomationPlanRuns.TaskId
-                          AND t.Status IN ('Completed','CompletedWithErrors','CompletedWithWarnings','NoResult','Blocked','Failed','Cancelled')
+                          AND t.Status IN {TaskLifecycleCatalog.TerminalStatusesSql}
                           AND t.CompletedAt IS NOT NULL
                    ),
                    UpdatedAt = $at
@@ -361,7 +417,7 @@ public sealed class AutomationPlanStore
                    SELECT 1
                      FROM Tasks t
                     WHERE t.Id = AutomationPlanRuns.TaskId
-                      AND t.Status IN ('Completed','CompletedWithErrors','CompletedWithWarnings','NoResult','Blocked','Failed','Cancelled')
+                      AND t.Status IN {TaskLifecycleCatalog.TerminalStatusesSql}
                       AND t.CompletedAt IS NOT NULL
                       AND (AutomationPlanRuns.FinishedAt IS NULL OR julianday(t.CompletedAt) > julianday(AutomationPlanRuns.FinishedAt))
                )
@@ -376,10 +432,10 @@ public sealed class AutomationPlanStore
         await using SqliteConnection c = await OpenAsync(token);
         if (!await SqlitePriority.TableExistsAsync(c, "Tasks", token)) return null;
         await using SqliteCommand q = c.CreateCommand();
-        q.CommandText = """
+        q.CommandText = $"""
             SELECT COUNT(*),
-                   SUM(CASE WHEN Status IN ('Completed','CompletedWithErrors','CompletedWithWarnings','NoResult','Blocked','Failed','Cancelled') THEN 1 ELSE 0 END),
-                   MAX(CASE WHEN Status IN ('Completed','CompletedWithErrors','CompletedWithWarnings','NoResult','Blocked','Failed','Cancelled') THEN CompletedAt ELSE NULL END)
+                   SUM(CASE WHEN Status IN {TaskLifecycleCatalog.TerminalStatusesSql} THEN 1 ELSE 0 END),
+                   MAX(CASE WHEN Status IN {TaskLifecycleCatalog.TerminalStatusesSql} THEN CompletedAt ELSE NULL END)
               FROM Tasks
              WHERE Id IN (SELECT value FROM json_each($ids))
             """;
@@ -398,17 +454,78 @@ public sealed class AutomationPlanStore
         q.Parameters.AddWithValueSafe("$last", Now()); q.Parameters.AddWithValueSafe("$occurrence", occurrenceKey); q.Parameters.AddWithValueSafe("$next", (object?)nextRunAt?.ToString("O") ?? DBNull.Value); q.Parameters.AddWithValueSafe("$status", status); q.Parameters.AddWithValueSafe("$task", (object?)taskId ?? DBNull.Value); q.Parameters.AddWithValueSafe("$id", scheduleId); await q.ExecuteNonQueryAsync(token);
     }
 
+    public async Task AdvanceSkippedScheduleAsync(long scheduleId, string occurrenceKey, DateTimeOffset? nextRunAt, CancellationToken token = default)
+    {
+        await using SqliteConnection c = await OpenAsync(token);
+        await using SqliteCommand q = c.CreateCommand();
+        q.CommandText = "UPDATE AutomationPlanSchedules SET LastOccurrenceKey=$occurrence, NextRunAt=$next WHERE Id=$id";
+        q.Parameters.AddWithValueSafe("$occurrence", occurrenceKey);
+        q.Parameters.AddWithValueSafe("$next", (object?)nextRunAt?.ToString("O") ?? DBNull.Value);
+        q.Parameters.AddWithValueSafe("$id", scheduleId);
+        await q.ExecuteNonQueryAsync(token);
+    }
+
+    public async Task<int> ReadBackupFrequencyDaysAsync(CancellationToken token = default)
+    {
+        await using SqliteConnection c = await OpenAsync(token);
+        if (!await SqlitePriority.TableExistsAsync(c, "AppSettings", token))
+            return SettingsDefaults.Unified.DataBackup.FrequencyDays;
+        await using SqliteCommand q = c.CreateCommand();
+        q.CommandText = "SELECT ValueJson FROM AppSettings WHERE Key='dataBackup.frequencyDays' LIMIT 1";
+        string? raw = Convert.ToString(await q.ExecuteScalarAsync(token));
+        if (string.IsNullOrWhiteSpace(raw))
+            return SettingsDefaults.Unified.DataBackup.FrequencyDays;
+        try {
+            int parsed = System.Text.Json.JsonSerializer.Deserialize<int>(raw);
+            return parsed is 1 or 7 ? parsed : 3;
+        } catch (System.Text.Json.JsonException) {
+            return SettingsDefaults.Unified.DataBackup.FrequencyDays;
+        }
+    }
+
+    public async Task RefreshDatabaseBackupNextRunAsync(int frequencyDays, CancellationToken token = default)
+    {
+        IReadOnlyList<AutomationPlan> plans = await ReadPlansAsync(token);
+        AutomationPlan? backupPlan = plans.FirstOrDefault(p =>
+            p.PlanKey.Equals(AutomationSchedulerCore.DatabaseBackupPlanKey, StringComparison.OrdinalIgnoreCase));
+        AutomationSchedule? schedule = backupPlan?.Schedules.FirstOrDefault();
+        if (backupPlan is null || schedule is null || !backupPlan.IsEnabled || !schedule.IsEnabled) return;
+        AutomationScheduleDefinition definition = new(
+            backupPlan.PlanKey,
+            schedule.ScheduleKey,
+            schedule.Name,
+            schedule.ScheduleKind switch {
+                "interval" => AutomationScheduleKind.Interval,
+                "daily" => AutomationScheduleKind.DailyLocalTime,
+                "weekly" => AutomationScheduleKind.WeeklyLocalTime,
+                _ => AutomationScheduleKind.Manual,
+            },
+            schedule.IntervalMinutes is { } m ? TimeSpan.FromMinutes(m) : null,
+            TimeOnly.TryParse(schedule.RunAt, out TimeOnly t) ? t : null,
+            schedule.DaysOfWeekMask);
+        DateTimeOffset? lastCompleted = string.Equals(schedule.LastStatus, "Completed", StringComparison.OrdinalIgnoreCase)
+            ? schedule.LastRunAt
+            : null;
+        DateTimeOffset? next = AutomationSchedulerCore.GetNextBackupOccurrence(definition, DateTimeOffset.UtcNow, lastCompleted, frequencyDays);
+        await using SqliteConnection c = await OpenAsync(token);
+        await using SqliteCommand q = c.CreateCommand();
+        q.CommandText = "UPDATE AutomationPlanSchedules SET NextRunAt=$next WHERE Id=$id";
+        q.Parameters.AddWithValueSafe("$next", (object?)next?.ToString("O") ?? DBNull.Value);
+        q.Parameters.AddWithValueSafe("$id", schedule.Id);
+        await q.ExecuteNonQueryAsync(token);
+    }
+
     public async Task<IReadOnlyList<AutomationPlanRun>> ReadRunsAsync(long planId, long? scheduleId = null, int limit = 100, CancellationToken token = default)
     {
         await using SqliteConnection c = await OpenAsync(token);
         bool hasTasksTable = await SqlitePriority.TableExistsAsync(c, "Tasks", token);
         await using SqliteCommand q = c.CreateCommand();
         q.CommandText = hasTasksTable
-            ? """
+            ? $"""
               SELECT r.Id,r.PlanId,r.ScheduleId,r.ScheduleKey,r.OccurrenceKey,r.TaskId,r.Attempt,r.Status,r.StartedAt,
                      CASE
                        WHEN t.Id IS NULL THEN r.FinishedAt
-                       WHEN t.Status IN ('Completed','CompletedWithErrors','CompletedWithWarnings','NoResult','Blocked','Failed','Cancelled')
+                       WHEN t.Status IN {TaskLifecycleCatalog.TerminalStatusesSql}
                             AND t.CompletedAt IS NOT NULL
                          THEN CASE
                                 WHEN r.FinishedAt IS NOT NULL AND julianday(r.FinishedAt) > julianday(t.CompletedAt) THEN r.FinishedAt
@@ -433,11 +550,11 @@ public sealed class AutomationPlanStore
         bool hasTasksTable = await SqlitePriority.TableExistsAsync(c, "Tasks", token);
         await using SqliteCommand q = c.CreateCommand();
         q.CommandText = hasTasksTable
-            ? """
+            ? $"""
               SELECT r.Id,r.PlanId,r.ScheduleId,r.ScheduleKey,r.OccurrenceKey,r.TaskId,r.Attempt,r.Status,r.StartedAt,
                      CASE
                        WHEN t.Id IS NULL THEN r.FinishedAt
-                       WHEN t.Status IN ('Completed','CompletedWithErrors','CompletedWithWarnings','NoResult','Blocked','Failed','Cancelled')
+                       WHEN t.Status IN {TaskLifecycleCatalog.TerminalStatusesSql}
                             AND t.CompletedAt IS NOT NULL
                          THEN CASE
                                 WHEN r.FinishedAt IS NOT NULL AND julianday(r.FinishedAt) > julianday(t.CompletedAt) THEN r.FinishedAt

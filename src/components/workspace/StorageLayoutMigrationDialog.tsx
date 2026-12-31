@@ -130,7 +130,9 @@ export function StorageLayoutMigrationDialog({
           {lockedTarget ? (
             <Typography variant="body2" color="text.secondary">
               {effectiveTargetMode === 'per_movie_folder'
-                ? '当前库已开启「自动归档影片（移动影片源文件）」，将扫描并把未归位的视频原文件连同图片、NFO 与字幕移动整理至各自「<编号>/」规范目录。'
+                ? preview?.archiveActorFolderEnabled
+                  ? '当前库已开启「自动归档 · 按单演员」，将扫描并按「<演员>/<编号>/」归档单演员影片（多演员与无演员影片归入「<编号>/」），同步迁移图片、NFO 与字幕。'
+                  : '当前库已开启「自动归档影片（移动影片源文件）」，将扫描并把未归位的视频原文件连同图片、NFO 与字幕移动整理至各自「<编号>/」规范目录。'
                 : '当前库未开启移动影片，原视频与原目录保持不动；将检查软件资源目录中的图片、NFO 与托管字幕，把命名或位置不规范的文件统一按软件整理规范归位。'}
             </Typography>
           ) : (

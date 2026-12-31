@@ -6,10 +6,7 @@ namespace LocalMediaManager.Bridge;
 /// <summary>Copies only LMM-managed resources when the MediaStorage root changes.</summary>
 internal sealed class MediaStorageMigrationService
 {
-    private static readonly HashSet<string> ManagedSubtitleExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".srt", ".ass", ".ssa", ".vtt"
-    };
+    private static readonly HashSet<string> ManagedSubtitleExtensions = MediaFileExtensions.SubtitleExtensions;
 
     public sealed record MigrationSummary(int CopiedFiles, int UpdatedRows, int SkippedMissingFiles);
 

@@ -66,6 +66,7 @@ const taskNames: Record<string, string> = {
   DeleteResources: '清理孤立资源',
   VisualDuplicateScan: '视觉查重扫描',
   VisualDuplicateVerify: '多文件视觉验证',
+  MediaResolutionScan: '视频清晰度扫描',
   HealthCheck: '健康检查',
 }
 
@@ -101,6 +102,7 @@ const sourceNames: Record<string, string> = {
   WebEnrich: 'AI 补全',
   VisualDuplicateScan: '视觉指纹扫描',
   VisualDuplicateVerify: '多文件验证',
+  MediaResolutionScan: 'FFprobe 本地识别',
   HealthCheck: '系统诊断',
 }
 
@@ -251,6 +253,7 @@ const preferredTypeOptions: TaskTypeOption[] = [
   { value: 'GIF', label: '生成 GIF', types: ['GIF'] },
   { value: 'Rename', label: '重命名', types: ['Rename'] },
   { value: 'VisualDuplicateScan', label: '视觉查重', types: ['VisualDuplicateScan', 'VisualDuplicateVerify'] },
+  { value: 'MediaResolutionScan', label: '视频清晰度', types: ['MediaResolutionScan'] },
   { value: 'HealthCheck', label: '健康检查', types: ['HealthCheck'] },
   { value: 'OrphanResourceScan', label: '扫描孤立资源', types: ['OrphanResourceScan'] },
   { value: 'Delete', label: '删除影片', types: ['DeleteMetadata', 'DeleteMedia', 'DeleteResources'] },
@@ -465,8 +468,11 @@ export default function TasksPage() {
     } catch (reason) { showToast({ message: (reason as Error).message, severity: 'error' }) }
     finally { setBusy(undefined) }
   }
+  const batchRetryableTypes = new Set(['Scan', 'Sync', 'Screenshot', 'GIF', 'Organizer', 'DeleteMetadata', 'DeleteMedia', 'OrphanResourceScan', 'DeleteResources', 'ImageCacheRebuild', 'ActorProfileComplete', 'Poster', 'Preview'])
   const retryableCount = counts
-    .filter(item => ['Failed', 'Blocked', 'NoResult'].includes(item.status) && (!selectedTypes || selectedTypes.split(',').includes(item.type)))
+    .filter(item => ['Failed', 'Blocked', 'NoResult'].includes(item.status)
+      && batchRetryableTypes.has(item.type)
+      && (!selectedTypes || selectedTypes.split(',').includes(item.type)))
     .reduce((sum, item) => sum + item.count, 0)
   const retryFailed = async () => {
     if (retryableCount === 0) return
@@ -833,6 +839,7 @@ function labelForProvider(task: TaskItem) {
   if (raw === 'Direct') return '直连'
   if (raw === 'Composite') return '多源聚合'
   if (raw === 'LocalSidecar') return '本地 NFO/图片'
+  if (raw === 'FFprobe') return '视频信息读取（FFprobe）'
   if (task.type === 'SidecarImport' && /^[A-Za-z0-9._-]+$/.test(raw)) return '本地 NFO/图片'
   return raw
 }

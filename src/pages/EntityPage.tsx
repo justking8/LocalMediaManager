@@ -534,7 +534,6 @@ export const CustomTagsBoard = forwardRef<CustomTagsBoardHandle, CustomTagsBoard
                   setDragOverCategoryId(undefined)
                 }}
                 sx={{
-                  height: '100%',
                   minWidth: 0,
                   display: 'flex',
                   flexDirection: 'column',

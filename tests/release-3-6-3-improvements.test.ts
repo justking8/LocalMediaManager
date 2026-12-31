@@ -1,3 +1,4 @@
+import { readSettingsBundle } from './_helpers/readSplitSource.ts'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -23,7 +24,7 @@ test('MovieWall tag filter, standard auto-sidecar toggle, actor manual merge, fe
   const libs = read('src/pages/LibrariesPage.tsx')
   const actor = read('src/pages/ActorDetailPage.tsx')
   const shell = read('src/layouts/AppShell.tsx')
-  const settings = read('src/pages/SettingsPage.tsx')
+  const settings = readSettingsBundle()
 
   // MovieWall tag dropdown
   assert.match(wall, /customTagId:\s*defaults\.customTagId/)
@@ -51,7 +52,7 @@ test('MovieWall tag filter, standard auto-sidecar toggle, actor manual merge, fe
 })
 
 test('auto-proxy amber warning, Javinizer removal, extended actor cleanup checkboxes, AI one-click translate, and UI polish are wired', () => {
-  const settings = read('src/pages/SettingsPage.tsx')
+  const settings = readSettingsBundle()
   const entity = read('src/pages/EntityPage.tsx')
   const actorMaintenance = read('src/components/workspace/ActorMaintenanceDialog.tsx')
   const actorDetail = read('src/pages/ActorDetailPage.tsx')

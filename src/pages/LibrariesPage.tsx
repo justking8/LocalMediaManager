@@ -688,7 +688,7 @@ function normalizeLibraryInput(input: LibraryInput): LibraryInput {
       autoImportLocalSidecar: false,
       archiveActorFolderEnabled: false,
       moveExternalSubtitlesToStorage: false,
-      isPublicSpace: libraryType !== 'Standard' && input.isPublicSpace === true,
+      isPublicSpace: libraryType === 'MovieTmdb' && input.isPublicSpace === true,
     }
   }
   if (folders.length === 0) throw new Error('媒体库至少需要一个来源文件夹。')
@@ -714,7 +714,7 @@ function normalizeLibraryInput(input: LibraryInput): LibraryInput {
     autoImportLocalSidecar: !networkStorage && libraryType !== 'Imported' && input.autoImportLocalSidecar === true,
     archiveActorFolderEnabled: !networkStorage && libraryType === 'Standard' && input.storageLayoutMode === 'per_movie_folder' && input.archiveActorFolderEnabled === true,
     moveExternalSubtitlesToStorage: !networkStorage && libraryType !== 'Imported' && input.moveExternalSubtitlesToStorage === true,
-    isPublicSpace: libraryType !== 'Standard' && input.isPublicSpace === true,
+    isPublicSpace: libraryType === 'MovieTmdb' && input.isPublicSpace === true,
   }
 }
 
@@ -1052,7 +1052,9 @@ function LibraryEditor({ editor, editorError, busy, fnosManaged, existingMovieCo
                 aria-checked={selected}
                 onClick={() => updateEditor({
                   libraryType: option.value,
-                  isPublicSpace: option.value === 'MovieTmdb' ? editor.value.isPublicSpace : false,
+                  isPublicSpace: option.value === 'MovieTmdb'
+                    ? (editor.id ? editor.value.isPublicSpace : true)
+                    : false,
                 })}
                 sx={theme => ({
                   display: 'flex',
@@ -1111,7 +1113,9 @@ function LibraryEditor({ editor, editorError, busy, fnosManaged, existingMovieCo
               label={<Typography variant="body2" sx={{ fontWeight: 700 }}>公开库</Typography>}
             />
             <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.45, lineHeight: 1.5 }}>
-              未开启时界面展示内置 60 部伪装虚拟电影卡片；开启后去除伪装界面直接展示所选院线电影库（仅未解锁可见，不混入私密库）。
+              {editor.value.isPublicSpace
+                ? '已开启：隐私伪装未解锁时去除 60 部假壳，直接展示并播放此院线电影库；解锁后与私密库彻底隔离，可在「媒体库」页随时管理。'
+                : '已关闭：该院线库将临时隐藏——隐私伪装未解锁时改展示内置 60 部伪装电影卡片，解锁后也不会混入私密库，仍可在「媒体库」页随时管理。'}
             </Typography>
           </Box>
         )}

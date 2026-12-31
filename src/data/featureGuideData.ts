@@ -1,5 +1,6 @@
 import type { GuideRelayStep } from '@/components/GuideSpotlightOverlay'
 import type { GuideDiagramKind } from '@/components/GuideVisualDiagram'
+import { AUTO_TAG_GUIDE_FAQS, AUTO_TAG_GUIDE_STEPS } from './autoTagRulesCopy'
 import { GUIDE_BUTTON_CARDS, GUIDE_OPS_SECTION } from './featureGuideButtonTables'
 import type { GuideRealCase } from './featureGuideCases'
 import { GUIDE_HEALTH_SECTION } from './featureGuideHealthTopic'
@@ -540,18 +541,16 @@ export const FEATURE_GUIDE_SECTIONS: FeatureGuideSection[] = [
       },
       {
         id: 'tag-custom-manage',
-        title: '自定义标签折叠分类 & 文件名后缀补全标签',
+        title: '自定义标签折叠分类 & 补全自定义标签（有码 / 无码 / AI-破解 / 字幕规则）',
         badge: '新功能',
-        entry: '侧边栏 → 标签 → 自定义页签 → 全部折叠 / 后缀补全标签',
+        entry: '侧边栏 → 标签 → 自定义页签 → 全部折叠 / 补全自定义标签',
         route: '/tags?category=tags',
         guideTarget: 'tags-custom-suffix',
-        guideTip: '已切到「自定义」标签页签！点高亮的「后缀补全标签」按 -C/-U/破解/字幕 自动打标，左侧相邻按钮可一键全部折叠。',
-        description: '长列表一键折叠方便整理，还能扫描文件名后缀一键给全库打上中字、无码破解等常用标签。',
-        steps: [
-          '点击单个分类标题折叠/展开，或点顶栏「全部折叠 / 全部展开」。',
-          '点击顶栏「后缀补全标签」根据文件名中的 `-C`、`-U`、`破解`、`字幕` 等特征批量自动打标。',
-        ],
-        keywords: ['Issue #41', '折叠', '后缀补全', '-C', '-U', '破解'],
+        guideTip: '已切到「自定义」标签页签！点高亮的「补全自定义标签」可查看判定规则并一键识别，左侧相邻按钮可一键全部折叠。',
+        description: '按文件名后缀、外挂/托管/网盘字幕及高置信日本商业有码体系自动补全自定义标签，严格互斥且绝对尊重手工修改。',
+        steps: AUTO_TAG_GUIDE_STEPS,
+        faqs: AUTO_TAG_GUIDE_FAQS,
+        keywords: ['Issue #41', '折叠', '后缀补全', '补全自定义标签', '有码', '无码', 'AI-破解', '-C', '-U', '破解', 'DMM', 'FANZA'],
       },
       {
         id: 'tag-cross-delete',

@@ -104,7 +104,7 @@ public sealed class FfmpegPluginSettingsService(string databasePath, FfmpegLocat
 
     private async Task<SqliteConnection> OpenAsync(SqliteOpenMode mode, CancellationToken token)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = mode, Cache = SqliteCacheMode.Private }.ToString());
+        var connection = SqliteQueryHelpers.CreateConnection(databasePath, mode);
         await connection.OpenAsync(token);
         await SqlitePriority.ConfigureForegroundConnectionAsync(connection, mode, token,
             busyTimeoutOverrideMs: mode == SqliteOpenMode.ReadOnly ? null : 5000);

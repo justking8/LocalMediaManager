@@ -680,7 +680,6 @@ public sealed class AiMetadataService(
         {
             await MetadataHealthRules.RecordNoResultAttemptAsync(databasePath, movieId, "ai", CancellationToken.None).ConfigureAwait(false);
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
         healthService?.Invalidate();
         }
 
@@ -1634,7 +1633,11 @@ public sealed class AiMetadataService(
                 {
                     foreach (JsonElement idEl in idsEl.EnumerateArray())
                     {
-                        if (idEl.TryGetInt64(out long aid) && actorById.TryGetValue(aid, out AiActorDuplicateItemDto? actorItem) && seenMemberIds.Add(aid))
+                        long aid = 0;
+                        bool okAid = idEl.ValueKind == JsonValueKind.Number
+                            ? idEl.TryGetInt64(out aid)
+                            : idEl.ValueKind == JsonValueKind.String && long.TryParse(idEl.GetString(), out aid);
+                        if (okAid && actorById.TryGetValue(aid, out AiActorDuplicateItemDto? actorItem) && seenMemberIds.Add(aid))
                             validMembers.Add(actorItem);
                     }
                 }
@@ -1645,7 +1648,9 @@ public sealed class AiMetadataService(
                 double confidence = Math.Clamp(TryGetDouble(item, "confidence"), 0, 1);
                 if (confidence < 0.7) continue;
 
-                long recPrimary = item.TryGetProperty("recommendedPrimaryId", out JsonElement recEl) && recEl.TryGetInt64(out long parsedPrimary)
+                long recPrimary = item.TryGetProperty("recommendedPrimaryId", out JsonElement recEl)
+                    && recEl.ValueKind == JsonValueKind.Number
+                    && recEl.TryGetInt64(out long parsedPrimary)
                     && seenMemberIds.Contains(parsedPrimary)
                     ? parsedPrimary
                     : validMembers.OrderByDescending(a => a.MovieCount).ThenBy(a => a.ActorId).First().ActorId;
@@ -1695,6 +1700,7 @@ public sealed class AiMetadataService(
 
             var memberIds = group.Actors.Select(a => a.ActorId).ToHashSet();
             long confirmedPrimary = verified.TryGetProperty("recommendedPrimaryId", out JsonElement primaryEl)
+                && primaryEl.ValueKind == JsonValueKind.Number
                 && primaryEl.TryGetInt64(out long parsedPrimary) && memberIds.Contains(parsedPrimary)
                 ? parsedPrimary
                 : group.RecommendedPrimaryId;
@@ -1774,7 +1780,9 @@ public sealed class AiMetadataService(
                 foreach (JsonElement item in resultsEl.EnumerateArray())
                 {
                     if (item.ValueKind != JsonValueKind.Object) continue;
-                    if (!item.TryGetProperty("groupIndex", out JsonElement indexEl) || !indexEl.TryGetInt32(out int groupIndex)
+                    if (!item.TryGetProperty("groupIndex", out JsonElement indexEl)
+                        || indexEl.ValueKind != JsonValueKind.Number
+                        || !indexEl.TryGetInt32(out int groupIndex)
                         || groupIndex < 0 || groupIndex >= batch.Length)
                         continue;
                     ApplyVerification(item, batch[groupIndex]);
@@ -2058,7 +2066,10 @@ public sealed class AiMetadataService(
             if (!call.Success || string.IsNullOrWhiteSpace(call.JsonText)) return null;
 
             using JsonDocument doc = JsonDocument.Parse(call.JsonText, new JsonDocumentOptions { AllowTrailingCommas = true });
-            if (!doc.RootElement.TryGetProperty("bestIndex", out JsonElement idxEl) || !idxEl.TryGetInt32(out int bestIndex))
+            if (doc.RootElement.ValueKind != JsonValueKind.Object
+                || !doc.RootElement.TryGetProperty("bestIndex", out JsonElement idxEl)
+                || idxEl.ValueKind != JsonValueKind.Number
+                || !idxEl.TryGetInt32(out int bestIndex))
                 return null;
             if (bestIndex < 0 || bestIndex >= slice.Length) return null;
 
@@ -2422,9 +2433,14 @@ public sealed class AiMetadataService(
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await SqlitePriority.ConfigureConnectionAsync(conn, SqliteOpenMode.ReadWrite, ct).ConfigureAwait(false);
         await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        HashSet<long> excludedTagIds = await MovieManualEditLocks.ReadExcludedTagIdsAsync(conn, tx, movieId, ct).ConfigureAwait(false);
+        var insertedTagIds = new List<long>();
+        bool addedEditionOrSubtitleTag = false;
 
         foreach (long tagId in tagIds)
         {
+            if (excludedTagIds.Contains(tagId))
+                continue;
             await using var checkCmd = conn.CreateCommand();
             checkCmd.Transaction = tx;
             checkCmd.CommandText = "SELECT Name FROM Tags WHERE Id=$id";
@@ -2442,14 +2458,33 @@ public sealed class AiMetadataService(
             insCmd.Parameters.AddWithValueSafe("$m", movieId);
             insCmd.Parameters.AddWithValueSafe("$t", tagId);
             insCmd.Parameters.AddWithValueSafe("$at", DateTimeOffset.UtcNow.ToString("O"));
-            added += await insCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            int inserted = await insCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            if (inserted > 0)
+            {
+                added += inserted;
+                insertedTagIds.Add(tagId);
+                if (FilenameSuffixTagService.IsEditionOrSubtitleCustomTag(tagName))
+                    addedEditionOrSubtitleTag = true;
+            }
+        }
+
+        if (insertedTagIds.Count > 0 && await SqlitePriority.TableExistsAsync(conn, "TagSortCache", ct, tx).ConfigureAwait(false))
+        {
+            await using var cacheCmd = conn.CreateCommand();
+            cacheCmd.Transaction = tx;
+            cacheCmd.CommandText = "DELETE FROM TagSortCache WHERE TagId IN (SELECT value FROM json_each($ids))";
+            cacheCmd.Parameters.AddWithValueSafe("$ids", JsonSerializer.Serialize(insertedTagIds.Distinct().ToArray()));
+            await cacheCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        if (addedEditionOrSubtitleTag)
+        {
+            await FilenameSuffixTagService.ReconcileMovieEditionsAndPrimaryAsync(conn, tx, movieId, ct).ConfigureAwait(false);
         }
 
         await tx.CommitAsync(ct).ConfigureAwait(false);
         if (added > 0)
         {
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
         healthService?.Invalidate();
         }
         return added;
@@ -2516,12 +2551,15 @@ public sealed class AiMetadataService(
         await using var conn = await OpenReadOnlyAsync(ct).ConfigureAwait(false);
         bool hasBirthDate = await SqlitePriority.ColumnExistsAsync(conn, "Actors", "BirthDate", ct).ConfigureAwait(false);
         bool hasGender = await SqlitePriority.ColumnExistsAsync(conn, "Actors", "Gender", ct).ConfigureAwait(false);
+        bool hasActorSource = await SqlitePriority.ColumnExistsAsync(conn, "Actors", "Source", ct).ConfigureAwait(false);
+        bool hasIsPublicSpace = await SqlitePriority.ColumnExistsAsync(conn, "Libraries", "IsPublicSpace", ct).ConfigureAwait(false);
+        string excludePublic = ActorCatalogService.BuildExcludeCinemaAndPublicActorsSql(hasActorSource, hasIsPublicSpace);
         string birthExpr = hasBirthDate ? "a.BirthDate" : "NULL";
         string genderExpr = hasGender ? "a.Gender" : "NULL";
         await using var cmd = conn.CreateCommand();
         string filter = string.IsNullOrWhiteSpace(query)
-            ? "WHERE a.Id > 0"
-            : "WHERE a.Id > 0 AND (a.Name LIKE $like OR COALESCE(a.Alias,'') LIKE $like)";
+            ? $"WHERE a.Id > 0{excludePublic}"
+            : $"WHERE a.Id > 0{excludePublic} AND (a.Name LIKE $like OR COALESCE(a.Alias,'') LIKE $like)";
         cmd.CommandText = $"""
             SELECT a.Id, a.Name, a.Alias, COUNT(ma.MovieId) AS MovieCount, {birthExpr}, {genderExpr}
               FROM Actors a
@@ -3524,7 +3562,6 @@ public sealed class AiMetadataService(
         if (registered > 0 || downloadedImages.Any(i => i.Created))
         {
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
         healthService?.Invalidate();
         }
 
@@ -4622,7 +4659,7 @@ public sealed class AiMetadataService(
                     skippedResults[id] = new(id, name, false, false, false, false, null, "未关联标准媒体库影片，已跳过");
                     continue;
                 }
-                if (gender == 1 || ActorNameSanitizer.IsDirtyUiActorName(name) || ActorNameSanitizer.IsAmateurPersonaName(name))
+                if (ActorNameSanitizer.IsMaleActor(gender, alias) || ActorNameSanitizer.IsDirtyUiActorName(name) || ActorNameSanitizer.IsAmateurPersonaName(name))
                 {
                     skippedResults[id] = new(id, name, false, false, false, false, null, "非标准女优名称，已跳过");
                     continue;

@@ -72,13 +72,13 @@ public static partial class CandidateNumberSuggester
 
     private static readonly HashSet<string> IgnoredFilenamePrefixes = new(StringComparer.OrdinalIgnoreCase)
     {
-        "COM", "NET", "ORG", "XYZ", "VIP", "TOP", "CC", "ME", "TV", "CN", "JP", "TW", "HK",
+        "COM", "NET", "XYZ", "TOP", "CC", "ME", "TV", "JP", "TW", "HK",
         "MP4", "MKV", "AVI", "WMV", "MOV", "HEVC", "X264", "X265", "H264", "H265",
         "HD", "FHD", "UHD", "FPS", "PART", "DISC", "CD", "CH", "SUB", "1080P", "2160P",
     };
 
     private static readonly Regex DomainPrefixRegex = new(
-        @"(?i)(?:https?://)?(?:www\.)?[a-z0-9-]{1,40}(?:\.[a-z0-9-]{1,40}){0,5}\.(?:com|net|org|xyz|vip|top|cc|me|tv|cn|jp|tw|hk|io|co|la|pw|gg|to|sx|info|site|app|club|pro|one|live|fun|icu|win|bid|stream|online|space|store|tech|wiki|work|moe)(?:[/@_\-\s.]+|(?=$))",
+        @"(?i)(?:https?://(?:www\.)?[a-z0-9-]{1,40}(?:\.[a-z0-9-]{1,40}){1,5}|www\.[a-z0-9-]{1,40}(?:\.[a-z0-9-]{1,40}){1,5}|[a-z0-9-]{2,40}(?:\.[a-z0-9-]{1,40}){0,4}\.(?:com|net|org|xyz|vip|top|cc|me|tv|cn|jp|tw|hk|io|co|la|pw|info|site|app|pro|live|fun|icu|win|bid|stream|online|space|store|tech|wiki|work|moe))(?:[/@_\-\s.]+|(?=$))",
         RegexOptions.CultureInvariant | RegexOptions.Compiled,
         TimeSpan.FromSeconds(2));
 

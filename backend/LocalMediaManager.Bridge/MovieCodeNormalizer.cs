@@ -4,9 +4,12 @@ namespace LocalMediaManager.Bridge;
 
 public static partial class MovieCodeNormalizer
 {
-    private static readonly HashSet<string> BlockedPrefixes = new(StringComparer.OrdinalIgnoreCase) {
+    private static readonly HashSet<string> DomainTldPrefixes = new(StringComparer.OrdinalIgnoreCase) {
         "COM", "NET", "ORG", "XYZ", "VIP", "TOP", "CC", "ME", "TV", "CN", "JP", "TW", "HK",
         "IO", "CO", "LA", "PW", "GG", "TO", "SX", "INFO", "SITE", "APP", "CLUB", "PRO", "ONE",
+    };
+
+    private static readonly HashSet<string> BlockedPrefixes = new(StringComparer.OrdinalIgnoreCase) {
         "WWW", "HTTP", "HTTPS", "MP4", "MKV", "AVI", "WMV", "MOV",
     };
 
@@ -29,6 +32,10 @@ public static partial class MovieCodeNormalizer
         Match heyzo = HeyzoPattern().Match(upper);
         if (heyzo.Success)
             return $"HEYZO-{heyzo.Groups["number"].Value}";
+
+        Match xxxAv = XxxAvPattern().Match(upper);
+        if (xxxAv.Success)
+            return $"XXX-AV-{xxxAv.Groups["number"].Value}";
 
         Match c0930 = C0930FamilyPattern().Match(upper);
         if (c0930.Success)
@@ -54,6 +61,9 @@ public static partial class MovieCodeNormalizer
         foreach (Match match in CodePattern().Matches(upper)) {
             string prefix = match.Groups["prefix"].Value;
             if (BlockedPrefixes.Contains(prefix)) continue;
+            if (DomainTldPrefixes.Contains(prefix)
+                && match.Index >= 2 && upper[match.Index - 1] == '.' && char.IsLetterOrDigit(upper[match.Index - 2]))
+                continue;
             string number = match.Groups["number"].Value;
             bool compact = !match.Groups["sep"].Success;
             if (compact) number = NormalizeCompactDmmDigits(number);
@@ -72,7 +82,7 @@ public static partial class MovieCodeNormalizer
         return digits;
     }
 
-    [GeneratedRegex(@"(?i)(?:https?://)?(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|xyz|vip|top|cc|me|tv|cn|jp|tw|hk|io|co|la|pw|gg|to|sx|info|site|app|club|pro|one)(?:[/@_\-\s]+|(?=$))", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?i)(?:https?://)?(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|xyz|vip|top|cc|me|tv|cn|jp|tw|hk|io|co|la|pw|gg|to|sx|info|site|app|club|pro|one)(?:[/@_\-\s.]+|(?=$|\d|[a-z]{2,10}[-_. ]\d{2,7}|[a-z]{2,10}\d{3,7}|(?:fc2|heyzo|carib|1pondo|10musume|paco|heydouga|xxx[-_.]?av)))", RegexOptions.CultureInvariant)]
     private static partial Regex DomainNoisePattern();
 
     [GeneratedRegex(@"(?i)(?<=\d{3})(?:4K)?(?:60|120)FPS(?=$|[^A-Z0-9])", RegexOptions.CultureInvariant)]
@@ -89,6 +99,9 @@ public static partial class MovieCodeNormalizer
 
     [GeneratedRegex(@"(?<![A-Z0-9])HEYZO[-\s]*(?:(?:HD|FHD|SD|4K|LT)[-\s]+)?(?<number>\d{4})(?![A-Z0-9])", RegexOptions.CultureInvariant)]
     private static partial Regex HeyzoPattern();
+
+    [GeneratedRegex(@"(?<![A-Z0-9])XXX[-\s.]?AV[-\s.]?(?<number>\d{4,6})(?![A-Z0-9])", RegexOptions.CultureInvariant)]
+    private static partial Regex XxxAvPattern();
 
     [GeneratedRegex(@"(?<![A-Z0-9])(?:55(?=T28))?(?<prefix>T28|S2MBD|S2M|3DSVR)[-\s]+(?<number>\d{2,6})(?![A-Z0-9])", RegexOptions.CultureInvariant)]
     private static partial Regex AlphaNumericStudioPattern();

@@ -89,7 +89,7 @@ internal static class MediaMutationGuard
     internal static async Task CheckAsync(string database, long? movieId, IEnumerable<string?> paths, CancellationToken token)
     {
         string fullDb = Path.GetFullPath(database);
-        await using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database, Mode = SqliteOpenMode.ReadOnly, Cache = SqliteCacheMode.Private }.ToString());
+        await using var db = SqliteQueryHelpers.CreateConnection(database, SqliteOpenMode.ReadOnly);
         await db.OpenAsync(token);
         await SqlitePriority.ConfigureConnectionAsync(db, SqliteOpenMode.ReadOnly, token);
         await CheckCoreAsync(db, fullDb, movieId, paths, token);
@@ -99,7 +99,7 @@ internal static class MediaMutationGuard
     {
         string fullDb = Path.GetFullPath(database);
         long[] ids = movieIds.Where(id => id > 0).Distinct().ToArray();
-        await using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database, Mode = SqliteOpenMode.ReadOnly, Cache = SqliteCacheMode.Private }.ToString());
+        await using var db = SqliteQueryHelpers.CreateConnection(database, SqliteOpenMode.ReadOnly);
         await db.OpenAsync(token);
         await SqlitePriority.ConfigureConnectionAsync(db, SqliteOpenMode.ReadOnly, token);
         await using var query = db.CreateCommand();

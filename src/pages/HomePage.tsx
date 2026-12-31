@@ -26,6 +26,7 @@ import { clearGuideRelay, startGuideRelay, type GuideRelayStep } from '@/compone
 import { MediaCard } from '@/components/MediaCard'
 import { EmptyState, StatCard, SurfaceSection } from '@/components/ProductComponents'
 import { ALL_METADATA_HEALTH_FIELDS, MetadataHealthRulesDialog, resolveMetadataHealthFields } from '@/components/workspace/MetadataHealthRulesDialog'
+import { defaultMovieWallDisplay, readCachedMovieWallDisplay, type MovieWallDisplaySettings } from '@/components/workspace/movieWallDisplay'
 import { useMobileLayout } from '@/hooks/useMobileLayout'
 import { bridge, LMM_DATA_CHANGED_EVENT, LMM_DELETION_CHANGED_EVENT } from '@/services/bridge'
 import { clientCapabilities, isWebClient } from '@/services/clientPlatform'
@@ -157,6 +158,16 @@ export default function HomePage() {
   const [refreshing, setRefreshing] = useState(false)
   const [recommendationsLoading, setRecommendationsLoading] = useState(false)
   const [rulesDialogOpen, setRulesDialogOpen] = useState(false)
+  const [movieWallDisplay, setMovieWallDisplay] = useState<MovieWallDisplaySettings>(() => readCachedMovieWallDisplay() ?? defaultMovieWallDisplay)
+  useEffect(() => {
+    const syncDisplay = () => setMovieWallDisplay(readCachedMovieWallDisplay() ?? defaultMovieWallDisplay)
+    window.addEventListener('lmm:movie-wall-display', syncDisplay)
+    window.addEventListener('storage', syncDisplay)
+    return () => {
+      window.removeEventListener('lmm:movie-wall-display', syncDisplay)
+      window.removeEventListener('storage', syncDisplay)
+    }
+  }, [])
   const [rulesDialogFromSettingsCue, setRulesDialogFromSettingsCue] = useState(false)
   const [savingRules, setSavingRules] = useState(false)
   const healthRulesButtonRef = useRef<HTMLButtonElement | null>(null)
@@ -515,7 +526,7 @@ export default function HomePage() {
           >
             <CloseRoundedIcon sx={{ fontSize: 13 }}/>
           </IconButton>
-          <MediaCard item={recommendation.item} onPlay={play} onOpen={openRecommendation} onRatingClick={rateRecommendation}/>
+          <MediaCard item={recommendation.item} display={movieWallDisplay} onPlay={play} onOpen={openRecommendation} onRatingClick={rateRecommendation}/>
           <Typography variant="caption" color="text.secondary" noWrap sx={{ display: 'block', mt: .2, px: .15, fontSize: '0.64rem' }}>{recommendation.reasons.length > 1 ? recommendation.reasons.slice(1).join(' · ') : recommendation.reasons[0] ?? ''}</Typography>
         </Box>)}
       </Box>
@@ -540,7 +551,7 @@ export default function HomePage() {
             <CloseRoundedIcon sx={{ fontSize: 16 }}/>
           </IconButton>
         </Tooltip>
-        <MediaCard item={recommendation.item} onPlay={play} onOpen={openRecommendation} onRatingClick={rateRecommendation}/>
+        <MediaCard item={recommendation.item} display={movieWallDisplay} onPlay={play} onOpen={openRecommendation} onRatingClick={rateRecommendation}/>
         <Tooltip title={recommendation.reasons.join('；')}><Typography variant="caption" color="text.secondary" noWrap sx={{ display: 'block', mt: .5, px: .25 }}>{recommendation.reasons.length > 1 ? recommendation.reasons.slice(1).join(' · ') : recommendation.reasons[0] ?? ''}</Typography></Tooltip>
       </Box>)}</Box>)
     : <EmptyState title="暂无可能喜欢" description="收藏、正向评分或播放记录出现后，会按已有影片资料生成本地推荐。"/>

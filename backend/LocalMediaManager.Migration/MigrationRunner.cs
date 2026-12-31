@@ -371,7 +371,8 @@ internal static class MigrationRunner
         };
         foreach ((string folder, string type) in folders) {
             string path = Path.Combine(imageRoot, folder); if (!Directory.Exists(path)) continue;
-            foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.TopDirectoryOnly)) {
+            foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.TopDirectoryOnly)
+                .OrderBy(item => item, LocalMediaManager.Migration.NaturalFileNameComparer.FileNameInstance)) {
                 if (!codeMap.TryGetValue(Path.GetFileNameWithoutExtension(file), out List<long>? movieIds)) continue;
                 var info = new FileInfo(file);
                 foreach (long movie in movieIds)

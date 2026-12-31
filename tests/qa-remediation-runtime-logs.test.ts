@@ -1,3 +1,4 @@
+import { readSettingsBundle } from './_helpers/readSplitSource.ts'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
@@ -40,7 +41,7 @@ test('access token store no longer writes secrets to Web Storage or appends quer
 })
 
 test('diagnostics category retires PerformanceDiagnosticsSection and ProviderPlayground and mounts RuntimeLogsSection', () => {
-  const settings = read('src/pages/SettingsPage.tsx')
+  const settings = readSettingsBundle()
   assert.match(settings, /RuntimeLogsSection/)
   assert.match(settings, /一键导出日志包/)
   assert.match(settings, /导出时隐藏媒体文件名/)

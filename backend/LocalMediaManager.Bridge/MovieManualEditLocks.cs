@@ -58,9 +58,7 @@ internal static class MovieManualEditLocks
         if (movieId <= 0 || string.IsNullOrWhiteSpace(databasePath) || !File.Exists(databasePath))
             return protectedTypes;
         try {
-            await using var connection = new SqliteConnection(new SqliteConnectionStringBuilder {
-                DataSource = databasePath, Mode = SqliteOpenMode.ReadOnly, Cache = SqliteCacheMode.Private,
-            }.ToString());
+            await using var connection = new SqliteConnection(SqliteQueryHelpers.BuildConnectionString(databasePath, SqliteOpenMode.ReadOnly));
             await connection.OpenAsync(token);
             return await ReadProtectedMovieImageTypesAsync(connection, null, movieId, token);
         } catch (SqliteException) {

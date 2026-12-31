@@ -53,6 +53,13 @@ public static class MetadataHealthDefinition
     public static string ActiveMovie(string movieAlias, bool excludeFolderLibraries) =>
         $"EXISTS(SELECT 1 FROM MediaFiles hf {(excludeFolderLibraries ? "LEFT JOIN Libraries hfl ON hfl.Id=hf.LibraryId" : "")} WHERE hf.MovieId={movieAlias}.Id AND hf.IsPrimary=1 AND hf.MediaType='Video' AND COALESCE(hf.ExistsState,'')<>'Missing'{(excludeFolderLibraries ? " AND (hf.LibraryId IS NULL OR COALESCE(hfl.IsFolder,0)=0)" : "")})";
 
+    public static string NotPublicOrCinemaMovie(string movieAlias, bool hasIsPublicSpace, bool hasIsTmdbMovie)
+    {
+        if (!hasIsPublicSpace && !hasIsTmdbMovie) return "1=1";
+        string pubPred = MediaLibraryType.PublicOrCinemaLibraryPredicate("pl", hasIsPublicSpace, hasIsTmdbMovie);
+        return $"NOT EXISTS(SELECT 1 FROM MediaFiles pmf JOIN Libraries pl ON pl.Id=pmf.LibraryId WHERE pmf.MovieId={movieAlias}.Id AND pmf.MediaType='Video' AND {pubPred})";
+    }
+
     public static string LegacyPathFilterSql(string columnSql) =>
         $"NOT (COALESCE({columnSql},'') LIKE '%JVDIO%' OR COALESCE({columnSql},'') LIKE '%Jvedio%' OR COALESCE({columnSql},'') LIKE '%BigPic%' OR COALESCE({columnSql},'') LIKE '%SmallPic%' OR COALESCE({columnSql},'') LIKE '%ExtraPic%')";
 
@@ -320,32 +327,27 @@ public static class MetadataHealthReader
             await db.OpenAsync(cancellationToken);
             await SqlitePriority.ConfigureConnectionAsync(db, SqliteOpenMode.ReadOnly, cancellationToken);
             bool hasFolderColumn = await ColumnExistsAsync(db, "Libraries", "IsFolder", cancellationToken);
+            bool hasIsPublicSpace = await ColumnExistsAsync(db, "Libraries", "IsPublicSpace", cancellationToken);
+            bool hasIsTmdbMovie = await ColumnExistsAsync(db, "Libraries", "IsTmdbMovie", cancellationToken);
+            string notPublicOrCinema = MetadataHealthDefinition.NotPublicOrCinemaMovie("m", hasIsPublicSpace, hasIsTmdbMovie);
             enabledFields = await MetadataHealthRules.ReadEnabledFieldsAsync(db, cancellationToken);
             hideRepeatedNoResult = await MetadataHealthRules.ReadHideRepeatedNoResultAsync(db, cancellationToken);
             HashSet<long> manualIgnored = await MetadataHealthRules.ReadManualIgnoredMovieIdsAsync(db, cancellationToken);
             HashSet<long> autoSuppressed = await MetadataHealthRules.ReadAutoSuppressedMovieIdsAsync(db, cancellationToken);
-            HashSet<long> autoSuppressedSubtitles = MetadataHealthRules.IsSubtitleCheckEnabled(enabledFields)
-                ? await MetadataHealthRules.ReadAutoSuppressedSubtitleMovieIdsAsync(db, cancellationToken)
-                : [];
             ignoredMovieIds = new HashSet<long>(manualIgnored);
             if (hideRepeatedNoResult) ignoredMovieIds.UnionWith(autoSuppressed);
+            autoSuppressedCount = await MetadataHealthRules.CountActiveAutoSuppressedMoviesAsync(db, enabledFields, cancellationToken);
 
-            all = await ScalarAsync(db, $"SELECT COUNT(*) FROM Movies m WHERE {MetadataHealthDefinition.ActiveMovie("m", hasFolderColumn)}", cancellationToken);
-            standard = await ScalarAsync(db, $"SELECT COUNT(*) FROM Movies m WHERE {MetadataHealthDefinition.StandardMovie("m", hasFolderColumn)}", cancellationToken);
-            local = await ScalarAsync(db, $"SELECT COUNT(*) FROM Movies m WHERE {MetadataHealthDefinition.LocalMovie("m", hasFolderColumn)}", cancellationToken);
-            unassigned = await ScalarAsync(db, $"SELECT COUNT(*) FROM Movies m WHERE {MetadataHealthDefinition.UnassignedMovie("m")}", cancellationToken);
+            all = await ScalarAsync(db, $"SELECT COUNT(*) FROM Movies m WHERE {MetadataHealthDefinition.ActiveMovie("m", hasFolderColumn)} AND {notPublicOrCinema}", cancellationToken);
+            standard = await ScalarAsync(db, $"SELECT COUNT(*) FROM Movies m WHERE {MetadataHealthDefinition.StandardMovie("m", hasFolderColumn)} AND {notPublicOrCinema}", cancellationToken);
+            local = await ScalarAsync(db, $"SELECT COUNT(*) FROM Movies m WHERE {MetadataHealthDefinition.LocalMovie("m", hasFolderColumn)} AND {notPublicOrCinema}", cancellationToken);
+            unassigned = await ScalarAsync(db, $"SELECT COUNT(*) FROM Movies m WHERE {MetadataHealthDefinition.UnassignedMovie("m")} AND {notPublicOrCinema}", cancellationToken);
             Report("读取统计范围");
 
             bool hasDirectors = await TableExistsAsync(db, "Directors", cancellationToken)
                 && await TableExistsAsync(db, "MovieDirectors", cancellationToken);
             bool hasNfoDocuments = await TableExistsAsync(db, "NfoDocuments", cancellationToken);
-            states = await ReadMovieStatesAsync(db, hasDirectors, hasNfoDocuments, hasFolderColumn, cancellationToken);
-            var activeStandardIds = new HashSet<long>(states.Select(s => s.Id));
-            var activeAutoSuppressed = new HashSet<long>(autoSuppressed.Where(activeStandardIds.Contains));
-            foreach (long subId in autoSuppressedSubtitles) {
-                if (activeStandardIds.Contains(subId)) activeAutoSuppressed.Add(subId);
-            }
-            autoSuppressedCount = activeAutoSuppressed.Count;
+            states = await ReadMovieStatesAsync(db, hasDirectors, hasNfoDocuments, hasFolderColumn, cancellationToken, notPublicOrCinema);
             nfoRecords = await ReadNfoPathsAsync(db, hasNfoDocuments, hasFolderColumn, cancellationToken);
             Report("分析字段覆盖");
 
@@ -449,33 +451,34 @@ public static class MetadataHealthReader
 
         var enabledSet = new HashSet<string>(enabledFields, StringComparer.OrdinalIgnoreCase);
         long complete = Count(state => ignoredMovieIds.Contains(state.Id) || state.IsComplete(enabledSet));
+        long CountMissing(Func<MovieHealthState, bool> hasField) =>
+            Count(state => !ignoredMovieIds.Contains(state.Id) && !hasField(state));
         long actorMovies = Count(state => state.Actors);
         long providerTagMovies = Count(state => state.ProviderTags);
         long userTagMovies = Count(state => state.UserTags);
-            var coverage = new MetadataHealthCoverage(
+        var coverage = new MetadataHealthCoverage(
             Count(state => state.Number), Count(state => state.Title), Count(state => state.ReleaseDate), Count(state => state.Studios),
             actorMovies, providerTagMovies, userTagMovies, poster, fanart, preview, screenshot, nfo,
-            Count(state => !state.PosterPhysical || !state.FanartPhysical),
+            Count(state => !ignoredMovieIds.Contains(state.Id) && (!state.PosterPhysical || !state.FanartPhysical)),
             missingImageRecords.Values.Sum() + missingNfoRecords,
             unregistered.Values.Sum(),
             includeStorageInventory && !storageInventoryUnavailable);
         var fields = new List<MetadataHealthField> {
-            new("code", standard - coverage.StandardNumberMovies, enabledSet.Contains("code")),
-            new("title", standard - coverage.TitleMovies, enabledSet.Contains("title")),
-            new("releaseDate", standard - coverage.ReleaseDateMovies, enabledSet.Contains("releaseDate")),
-            new("studio", standard - coverage.StudioMovies, enabledSet.Contains("studio")),
-            new("actors", standard - coverage.ActorMovies, enabledSet.Contains("actors")),
-            new("officialTags", standard - coverage.ProviderTagMovies, enabledSet.Contains("officialTags")),
-            new("poster", standard - coverage.Poster.PhysicalMovies, enabledSet.Contains("poster")),
-            new("fanart", standard - coverage.Fanart.PhysicalMovies, enabledSet.Contains("fanart")),
-            new("nfo", standard - coverage.Nfo.PhysicalMovies, enabledSet.Contains("nfo")),
-            new("userTags", standard - coverage.UserTagMovies, enabledSet.Contains("userTags")),
-            new("description", standard - Count(state => state.Description), enabledSet.Contains("description")),
-            new("duration", standard - Count(state => state.Duration), enabledSet.Contains("duration")),
-            new("director", standard - Count(state => state.Directors), enabledSet.Contains("director")),
-            new("series", standard - Count(state => state.Series), enabledSet.Contains("series")),
-            new("preview", standard - coverage.Preview.PhysicalMovies, enabledSet.Contains("preview")),
-            new("screenshot", standard - coverage.Screenshot.PhysicalMovies, enabledSet.Contains("screenshot")),
+            new("code", CountMissing(state => state.Number), enabledSet.Contains("code")),
+            new("title", CountMissing(state => state.Title), enabledSet.Contains("title")),
+            new("releaseDate", CountMissing(state => state.ReleaseDate), enabledSet.Contains("releaseDate")),
+            new("studio", CountMissing(state => state.Studios), enabledSet.Contains("studio")),
+            new("actors", CountMissing(state => state.Actors), enabledSet.Contains("actors")),
+            new("officialTags", CountMissing(state => state.ProviderTags), enabledSet.Contains("officialTags")),
+            new("poster", CountMissing(state => state.PosterPhysical), enabledSet.Contains("poster")),
+            new("fanart", CountMissing(state => state.FanartPhysical), enabledSet.Contains("fanart")),
+            new("nfo", CountMissing(state => state.NfoPhysical), enabledSet.Contains("nfo")),
+            new("description", CountMissing(state => state.Description), enabledSet.Contains("description")),
+            new("duration", CountMissing(state => state.Duration), enabledSet.Contains("duration")),
+            new("director", CountMissing(state => state.Directors), enabledSet.Contains("director")),
+            new("series", CountMissing(state => state.Series), enabledSet.Contains("series")),
+            new("preview", CountMissing(state => state.PreviewPhysical), enabledSet.Contains("preview")),
+            new("screenshot", CountMissing(state => state.ScreenshotPhysical), enabledSet.Contains("screenshot")),
         };
         Report("完成统计");
         timer.Stop();
@@ -489,7 +492,8 @@ public static class MetadataHealthReader
         bool hasDirectors,
         bool hasNfoDocuments,
         bool hasFolderColumn,
-        CancellationToken token)
+        CancellationToken token,
+        string notPublicOrCinema = "1=1")
     {
         await using SqliteCommand command = db.CreateCommand();
         command.CommandText = $"""
@@ -508,7 +512,7 @@ public static class MetadataHealthReader
                 CASE WHEN {MetadataHealthDefinition.Directors("m", hasDirectors)} THEN 1 ELSE 0 END,
                 CASE WHEN {MetadataHealthDefinition.Series("m")} THEN 1 ELSE 0 END
               FROM Movies m
-             WHERE {MetadataHealthDefinition.StandardMovie("m", hasFolderColumn)}
+             WHERE {MetadataHealthDefinition.StandardMovie("m", hasFolderColumn)} AND {notPublicOrCinema}
             """;
         var result = new List<MovieHealthState>();
         await using SqliteDataReader reader = await command.ExecuteReaderAsync(token);
@@ -844,7 +848,6 @@ public static class MetadataHealthReader
                     "series" => Series,
                     "description" => Description,
                     "duration" => Duration,
-                    "userTags" => UserTags,
                     "preview" => PreviewPhysical,
                     "screenshot" => ScreenshotPhysical,
                     _ => true,
@@ -1088,11 +1091,7 @@ public sealed class MetadataHealthAnalysisService : IAsyncDisposable
         MediaStorageSettingsDto storage = await pathResolver.GetSettingsAsync(token);
         if (MetadataHealthDefinition.RequiresNetworkAccess(storage.RootPath)) return true;
 
-        await using var db = new SqliteConnection(new SqliteConnectionStringBuilder {
-            DataSource = databasePath,
-            Mode = SqliteOpenMode.ReadOnly,
-            Cache = SqliteCacheMode.Private,
-        }.ToString());
+        await using var db = new SqliteConnection(SqliteQueryHelpers.BuildConnectionString(databasePath, SqliteOpenMode.ReadOnly));
         await db.OpenAsync(token);
         await using SqliteCommand table = db.CreateCommand();
         table.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='NfoDocuments'";

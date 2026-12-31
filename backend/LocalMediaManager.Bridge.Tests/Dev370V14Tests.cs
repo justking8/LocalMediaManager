@@ -182,7 +182,8 @@ public sealed class Dev370V14Tests : IDisposable
     [Fact]
     public async Task MetadataHealthRules_SubtitleFieldDefaultUpgradeAndSchemeARestore_WorkCorrectly()
     {
-        Assert.Contains("subtitle", MetadataHealthRules.DefaultEnabledFields);
+        // Scheme A: subtitle is optional by default (9 core + 7 optional); never included in core completeness labels.
+        Assert.DoesNotContain("subtitle", MetadataHealthRules.DefaultEnabledFields);
         Assert.DoesNotContain("中文字幕", MetadataHealthRules.DefaultLabels);
 
         var mediaStorage = new MediaStoragePathResolver(Database, root);
@@ -192,7 +193,7 @@ public sealed class Dev370V14Tests : IDisposable
             new NfoService(Database, mediaStorage),
             new PlaybackSettingsService(Database, Path.Combine(root, "legacy.db")));
 
-        // Seed legacy enabledFields JSON without subtitleRuleConfigured => must inherit subtitle=ON
+        // Saved rules WITHOUT "subtitle" stay without "subtitle" (no forced injection).
         await using (var db = new SqliteConnection($"Data Source={Database}")) {
             await db.OpenAsync();
             await using var cmd = db.CreateCommand();
@@ -203,11 +204,17 @@ public sealed class Dev370V14Tests : IDisposable
                 INSERT INTO Movies(Id,Code,Title,CreatedAt,UpdatedAt) VALUES(501,'ABW-314','Test Movie','2026-12-20T00:00:00Z','2026-12-20T00:00:00Z');
                 """;
             await cmd.ExecuteNonQueryAsync();
-            IReadOnlyList<string> inherited = await MetadataHealthRules.ReadEnabledFieldsAsync(db);
-            Assert.Contains("subtitle", inherited);
+            IReadOnlyList<string> savedWithoutSub = await MetadataHealthRules.ReadEnabledFieldsAsync(db);
+            Assert.DoesNotContain("subtitle", savedWithoutSub);
         }
 
-        // Explicitly saving without "subtitle" sets subtitleRuleConfigured=true and persists disabled
+        // Explicitly opting into "subtitle" persists cleanly; unchecking removes it cleanly.
+        await coordinator.SaveMetadataHealthRulesAsync(["code", "title", "subtitle"], hideRepeatedNoResult: true);
+        await using (var db = new SqliteConnection($"Data Source={Database}")) {
+            await db.OpenAsync();
+            IReadOnlyList<string> enabledWithSub = await MetadataHealthRules.ReadEnabledFieldsAsync(db);
+            Assert.Contains("subtitle", enabledWithSub);
+        }
         await coordinator.SaveMetadataHealthRulesAsync(["code", "title"], hideRepeatedNoResult: true);
         await using (var db = new SqliteConnection($"Data Source={Database}")) {
             await db.OpenAsync();
@@ -229,7 +236,13 @@ public sealed class Dev370V14Tests : IDisposable
             Assert.DoesNotContain(501L, await MetadataHealthRules.ReadIgnoredMovieIdsAsync(db));
         }
 
-        // Subtitle auto-exclusion + restore + hardcoded mark attaching "字幕" tag
+        // Subtitle auto-exclusion requires 3 cross-cycle no-result attempts + restore + hardcoded mark attaching "字幕" tag
+        await MetadataHealthRules.RecordNoResultAttemptAsync(Database, 501, "subtitle");
+        await MetadataHealthRules.RecordNoResultAttemptAsync(Database, 501, "subtitle");
+        await using (var db = new SqliteConnection($"Data Source={Database}")) {
+            await db.OpenAsync();
+            Assert.DoesNotContain(501L, await MetadataHealthRules.ReadIgnoredSubtitleMovieIdsAsync(db));
+        }
         await MetadataHealthRules.RecordNoResultAttemptAsync(Database, 501, "subtitle");
         await using (var db = new SqliteConnection($"Data Source={Database}")) {
             await db.OpenAsync();
@@ -298,6 +311,18 @@ public sealed class Dev370V14Tests : IDisposable
         var resolver = new MediaStoragePathResolver(Database, root, storageDir);
         var videoSubs = new VideoSubtitleService(Database, locator, new FfmpegPluginSettingsService(Database, locator), new ResourceAccessTicketService(), resolver);
         var sync = new SubtitleCatSyncService(Database, videoSubs, new MetadataProviderSettingsService(Database), new TaskLogService(Database));
+
+        // By default (Scheme A), subtitle health check is optional/off until enabled
+        MissingSubtitlesReportDto defaultOff = await sync.ReadMissingSubtitlesReportAsync(CancellationToken.None);
+        Assert.False(defaultOff.Enabled);
+        Assert.Empty(defaultOff.Items);
+
+        // Opt into the optional "subtitle" health check
+        await using (var db = new SqliteConnection($"Data Source={Database}")) {
+            await db.OpenAsync();
+            await MetadataHealthRules.WriteEnabledFieldsAsync(db, null, MetadataHealthRules.DefaultEnabledFields.Append("subtitle").ToArray());
+        }
+        sync.InvalidateCache();
 
         MissingSubtitlesReportDto report = await sync.ReadMissingSubtitlesReportAsync(CancellationToken.None);
         Assert.True(report.Enabled);

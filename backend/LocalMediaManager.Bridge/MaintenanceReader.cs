@@ -14,9 +14,9 @@ public sealed record MaintenanceReportDto(MaintenanceStatsDto Stats, IReadOnlyLi
 
 public static class MaintenanceReader
 {
-    private static readonly HashSet<string> SidecarExtensions = new(StringComparer.OrdinalIgnoreCase) { ".jpg",".jpeg",".png",".webp",".gif",".nfo",".srt",".ass",".ssa",".vtt" };
+    private static readonly HashSet<string> SidecarExtensions = MediaFileExtensions.AllSidecarExtensions;
     private static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase) { ".jpg",".jpeg",".png",".webp" };
-    private static readonly HashSet<string> SubtitleExtensions = new(StringComparer.OrdinalIgnoreCase) { ".srt",".ass",".ssa",".vtt" };
+    private static readonly HashSet<string> SubtitleExtensions = MediaFileExtensions.SubtitleExtensions;
     private static readonly HashSet<string> SkippedDirectories = new(StringComparer.OrdinalIgnoreCase) { ".lmm-cache", ".lmm-temp", "Actresses", "@eaDir", "#recycle", ".Trash", ".Trash-1000", "$RECYCLE.BIN", "System Volume Information" };
     private const int FileSystemScanBudgetMs = 3500;
     private static readonly TimeSpan CacheLifetime = TimeSpan.FromSeconds(30);
@@ -58,21 +58,25 @@ public static class MaintenanceReader
         await using (var connection = await OpenAsync(databasePath)) {
             bool hasFolderColumn = await ColumnExistsAsync(connection, "Libraries", "IsFolder");
             bool hasStorageColumn = await ColumnExistsAsync(connection, "Libraries", "StorageType");
+            bool hasIsPublicSpace = await ColumnExistsAsync(connection, "Libraries", "IsPublicSpace");
+            bool hasIsTmdbMovie = await ColumnExistsAsync(connection, "Libraries", "IsTmdbMovie");
+            string notPublicOrCinema = MetadataHealthDefinition.NotPublicOrCinemaMovie("m", hasIsPublicSpace, hasIsTmdbMovie);
             excludeFolders = hasFolderColumn;
             hasNfoDocuments = await TableExistsAsync(connection, "NfoDocuments");
-            string standardFilter = MetadataHealthDefinition.StandardMovie("m", hasFolderColumn);
-            string localOrFolderFilter = MetadataHealthDefinition.LocalOrFolderOnlyMovie("m", hasFolderColumn);
-            total = await ScalarAsync(connection, $"SELECT COUNT(*) FROM Movies m WHERE {ActiveMovieSql("m", excludeFolders)}");
-            await AddMovieIssuesAsync(connection, issues, excludeFolders, hasFolderColumn);
+            string activeFilter = $"({ActiveMovieSql("m", excludeFolders)} AND {notPublicOrCinema})";
+            string standardFilter = $"({MetadataHealthDefinition.StandardMovie("m", hasFolderColumn)} AND {notPublicOrCinema})";
+            string localOrFolderFilter = $"({MetadataHealthDefinition.LocalOrFolderOnlyMovie("m", hasFolderColumn)} AND {notPublicOrCinema})";
+            total = await ScalarAsync(connection, $"SELECT COUNT(*) FROM Movies m WHERE {activeFilter}");
+            await AddMovieIssuesAsync(connection, issues, excludeFolders, hasFolderColumn, notPublicOrCinema: notPublicOrCinema);
             knownCodes = await ReadSetAsync(connection, "SELECT lower(Code) FROM Movies WHERE trim(COALESCE(Code,''))<>''");
             knownPaths = await ReadSetAsync(connection, "SELECT lower(FilePath) FROM MediaFiles");
             candidateRoots = CandidateRoots(connection, imageRoot, hasStorageColumn).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             cachePaths = await ReadCachePathsAsync(connection, Math.Max(200, limit));
             missingMetadata = await ScalarAsync(connection, $"SELECT COUNT(*) FROM Movies m WHERE {standardFilter} AND (COALESCE(IsScraped,0)=0 OR trim(COALESCE(Description,''))='')");
-            activeMovieIds = await ReadLongSetAsync(connection, $"SELECT Id FROM Movies m WHERE {ActiveMovieSql("m", excludeFolders)}");
+            activeMovieIds = await ReadLongSetAsync(connection, $"SELECT Id FROM Movies m WHERE {activeFilter}");
             standardMovieIds = await ReadLongSetAsync(connection, $"SELECT Id FROM Movies m WHERE {standardFilter}");
             localOrFolderMovieIds = await ReadLongSetAsync(connection, $"SELECT Id FROM Movies m WHERE {localOrFolderFilter}");
-            movieImagePaths = await ReadMovieImagePathsAsync(connection, ActiveMovieSql("m", excludeFolders));
+            movieImagePaths = await ReadMovieImagePathsAsync(connection, activeFilter);
             movieNfoPaths = await ReadMovieNfoPathsAsync(connection, standardFilter, hasNfoDocuments);
         }
 
@@ -196,6 +200,13 @@ public static class MaintenanceReader
         await using (var connection = await OpenAsync(databasePath)) {
             bool hasNfoDocuments = await TableExistsAsync(connection, "NfoDocuments");
             bool hasDirectors = await TableExistsAsync(connection, "Directors") && await TableExistsAsync(connection, "MovieDirectors");
+            bool hasFolderColumn = await ColumnExistsAsync(connection, "Libraries", "IsFolder");
+            bool hasIsPublicSpace = await ColumnExistsAsync(connection, "Libraries", "IsPublicSpace");
+            bool hasIsTmdbMovie = await ColumnExistsAsync(connection, "Libraries", "IsTmdbMovie");
+            string notPublicOrCinema = MetadataHealthDefinition.NotPublicOrCinemaMovie("m", hasIsPublicSpace, hasIsTmdbMovie);
+            HashSet<long> ignoredMovieIds = await MetadataHealthRules.ReadIgnoredMovieIdsAsync(connection, cancellationToken);
+            string ignoredCondition = MetadataHealthRules.IgnoredMovieIdsSqlCondition("m", ignoredMovieIds);
+            string standardScope = $"({MetadataHealthDefinition.StandardMovie("m", hasFolderColumn)} AND {notPublicOrCinema} AND NOT ({ignoredCondition}))";
             dbFields = [
                 ("番号缺失或未规范", MetadataHealthDefinition.Number("m")),
                 ("标题缺失", MetadataHealthDefinition.Title("m")),
@@ -213,7 +224,7 @@ public static class MaintenanceReader
                            COALESCE((SELECT mf.FilePath FROM MediaFiles mf WHERE mf.MovieId=m.Id AND mf.IsPrimary=1 AND mf.MediaType='Video' LIMIT 1),''),
                            {string.Join(",", dbFields.Select(field => $"CASE WHEN ({field.Condition}) THEN 1 ELSE 0 END"))}
                       FROM Movies m
-                     WHERE {MetadataHealthDefinition.StandardMovie("m")}
+                     WHERE {standardScope}
                      ORDER BY m.Id
                     """;
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -228,8 +239,8 @@ public static class MaintenanceReader
                     movieRows.Add((id, name, path, present));
                 }
             }
-            imageRows = await ReadStandardMovieImagesAsync(connection, cancellationToken);
-            nfoRows = await ReadMovieNfoPathsAsync(connection, MetadataHealthDefinition.StandardMovie("m"), hasNfoDocuments);
+            imageRows = await ReadStandardMovieImagesAsync(connection, standardScope, cancellationToken);
+            nfoRows = await ReadMovieNfoPathsAsync(connection, standardScope, hasNfoDocuments);
         }
 
         // Check all image & NFO files once per unique directory outside SQLite!
@@ -358,7 +369,7 @@ public static class MaintenanceReader
         return rows;
     }
 
-    private static async Task<List<(long MovieId, string ImageType, string FilePath, bool IsActive, string SourceProvider)>> ReadStandardMovieImagesAsync(SqliteConnection connection, CancellationToken token)
+    private static async Task<List<(long MovieId, string ImageType, string FilePath, bool IsActive, string SourceProvider)>> ReadStandardMovieImagesAsync(SqliteConnection connection, string movieFilterSql, CancellationToken token)
     {
         var rows = new List<(long, string, string, bool, string)>();
         await using var command = connection.CreateCommand();
@@ -367,7 +378,7 @@ public static class MaintenanceReader
                    CASE WHEN {ActiveImageSql("i")} THEN 1 ELSE 0 END,
                    COALESCE(i.SourceProvider,'')
               FROM Images i JOIN Movies m ON m.Id=i.MovieId
-             WHERE {MetadataHealthDefinition.StandardMovie("m")}
+             WHERE {movieFilterSql}
                AND trim(COALESCE(i.FilePath,''))<>''
              ORDER BY i.MovieId, i.Id
             """;
@@ -404,7 +415,7 @@ public static class MaintenanceReader
         return rows;
     }
 
-    private static async Task AddMovieIssuesAsync(SqliteConnection connection, List<MaintenanceIssueDto> issues, bool excludeFolderLibraries, bool hasFolderColumn = true, bool includeActorProfiles = true)
+    private static async Task AddMovieIssuesAsync(SqliteConnection connection, List<MaintenanceIssueDto> issues, bool excludeFolderLibraries, bool hasFolderColumn = true, bool includeActorProfiles = true, string notPublicOrCinema = "1=1")
     {
         bool hasStorage = await ColumnExistsAsync(connection, "Libraries", "StorageType");
         string storageExpr = hasStorage ? "COALESCE(l.StorageType,'local')" : "'local'";
@@ -422,7 +433,7 @@ public static class MaintenanceReader
                    CASE WHEN {localOrFolderSql} THEN 1 ELSE 0 END,
                    {storageExpr}
               FROM Movies m LEFT JOIN MediaFiles f ON f.MovieId=m.Id AND f.IsPrimary=1 AND f.MediaType='Video'{storageJoin}
-             WHERE {ActiveMovieSql("m", excludeFolderLibraries)}
+             WHERE {ActiveMovieSql("m", excludeFolderLibraries)} AND {notPublicOrCinema}
              ORDER BY m.Id
             """;
         await using var reader = await command.ExecuteReaderAsync();
@@ -431,7 +442,7 @@ public static class MaintenanceReader
             string name = reader.GetString(1); if (string.IsNullOrWhiteSpace(name)) name = reader.GetString(2);
             string path = reader.GetString(3);
             bool isLocalOrFolder = reader.GetInt64(13) == 1;
-            bool isRemoteCloud = reader.GetString(14) is "cloud_mount" or "remote_cloud";
+            bool isRemoteCloud = CloudLibraryPolicy.IsCloud(reader.GetString(14));
             if (path.Length == 0) issues.Add(new("数据库记录不存在", "error", "缺少主视频文件记录", name, id, null));
             else if (!isRemoteCloud && reader.GetString(4) == "Missing") issues.Add(new("视频文件不存在", "error", "视频文件不存在", name, id, path));
             if (isLocalOrFolder) {
@@ -455,9 +466,22 @@ public static class MaintenanceReader
     private static async Task<IReadOnlyList<MaintenanceIssueDto>> ActorProfileIssuesAsync(SqliteConnection connection)
     {
         // Keep the connection's memoized lmm_file_exists intact — never overwrite it with an unmemoized UDF.
+        // Align 1:1 with ActorProfileProviderService & Actors page: exclude cinema/public-space actors,
+        // non-standard custom creators, male actors, and amateur persona names.
+        bool hasValidationCol = await ColumnExistsAsync(connection, "Images", "ValidationStatus");
+        bool hasAvatarStatusCol = await ColumnExistsAsync(connection, "Actors", "AvatarFetchStatus");
+        bool hasGenderCol = await ColumnExistsAsync(connection, "Actors", "Gender");
+        bool hasSourcesCol = await ColumnExistsAsync(connection, "Actors", "ProfileFieldSourcesJson");
+        bool hasExtended0043 = hasSourcesCol && await ColumnExistsAsync(connection, "Actors", "Measurements");
+        connection.CreateFunction("lmm_skip_batch_actor", (string? actorName, object? gender, string? sourcesJson, string? alias) =>
+            ActorProfileProviderService.ShouldSkipInBatchCompletion(actorName, gender, sourcesJson, alias) ? 1L : 0L);
+        string genderExpr = hasGenderCol ? "a.Gender" : "NULL";
+        string sourcesExpr = hasSourcesCol ? "a.ProfileFieldSourcesJson" : "NULL";
+        string nonStandardCustomExclusion = await ActorProfileProviderService.BuildNonStandardCustomExclusionClauseAsync(connection, CancellationToken.None);
+        string predicate = ActorProfileProviderService.BuildMissingActorPredicate(hasValidationCol, hasAvatarStatusCol, hasExtended0043);
         var result = new List<MaintenanceIssueDto>();
         await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT a.Id,a.Name FROM Actors a WHERE {ActorProfileProviderService.MissingActorPredicate} ORDER BY a.Name";
+        command.CommandText = $"SELECT a.Id,a.Name FROM Actors a WHERE {predicate} AND lmm_skip_batch_actor(a.Name, {genderExpr}, {sourcesExpr}, a.Alias)=0 {nonStandardCustomExclusion} ORDER BY a.Name";
         command.Parameters.AddWithValueSafe("$search", "");
         command.Parameters.AddWithValueSafe("$like", "%");
         await using var reader = await command.ExecuteReaderAsync();

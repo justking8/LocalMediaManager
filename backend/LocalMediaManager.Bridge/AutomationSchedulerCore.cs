@@ -42,7 +42,7 @@ public static class AutomationSchedulerCore
         new(HealthCheckPlanKey, "媒体库健康检查", "按顺序检查媒体、资料、图片、路径和任务状态，只记录问题。", "HealthCheck", true, true),
         new(ActorProfileCompletePlanKey, "演员资料与头像自动补全", "定期从 Amane、MetaTube 和 JavBus 补全缺失的演员资料与头像。", "ActorProfileComplete", true, true),
         new(ActorHealthAuditPlanKey, "演员健康自动体检", "每天只读检测高置信重复演员、异常串并乱码、跨库误关联与异常废卡并记入任务中心，绝不自动修改或删除数据。", "ActorHealthAudit", true, true),
-        new(SmartAutoTagPlanKey, "自定义标签自动补全", "扫描文件名后缀与同目录外挂字幕，自动补打字幕 / AI-破解 / 无码 / 有码标签，尊重人工纠错记忆。", "SmartAutoTag", true, false),
+        new(SmartAutoTagPlanKey, "自定义标签自动补全", "仅扫描文件名后缀与外挂/托管字幕（不读同步标签、不默认标有码），自动补打字幕 / AI-破解 / 无码等显式版本标签，尊重人工纠错记忆。", "SmartAutoTag", true, false),
         new(OrphanResourceScanPlanKey, "孤立资源自动扫描", "定期只读扫描孤立资源与未引用文件并刷新首页统计，不自动删除任何文件。", "OrphanResourceScan", true, true),
         new(MissingScreenshotBackfillPlanKey, "缺失截图自动补全", "为缺少截图的影片自动分批抽取最佳截图；普通/文件夹库缺封面时自动设为封面，标准库不覆盖海报。", "MissingScreenshotBackfill", true, true),
         new(SubtitleAutoSyncPlanKey, "标准番号简中字幕自动同步", "定期为标准库中暂无字幕的有番号影片自动检索并下载简体中文字幕，直存媒体资源目录，绝不覆盖已有字幕。", "SubtitleSync", true, false),
@@ -53,7 +53,7 @@ public static class AutomationSchedulerCore
         new(LibraryScanPlanKey, IncrementalScanScheduleKey, "增量扫描", AutomationScheduleKind.DailyLocalTime, null, new TimeOnly(1, 30), 127),
         new(LibraryScanPlanKey, FullScanScheduleKey, "全库扫描", AutomationScheduleKind.WeeklyLocalTime, null, new TimeOnly(1, 30), 64),
         new(MetadataSyncPlanKey, "default", "元数据同步", AutomationScheduleKind.WeeklyLocalTime, null, new TimeOnly(1, 35), 1),
-        new(DatabaseBackupPlanKey, "default", "数据库备份", AutomationScheduleKind.DailyLocalTime, null, new TimeOnly(10, 0), 127),
+        new(DatabaseBackupPlanKey, "default", "数据库备份", AutomationScheduleKind.DailyLocalTime, null, new TimeOnly(1, 55), 127),
         new(CleanupPlanKey, "default", "自动清理", AutomationScheduleKind.DailyLocalTime, null, new TimeOnly(1, 5), 127),
         new(HealthCheckPlanKey, "incremental", "增量健康检查", AutomationScheduleKind.DailyLocalTime, null, new TimeOnly(1, 40), 127),
         new(HealthCheckPlanKey, "full", "全量健康检查", AutomationScheduleKind.WeeklyLocalTime, null, new TimeOnly(1, 40), 64),
@@ -68,7 +68,7 @@ public static class AutomationSchedulerCore
     public static AutomationPlanDefinition? FindBuiltIn(string key) => BuiltInPlans.FirstOrDefault(p => string.Equals(p.PlanKey, key, StringComparison.OrdinalIgnoreCase));
     public static AutomationScheduleDefinition? FindBuiltInSchedule(string planKey, string scheduleKey) => BuiltInSchedules.FirstOrDefault(p => string.Equals(p.PlanKey, planKey, StringComparison.OrdinalIgnoreCase) && string.Equals(p.ScheduleKey, scheduleKey, StringComparison.OrdinalIgnoreCase));
 
-    public static AutomationTriggerDecision Evaluate(AutomationScheduleDefinition schedule, AutomationPlanState state, DateTimeOffset nowUtc, TimeZoneInfo? timeZone = null)
+    public static AutomationTriggerDecision Evaluate(AutomationScheduleDefinition schedule, AutomationPlanState state, DateTimeOffset nowUtc, TimeZoneInfo? timeZone = null, TimeSpan? missedGraceWindow = null)
     {
         DateTimeOffset now = nowUtc.ToUniversalTime();
         if (!state.IsEnabled) return NotDue(schedule, "DISABLED");
@@ -79,6 +79,11 @@ public static class AutomationSchedulerCore
         string occurrenceKey = BuildOccurrenceKey(schedule.PlanKey, schedule.ScheduleKey, dueAt);
         if (string.Equals(state.LastOccurrenceKey, occurrenceKey, StringComparison.Ordinal)) return new(false, schedule.PlanKey, schedule.ScheduleKey, occurrenceKey, dueAt, "DUPLICATE_OCCURRENCE");
         if (state.LastTriggeredUtc is { } last && last.ToUniversalTime() >= dueAt) return new(false, schedule.PlanKey, schedule.ScheduleKey, occurrenceKey, dueAt, "ALREADY_TRIGGERED");
+        if (missedGraceWindow is { } grace
+            && grace > TimeSpan.Zero
+            && schedule.ScheduleKind is AutomationScheduleKind.DailyLocalTime or AutomationScheduleKind.WeeklyLocalTime
+            && (now - dueAt) > grace)
+            return new(false, schedule.PlanKey, schedule.ScheduleKey, occurrenceKey, dueAt, "MISSED_WINDOW");
         return new(true, schedule.PlanKey, schedule.ScheduleKey, occurrenceKey, dueAt, "DUE");
     }
 
@@ -104,6 +109,41 @@ public static class AutomationSchedulerCore
             if (candidate > now) return candidate;
         }
         return null;
+    }
+
+    public static DateTimeOffset? GetNextBackupOccurrence(
+        AutomationScheduleDefinition schedule,
+        DateTimeOffset nowUtc,
+        DateTimeOffset? lastCompletedUtc,
+        int frequencyDays,
+        TimeZoneInfo? timeZone = null)
+    {
+        int effectiveDays = frequencyDays is 1 or 7 ? frequencyDays : 3;
+        TimeZoneInfo zone = timeZone ?? TimeZoneInfo.Local;
+        if (effectiveDays <= 1 || lastCompletedUtc is null || schedule.ScheduleKind != AutomationScheduleKind.DailyLocalTime || schedule.RunAt is null)
+            return GetNextOccurrence(schedule, nowUtc, lastCompletedUtc, zone);
+        DateTime lastLocalDate = TimeZoneInfo.ConvertTime(lastCompletedUtc.Value.ToUniversalTime(), zone).Date;
+        DateTime targetDate = lastLocalDate.AddDays(effectiveDays);
+        DateTimeOffset targetUtc = ConvertLocalToUtc(targetDate.Add(schedule.RunAt.Value.ToTimeSpan()), zone);
+        if (targetUtc > nowUtc.ToUniversalTime())
+            return targetUtc;
+        return GetNextOccurrence(schedule, nowUtc, lastCompletedUtc, zone);
+    }
+
+    public static bool ShouldSkipBackupByFrequency(
+        DateTimeOffset dueAtUtc,
+        DateTimeOffset? lastCompletedUtc,
+        string? lastStatus,
+        int frequencyDays,
+        TimeZoneInfo? timeZone = null)
+    {
+        int effectiveDays = frequencyDays is 1 or 7 ? frequencyDays : 3;
+        if (effectiveDays <= 1 || lastCompletedUtc is null) return false;
+        if (!string.Equals(lastStatus, "Completed", StringComparison.OrdinalIgnoreCase)) return false;
+        TimeZoneInfo zone = timeZone ?? TimeZoneInfo.Local;
+        DateTime dueLocalDate = TimeZoneInfo.ConvertTime(dueAtUtc.ToUniversalTime(), zone).Date;
+        DateTime lastLocalDate = TimeZoneInfo.ConvertTime(lastCompletedUtc.Value.ToUniversalTime(), zone).Date;
+        return (dueLocalDate - lastLocalDate).Days < effectiveDays;
     }
 
     public static AutomationLeaseDecision AcquireLease(AutomationLease? current, string planKey, string scheduleKey, string owner, DateTimeOffset nowUtc, TimeSpan duration, string? token = null)

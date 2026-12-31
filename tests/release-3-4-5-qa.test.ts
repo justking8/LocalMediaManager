@@ -1,3 +1,4 @@
+import { readSettingsBundle } from './_helpers/readSplitSource.ts'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -7,7 +8,7 @@ const repoRoot = path.resolve(import.meta.dirname, '..')
 const read = (rel: string) => fs.readFileSync(path.join(repoRoot, rel), 'utf8')
 
 test('Release 3.4.5 QA fixes cover Settings single-line rows, proxy mismatch warning, no_proxy, and Task JSON summaries', () => {
-  const settings = read('src/pages/SettingsPage.tsx')
+  const settings = readSettingsBundle()
   const tasks = read('src/pages/TasksPage.tsx')
   const template = read('src/utils/scraperComposeTemplate.ts')
   const controller = read('fnos/cmd/scraper_deploy_controller.py')

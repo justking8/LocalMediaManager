@@ -1613,7 +1613,6 @@ public sealed class Crawl4AiWebEnrichService(
                 humanSummary += $"（仍缺失：{FormatFieldLabels(remainingRequired)}）";
 
             LibraryCacheVersion.BumpMetadata(databasePath);
-            SmartOrganizationReader.Invalidate(databasePath);
             healthService?.Invalidate();
             dashboards?.Invalidate();
 
@@ -1832,13 +1831,13 @@ public sealed class Crawl4AiWebEnrichService(
                 }
             }
 
-            int actorsWritten = root.TryGetProperty("ActorsWritten", out JsonElement aw) && aw.TryGetInt32(out int awVal)
+            int actorsWritten = root.TryGetProperty("ActorsWritten", out JsonElement aw) && aw.ValueKind == JsonValueKind.Number && aw.TryGetInt32(out int awVal)
                 ? awVal
                 : (addedSet.Contains("演员") ? candidateMetadata.Actors.Count : 0);
-            int genresWritten = root.TryGetProperty("GenresWritten", out JsonElement gw) && gw.TryGetInt32(out int gwVal)
+            int genresWritten = root.TryGetProperty("GenresWritten", out JsonElement gw) && gw.ValueKind == JsonValueKind.Number && gw.TryGetInt32(out int gwVal)
                 ? gwVal
                 : (addedSet.Contains("标签") ? candidateMetadata.Genres.Count : 0);
-            int imagesDownloaded = root.TryGetProperty("ImagesDownloaded", out JsonElement idl) && idl.TryGetInt32(out int idlVal)
+            int imagesDownloaded = root.TryGetProperty("ImagesDownloaded", out JsonElement idl) && idl.ValueKind == JsonValueKind.Number && idl.TryGetInt32(out int idlVal)
                 ? idlVal
                 : savedImages.Count(i => i.Created);
 
@@ -2054,8 +2053,10 @@ public sealed class Crawl4AiWebEnrichService(
                 && stdA.Groups[2].Value.Equals(stdB.Groups[2].Value, StringComparison.OrdinalIgnoreCase))
                 return true;
 
-            string? strippedLeft = MovieNumberFallback.StripNumericStudioPrefix(a);
-            string? strippedRight = MovieNumberFallback.StripNumericStudioPrefix(b);
+            string? strippedLeft = MovieNumberFallback.StripNumericStudioPrefix(a)
+                ?? MovieNumberFallback.StripKnownCrossSiteAliasPrefix(a);
+            string? strippedRight = MovieNumberFallback.StripNumericStudioPrefix(b)
+                ?? MovieNumberFallback.StripKnownCrossSiteAliasPrefix(b);
             if (strippedLeft is not null && strippedRight is null && strippedLeft.Equals(b, StringComparison.OrdinalIgnoreCase))
                 return true;
             if (strippedRight is not null && strippedLeft is null && strippedRight.Equals(a, StringComparison.OrdinalIgnoreCase))
@@ -2099,7 +2100,8 @@ public sealed class Crawl4AiWebEnrichService(
         IReadOnlySet<string> requiredMissing)
     {
         string compact = normalizedCode.Replace("-", "", StringComparison.OrdinalIgnoreCase);
-        string? stripped = MovieNumberFallback.StripNumericStudioPrefix(normalizedCode);
+        string? stripped = MovieNumberFallback.StripNumericStudioPrefix(normalizedCode)
+            ?? MovieNumberFallback.StripKnownCrossSiteAliasPrefix(normalizedCode);
         bool wantsActors = requiredMissing.Contains("Actors");
         bool wantsPreview = requiredMissing.Contains("Preview");
         bool previewWithoutActors = wantsPreview && !wantsActors;
@@ -2292,7 +2294,8 @@ public sealed class Crawl4AiWebEnrichService(
 
         string compact = normalizedCode.Replace("-", "", StringComparison.OrdinalIgnoreCase).ToLowerInvariant();
         string dateSlug = Regex.Replace(normalizedCode, @"^(?:1PONDO|CARIB|10MUSUME|PACO|HEYDOUGA)-", "", RegexOptions.IgnoreCase).ToLowerInvariant();
-        string? stripped = MovieNumberFallback.StripNumericStudioPrefix(normalizedCode);
+        string? stripped = MovieNumberFallback.StripNumericStudioPrefix(normalizedCode)
+            ?? MovieNumberFallback.StripKnownCrossSiteAliasPrefix(normalizedCode);
         string? strippedCompact = stripped?.Replace("-", "", StringComparison.OrdinalIgnoreCase).ToLowerInvariant();
         if (lower.Contains(normalizedCode.ToLowerInvariant(), StringComparison.Ordinal)
             || (!string.IsNullOrWhiteSpace(compact) && lower.Contains(compact, StringComparison.Ordinal))

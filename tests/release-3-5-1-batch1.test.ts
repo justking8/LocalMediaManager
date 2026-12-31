@@ -1,3 +1,4 @@
+import { readMovieDetailBundle, readSettingsBundle } from './_helpers/readSplitSource.ts'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -10,8 +11,8 @@ test('Release 3.5.1 Batch 1 UI & Bridge contracts are wired cleanly', () => {
   const appShell = read('src/layouts/AppShell.tsx')
   const aiPage = read('src/pages/AiProvidersPage.tsx')
   const aiDialog = read('src/components/workspace/AiProviderConfigDialog.tsx')
-  const settings = read('src/pages/SettingsPage.tsx')
-  const movieDetail = read('src/pages/MovieDetailPage.tsx')
+  const settings = readSettingsBundle()
+  const movieDetail = readMovieDetailBundle()
   const aiMovieDialogs = read('src/components/workspace/MovieAiDialogs.tsx')
   const renameDialog = read('src/components/RenamePreviewDialog.tsx')
   const customActors = read('src/pages/CustomActorsPage.tsx')

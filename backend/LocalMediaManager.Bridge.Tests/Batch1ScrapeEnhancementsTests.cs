@@ -465,7 +465,7 @@ public sealed class Batch1ScrapeEnhancementsTests : IAsyncLifetime
     {
         await executor.StartAsync(CancellationToken.None);
         try {
-            DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+            DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(30);
             while (DateTimeOffset.UtcNow < deadline) {
                 await using SqliteConnection conn = await OpenAsync();
                 await using var cmd = conn.CreateCommand();

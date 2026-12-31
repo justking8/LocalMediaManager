@@ -429,9 +429,7 @@ public sealed partial class SafeDeleteWorkflowService
         "Avatar", "ActorAvatar", "Actress", "ManualStill", "Backdrop", "Cover", "Clearlogo", "Disc", "MetadataFile"
     };
 
-    private static readonly HashSet<string> ManagedSubtitleExtensions = new(StringComparer.OrdinalIgnoreCase) {
-        ".srt", ".ass", ".ssa", ".vtt"
-    };
+    private static readonly HashSet<string> ManagedSubtitleExtensions = MediaFileExtensions.SubtitleExtensions;
 
     private static readonly HashSet<string> ReservedManagedTopDirectories = new(StringComparer.OrdinalIgnoreCase) {
         "Actors", "Actresses", "WallCrops", "Cache", "Thumbnails", "Nfo", ".lmm-cache", ".lmm-temp"

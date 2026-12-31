@@ -193,13 +193,13 @@ public sealed class AiProviderClient(
         if (HasInvalidHeaderChars(clean.ApiKey))
             return new(false, [], "AI API Key 含中文、全角或空白字符，请检查是否误粘贴了其他内容。", 0);
 
+        ProviderNetworkSettingsDto effectiveNetwork = clean.UseProxy
+            ? (network ?? ProviderNetworkSettingsDto.Default)
+            : new ProviderNetworkSettingsDto("Direct", "");
         Stopwatch sw = Stopwatch.StartNew();
         try
         {
             string url = ResolveEndpointUrl(clean.BaseUrl, "models");
-            ProviderNetworkSettingsDto effectiveNetwork = clean.UseProxy
-                ? (network ?? ProviderNetworkSettingsDto.Default)
-                : new ProviderNetworkSettingsDto("Direct", "");
             using HttpClient http = createClient(Math.Min(clean.TimeoutSeconds, 30), effectiveNetwork);
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", clean.ApiKey);
@@ -248,7 +248,7 @@ public sealed class AiProviderClient(
         catch (TaskCanceledException)
         {
             sw.Stop();
-            return new(false, [], $"拉取模型列表超时（>{Math.Min(clean.TimeoutSeconds, 30)}s）。", sw.ElapsedMilliseconds);
+            return new(false, [], FormatTimeoutError("拉取模型列表", Math.Min(clean.TimeoutSeconds, 30), sw.ElapsedMilliseconds, effectiveNetwork), sw.ElapsedMilliseconds);
         }
         catch (Exception ex)
         {
@@ -442,7 +442,7 @@ public sealed class AiProviderClient(
         catch (TaskCanceledException)
         {
             sw.Stop();
-            var timeoutResult = new AiCallResult(false, null, null, [], $"AI 请求超时（>{timeout}s），请稍后重试或调大超时秒数。", false, sw.ElapsedMilliseconds);
+            var timeoutResult = new AiCallResult(false, null, null, [], FormatTimeoutError("AI 请求", timeout, sw.ElapsedMilliseconds, effectiveNetwork), false, sw.ElapsedMilliseconds);
             usageStats?.RecordCall(feature, clean.Model, activeEffort, false, timeoutResult.ElapsedMs, null);
             return timeoutResult;
         }
@@ -453,6 +453,41 @@ public sealed class AiProviderClient(
             usageStats?.RecordCall(feature, clean.Model, activeEffort, false, errorResult.ElapsedMs, null);
             return errorResult;
         }
+    }
+
+    private static string FormatNetworkModeHint(ProviderNetworkSettingsDto network)
+    {
+        string mode = (network.ProxyMode ?? "System").Trim();
+        if (mode.Equals("Direct", StringComparison.OrdinalIgnoreCase))
+            return "当前走直连；若为海外接口请开启下方代理开关并在「设置 → 插件中心 → 来源网络」配置可用代理";
+        if (mode.Equals("Manual", StringComparison.OrdinalIgnoreCase)) {
+            string host = string.IsNullOrWhiteSpace(network.ProxyUrl) ? "未填写" : RedactProxyForDisplay(network.ProxyUrl);
+            return $"当前走手动代理（{host}）；请确认该代理地址在服务端/容器内可达，国内直连接口可关闭下方代理开关";
+        }
+        return "当前跟随系统代理（Docker / Linux 容器通常无法读取宿主机代理；海外接口请改用手动代理，国内接口请关闭下方代理开关）";
+    }
+
+    private static string RedactProxyForDisplay(string rawUrl)
+    {
+        if (Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out Uri? uri))
+            return $"{uri.Scheme}://{uri.Host}{(uri.IsDefaultPort ? string.Empty : $":{uri.Port}")}";
+        return "已配置";
+    }
+
+    internal static string FormatTimeoutError(
+        string actionLabel,
+        int timeoutSeconds,
+        long elapsedMs,
+        ProviderNetworkSettingsDto effectiveNetwork)
+    {
+        double elapsedSec = Math.Max(0.1, elapsedMs / 1000.0);
+        // ProviderHttpClients uses ConnectTimeout = 15s (and PostJsonAsync retries once after 1.5s => ~31.5s).
+        bool likelyConnectTimeout = (elapsedMs >= 14_000 && elapsedMs <= 17_000 && timeoutSeconds > 16)
+            || (elapsedMs >= 30_000 && elapsedMs <= 34_000 && timeoutSeconds > 20);
+        string phaseHint = likelyConnectTimeout
+            ? $"{actionLabel}建连超时（耗时 {elapsedSec:0.0}s，未能连上服务器）"
+            : $"{actionLabel}超时（>{timeoutSeconds}s，耗时 {elapsedSec:0.0}s）";
+        return $"{phaseHint}。{FormatNetworkModeHint(effectiveNetwork)}。";
     }
 
     private static bool LooksLikeReasoningUnsupported(string? body)

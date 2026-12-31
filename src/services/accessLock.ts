@@ -71,6 +71,13 @@ export const accessLock = {
     clearImageTicketCaches()
     return result
   },
+  lockAll: async () => {
+    clearTabUnlockedMarker()
+    const result = await bridge.accessLockLockAll()
+    clearAccessToken()
+    clearImageTicketCaches()
+    return result
+  },
   currentRuntime: () => currentClientRuntime(),
   switchToLocalMode: () => bridge.saveClientRuntime({ serverMode: 'Local', serverUrl: 'http://127.0.0.1:47831' }),
 }
